@@ -327,7 +327,7 @@ jobs:
           $(cat "${ROOT}/build/ci_reports/native_benchmark.txt")
           \`\`\`
 
-          > **Hardware Verification Note (Revision #8)**: CI metrics reflect desktop/Linux runner tests only. Android 16 ARM64 device benchmarks (`dumpsys gfxinfo`, `dumpsys meminfo`, live HUD, & `CONFIG_CLASSPATH_RESOURCE` verification) require real hardware testing.
+          > **Hardware Verification Note (Revision #8)**: CI metrics reflect desktop/Linux runner tests only. Android 16 ARM64 device benchmarks (\`dumpsys gfxinfo\`, \`dumpsys meminfo\`, live HUD, & \`CONFIG_CLASSPATH_RESOURCE\` verification) require real hardware testing.
           EOF
           cat "${ROOT}/build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md"
 

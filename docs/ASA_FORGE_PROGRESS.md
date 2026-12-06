@@ -91,3 +91,23 @@
   - Upgraded minimalist stroke-trace -> fill-bloom AF logo intro (`avd_asa_forge_intro.xml` + `AsaSplashOverlay.kt`).
   - Animated AF logo loading modal (`AsaLoadingOverlay.kt`) with human-friendly step feedback.
   - Offline Clean Baseline patching even when target is uninstalled + automatic `onResume()` refresh + rollback snapshot deduplication + guided Clean Baseline restore dialog.
+- **Live Android 16 Device Evidence (`2026-12-06 23:58–23:59`)**:
+  - Verified `AsaForge-v1.0.0-official.apk` on physical Android 16 ARM64 hardware (`Sandbox Basic` 3 `ACTIVE`, `Sandbox Split` 1 `ACTIVE` across 3 splits, `The Wild Darkness` permanently `READ_ONLY_INSPECT`).
+
+---
+
+## Release Candidate — Asa Forge `v1.1.0` (Native Runtime Expansion)
+
+- **Status**: **CI VERIFIED PASS — PENDING REAL ANDROID 16 DEVICE VERIFICATION (Revision #8)**
+- **Phases Implemented**: Phases 0–6 (Architecture Hardening, `:asa-bridge-native` Apache-2.0 C ABI + MPL-2.0 Runtime, Single-Owner Lua 5.4.7 Host Adapter, `.afmod` v2 `LUA`+`ASSET` Format, Activity-Scoped Declarative Overlay SDK, `:targets:sandbox-lua` + 2 Independent API v2 `.afmod` Modules, Extended CI with Key Separation)
+- **GitHub Actions CI Runs**:
+  - **Phase 0 Checkpoint**: **`#47679599556`** (`PASS`, `EPHEMERAL_TEST_KEY`, 2m28s)
+  - **Full `v1.1.0` Dev CI**: **`#47680813450`** (`PASS`, `EPHEMERAL_TEST_KEY`, 3m03s, 23/23 JUnit + 10k-cmd native Lua benchmark `1,032,756 cmds/sec`)
+  - **Official Signed Release CI**: **`#47681217611`** (`PASS`, `OFFICIAL_RELEASE`, 3m24s, `CN=Asa Forge Official`)
+- **Official Release Candidate APK**: `AsaForge-v1.1.0-official.apk` (`versionCode=110`, `versionName="1.1.0"`)
+  - **SHA-256 (Zero-Rebuild Verified)**: `58f826abd4e750456bdadbd331b112ac81e47a5f768195ca466cfaa464c8b800`
+  - **Official Signer**: `CN=Asa Forge Official, O=AsaForge, C=ID` (updates `v1.0.0` in-place with zero uninstall)
+- **Full Regression & Benchmark Details**: See [`docs/REGRESSION_AND_BENCHMARK_REPORT.md`](REGRESSION_AND_BENCHMARK_REPORT.md) and [`docs/ASA_FORGE_NATIVE_RUNTIME_SDK.md`](ASA_FORGE_NATIVE_RUNTIME_SDK.md).
+- **Pending Exit Gate Before Tagging GitHub Release `v1.1.0`**:
+  - Verify `DelegateSource: CONFIG_CLASSPATH_RESOURCE` on real Android 16 ARM64 hardware (Revision #1).
+  - Verify `com.asaforge.sandbox.lua` dual-module runtime (`mod-lua-forge-kit` + `mod-lua-vitality`), Declarative Overlay SDK controls, and capture `dumpsys gfxinfo` / `dumpsys meminfo`.
