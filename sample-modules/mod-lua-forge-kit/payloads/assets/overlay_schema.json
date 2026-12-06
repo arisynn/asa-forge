@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "title": "Forge Kit",
+  "sections": [
+    {
+      "id": "spawner",
+      "title": "Item Spawner",
+      "collapsed": false,
+      "controls": [
+        {
+          "type": "searchable_list",
+          "id": "item_picker",
+          "label": "Items",
+          "command": "sim.spawn_item",
+          "payloadKey": "item",
+          "items": [
+            {"id": "forge_shard", "label": "Forge Shard"},
+            {"id": "obsidian_ingot", "label": "Obsidian Ingot"},
+            {"id": "aether_core", "label": "Aether Core"},
+            {"id": "violet_crystal", "label": "Violet Crystal"},
+            {"id": "plasma_cell", "label": "Plasma Cell"},
+            {"id": "chrono_dust", "label": "Chrono Dust"},
+            {"id": "ration_pack", "label": "Ration Pack"},
+            {"id": "purified_water", "label": "Purified Water"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "craft_inv",
+      "title": "Crafting & Inventory TX",
+      "collapsed": false,
+      "controls": [
+        {
+          "type": "text_input",
+          "id": "recipe_in",
+          "label": "Recipe ID",
+          "default": "forge_blade",
+          "command": "sim.craft_item",
+          "payloadKey": "recipe"
+        },
+        {
+          "type": "button",
+          "id": "craft_blade",
+          "label": "Craft Forge Blade (2 Ingot + 1 Core)",
+          "command": "sim.craft_item",
+          "payload": "{\"recipe\":\"forge_blade\"}"
+        },
+        {
+          "type": "number_input",
+          "id": "tx_qty",
+          "label": "Batch Add Shards",
+          "default": "5",
+          "command": "sim.inventory_tx",
+          "payloadKey": "value"
+        },
+        {
+          "type": "button",
+          "id": "clear_inv",
+          "label": "Clear Bag (Atomic TX)",
+          "command": "sim.inventory_tx",
+          "payload": "{\"op\":\"clear\"}"
+        }
+      ]
+    },
+    {
+      "id": "speed_sec",
+      "title": "Simulation Speed",
+      "collapsed": false,
+      "controls": [
+        {
+          "type": "slider",
+          "id": "sim_speed",
+          "label": "Speed (x)",
+          "min": 0.25,
+          "max": 4.0,
+          "step": 0.25,
+          "default": 1.0,
+          "command": "sim.set_speed",
+          "payloadKey": "value"
+        }
+      ]
+    }
+  ]
+}

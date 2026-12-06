@@ -1,0 +1,173 @@
+/*
+ * Copyright (c) 2026 Karisyono <arisyn@outlook.co.id>
+ * SPDX-License-Identifier: MPL-2.0
+ */
+#include "asaforge/asa_native_abi.h"
+#include "asaforge/asa_lua_host_helper.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int32_t host_exec_cb(
+    void* ud,
+    const char* module_id,
+    const char* cmd,
+    const char* payload,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len
+) {
+    auto* vm = static_cast<asaforge::HostOwnedLuaVm*>(ud);
+    std::string res;
+    int32_t rc = vm->invoke_dispatcher("asa_dispatch", module_id, cmd, payload, res);
+    const size_t copy_n = std::min(res.size(), out_cap > 0 ? out_cap - 1 : 0);
+    if (out_buf && out_cap > 0) {
+        std::memcpy(out_buf, res.data(), copy_n);
+        out_buf[copy_n] = '\0';
+    }
+    if (out_len) *out_len = copy_n;
+    return rc;
+}
+
+int32_t host_load_cb(void* ud, const char*, const char* script_name, const char* src) {
+    auto* vm = static_cast<asaforge::HostOwnedLuaVm*>(ud);
+    std::string err;
+    return vm->load_and_run_chunk(script_name, src, &err);
+}
+
+}  // namespace
+
+int main() {
+    // 1. Verify restricted Lua 5.4.7 VM (Revision #3): os, io, package, debug, dofile MUST be nil!
+    asaforge::HostOwnedLuaVm vm(2u * 1024u * 1024u);  // 2 MB memory cap
+    std::string err;
+    int32_t rc = vm.load_and_run_chunk(
+        "sandbox_check",
+        "assert(os == nil, 'os must be blocked')\n"
+        "assert(io == nil, 'io must be blocked')\n"
+        "assert(package == nil, 'package must be blocked')\n"
+        "assert(debug == nil, 'debug must be blocked')\n"
+        "assert(dofile == nil, 'dofile must be blocked')\n"
+        "assert(loadfile == nil, 'loadfile must be blocked')\n"
+        "assert(math.floor(3.7) == 3)\n"
+        "count = 0\n"
+        "function asa_dispatch(mod, cmd, payload)\n"
+        "  count = count + 1\n"
+        "  if cmd == 'sim.loop' then while true do end end\n"
+        "  if cmd == 'sim.oom' then local t = {}; for i=1,100000 do t[i] = string.rep('A', 256) end end\n"
+        "  return '{\"ok\":true,\"count\":' .. tostring(count) .. '}'\n"
+        "end\n",
+        &err
+    );
+    assert(rc == ASA_OK && "Restricted Lua init failed");
+
+    // 2. Verify instruction-budget hook catches infinite loops cleanly
+    std::string res;
+    rc = vm.invoke_dispatcher("asa_dispatch", "mod.test", "sim.loop", "{}", res, 50000);
+    assert(rc == ASA_ERR_LUA_BUDGET && "Infinite loop MUST trigger ASA_ERR_LUA_BUDGET");
+
+    // 3. Verify custom lua_Alloc memory cap catches OOM cleanly without crashing process
+    rc = vm.invoke_dispatcher("asa_dispatch", "mod.test", "sim.oom", "{}", res, 500000);
+    assert(rc == ASA_ERR_LUA_MEMORY && "Memory flood MUST trigger ASA_ERR_LUA_MEMORY");
+    assert(vm.oom_rejections() > 0);
+
+    // 4. Attach single-owner Lua executor to libasa_bridge_native queue
+    AsaLuaHostExecutor exec{};
+    exec.struct_size = sizeof(exec);
+    exec.abi_version = ASA_NATIVE_ABI_VERSION;
+    exec.lua_version_num = 504;
+    exec.capability_flags = ASA_CAP_LUA_54 | ASA_CAP_ITEM_SPAWN | ASA_CAP_SIM_SPEED;
+    exec.host_user_data = &vm;
+    exec.exec_command = &host_exec_cb;
+    exec.load_script = &host_load_cb;
+    assert(asa_bridge_host_attach(&exec) == ASA_OK);
+
+    // 5. Register command capability requirements & per-module granted capabilities (Revision #6)
+    assert(asa_bridge_register_command_cap("sim.spawn_item", ASA_CAP_ITEM_SPAWN) == ASA_OK);
+    assert(asa_bridge_register_command_cap("sim.set_speed", ASA_CAP_SIM_SPEED) == ASA_OK);
+    assert(asa_bridge_register_module_caps("mod.authorized", ASA_CAP_ITEM_SPAWN | ASA_CAP_SIM_SPEED) == ASA_OK);
+    assert(asa_bridge_register_module_caps("mod.limited", ASA_CAP_ITEM_SPAWN) == ASA_OK);
+
+    // Test capability denial on unauthorized command
+    uint64_t req_denied = 0;
+    assert(asa_bridge_enqueue_command("mod.limited", "sim.set_speed", "{}", 2000, &req_denied) == ASA_OK);
+    asa_bridge_drain_frame(0.016, 8);
+    AsaQueueBenchmarkStats st{};
+    st.struct_size = sizeof(st);
+    asa_bridge_get_queue_stats(&st);
+    assert(st.total_cap_denied == 1 && "Unauthorized command MUST be denied");
+
+    // Test TTL timeout (1 ms TTL + 5 ms sleep)
+    uint64_t req_to = 0;
+    assert(asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{}", 1, &req_to) == ASA_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    asa_bridge_drain_frame(0.016, 8);
+    asa_bridge_get_queue_stats(&st);
+    assert(st.total_timed_out == 1 && "Expired command MUST trigger ASA_ERR_TIMEOUT");
+
+    // Test cancellation
+    uint64_t req_cancel = 0;
+    assert(asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{}", 5000, &req_cancel) == ASA_OK);
+    assert(asa_bridge_cancel_command(req_cancel) == ASA_OK);
+    asa_bridge_drain_frame(0.016, 8);
+    asa_bridge_get_queue_stats(&st);
+    assert(st.total_cancelled >= 1 && "Cancelled command MUST not execute");
+
+    // Test bounded queue overflow (128 capacity)
+    for (int i = 0; i < 128; ++i) {
+        uint64_t r = 0;
+        assert(asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{}", 5000, &r) == ASA_OK);
+    }
+    uint64_t overflow_req = 0;
+    assert(asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{}", 5000, &overflow_req) == ASA_ERR_QUEUE_FULL);
+    asa_bridge_drain_frame(0.016, 200);
+
+    // 6. Benchmark 10,000 UI->GL commands across producer & consumer threads!
+    const int TOTAL_CMDS = 10000;
+    auto t0 = std::chrono::steady_clock::now();
+    std::thread producer([&]() {
+        for (int i = 0; i < TOTAL_CMDS; ++i) {
+            uint64_t r = 0;
+            while (asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{\"id\":\"forge_shard\"}", 5000, &r) == ASA_ERR_QUEUE_FULL) {
+                std::this_thread::yield();
+            }
+        }
+    });
+    int drained = 0;
+    while (drained < TOTAL_CMDS) {
+        drained += static_cast<int>(asa_bridge_drain_frame(0.016, 32));
+    }
+    producer.join();
+    auto t1 = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    asa_bridge_get_queue_stats(&st);
+    std::printf(
+        "NATIVE_LUA_BENCHMARK_OK cmds=%d elapsed_ms=%.2f throughput_cmds_per_sec=%.0f "
+        "p50_us=%llu p95_us=%llu max_us=%llu lua_mem_kb=%.1f peak_kb=%.1f "
+        "cap_denied=%llu timed_out=%llu cancelled=%llu dropped_full=%llu\n",
+        TOTAL_CMDS,
+        elapsed_ms,
+        TOTAL_CMDS / (elapsed_ms / 1000.0),
+        static_cast<unsigned long long>(st.latency_p50_us),
+        static_cast<unsigned long long>(st.latency_p95_us),
+        static_cast<unsigned long long>(st.latency_max_us),
+        vm.memory_used_bytes() / 1024.0,
+        vm.memory_peak_bytes() / 1024.0,
+        static_cast<unsigned long long>(st.total_cap_denied),
+        static_cast<unsigned long long>(st.total_timed_out),
+        static_cast<unsigned long long>(st.total_cancelled),
+        static_cast<unsigned long long>(st.total_dropped_full)
+    );
+
+    asa_bridge_host_detach();
+    asa_bridge_shutdown_all();
+    return 0;
+}

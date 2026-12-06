@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "title": "Vitality",
+  "sections": [
+    {
+      "id": "vit_controls",
+      "title": "Player Statistics",
+      "collapsed": false,
+      "controls": [
+        {
+          "type": "toggle",
+          "id": "auto_regen",
+          "label": "Auto-Regen Vitality",
+          "default": false,
+          "command": "sim.set_stat",
+          "payloadKey": "value",
+          "extraKey": "stat",
+          "extraValue": "auto_regen"
+        },
+        {
+          "type": "button",
+          "id": "restore_all",
+          "label": "Restore All Stats (100%)",
+          "command": "sim.set_stat",
+          "payload": "{\"stat\":\"restore_all\"}"
+        },
+        {
+          "type": "slider",
+          "id": "hp_slider",
+          "label": "Health",
+          "min": 0,
+          "max": 100,
+          "step": 5,
+          "default": 100,
+          "command": "sim.set_stat",
+          "payloadKey": "value",
+          "extraKey": "stat",
+          "extraValue": "health"
+        },
+        {
+          "type": "number_input",
+          "id": "sta_num",
+          "label": "Set Stamina (0-100)",
+          "default": "100",
+          "command": "sim.set_stat",
+          "payloadKey": "value",
+          "extraKey": "stat",
+          "extraValue": "stamina"
+        }
+      ]
+    }
+  ]
+}

@@ -5,6 +5,9 @@
 package com.asaforge.bridge.sdk;
 
 public final class AsaApiVersion {
-    public static final int CURRENT = 1;
+    public static final int V1 = 1;
+    public static final int V2 = 2;
+    public static final int CURRENT = V2;
+
     private AsaApiVersion() {}
 }

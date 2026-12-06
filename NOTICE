@@ -16,10 +16,12 @@ LICENSING SUMMARY
    - targets/             (Authorized self-owned sandbox test targets)
    - sample-modules/      (Clean-room reference modules)
 
-2. Bridge SDK — Apache License 2.0 (Apache-2.0)
-   The public module interface SDK is licensed under the Apache License,
-   Version 2.0 (see asa-bridge-sdk/LICENSE):
-   - asa-bridge-sdk/      (AsaBridge SDK)
+2. Bridge SDK & Native C ABI Headers — Apache License 2.0 (Apache-2.0)
+   The public module interface SDK and stable C ABI headers are licensed under
+   the Apache License, Version 2.0:
+   - asa-bridge-sdk/              (AsaBridge SDK — see asa-bridge-sdk/LICENSE)
+   - asa-bridge-native/include/   (AsaBridge Native C ABI — see asa-bridge-native/include/LICENSE)
+   (Runtime implementation in asa-bridge-native/src/ is licensed under MPL-2.0.)
 
 3. Independent External `.afmod` Modules
    External `.afmod` modules created independently against `asa-bridge-sdk`
@@ -38,5 +40,6 @@ Asa Forge builds with standard Android SDK / NDK APIs and the following
 open-source libraries (resolved via Maven/Gradle):
 - Google Android `apksig` (Apache-2.0)
 - Bouncy Castle (`bcprov-jdk18on`, `bcpkix-jdk18on`) (MIT-style Bouncy Castle License)
+- Lua 5.4.7 (`third_party/lua-5.4.7/`, MIT License — Copyright (C) 1994-2024 Lua.org, PUC-Rio)
 - Google `bundletool` (CI verification only, Apache-2.0)
 - JUnit 4 (Eclipse Public License 1.0, test scope only)

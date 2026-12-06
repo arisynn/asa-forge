@@ -17,7 +17,7 @@ on:
 jobs:
   build-and-verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
 
@@ -82,16 +82,8 @@ jobs:
               -storepass test-dev-pass -keypass test-dev-pass -alias asaforge_ci_test \
               -keyalg RSA -keysize 2048 -validity 30 \
               -dname "CN=Asa Forge CI Ephemeral Test Key, O=AsaForgeCI, C=ID"
-            python3 - << 'PY'
-          import subprocess
-          # Generate ephemeral Ed25519 test publisher keypair via OpenSSL (0 official secrets touched)
-          subprocess.check_call(["openssl", "genpkey", "-algorithm", "ED25519", "-outform", "DER",
-                                 "-out", f"{__import__('os').environ['RUNNER_TEMP']}/asa_keys/pub_priv.pkcs8.der"])
-          subprocess.check_call(["openssl", "pkey", "-inform", "DER", "-in",
-                                 f"{__import__('os').environ['RUNNER_TEMP']}/asa_keys/pub_priv.pkcs8.der",
-                                 "-pubout", "-outform", "DER",
-                                 "-out", f"{__import__('os').environ['RUNNER_TEMP']}/asa_keys/pub.spki.der"])
-          PY
+            openssl genpkey -algorithm ED25519 -outform DER -out "${RUNNER_TEMP}/asa_keys/pub_priv.pkcs8.der"
+            openssl pkey -inform DER -in "${RUNNER_TEMP}/asa_keys/pub_priv.pkcs8.der" -pubout -outform DER -out "${RUNNER_TEMP}/asa_keys/pub.spki.der"
             echo "ASAFORGE_KEYSTORE_PATH=${RUNNER_TEMP}/asa_keys/launcher.p12" >> "$GITHUB_ENV"
             echo "ASAFORGE_KEYSTORE_PASSWORD=test-dev-pass" >> "$GITHUB_ENV"
             echo "ASAFORGE_KEY_ALIAS=asaforge_ci_test" >> "$GITHUB_ENV"
@@ -99,22 +91,43 @@ jobs:
             echo "Using EPHEMERAL TEST signing keys (standard dev/PR CI mode)."
           fi
 
-      - name: Run 4-pillar & Bridge Runtime JVM Unit + Phase 0 Regression Tests
+      - name: Run 4-pillar & Bridge Runtime JVM Unit + Phase 0–3 Regression Tests
         run: gradle :asa-guard:test :asa-module:test :asa-core:test :asa-bridge-runtime:testDebugUnitTest --info
 
-      - name: Stage 1 — Build Asa Forge Launcher APK & Targets (BEFORE external .afmod!)
+      - name: Run Native C++17 FrameCommandQueue & Single-Owner Lua 5.4.7 Test + 10k Command Benchmark
+        run: |
+          mkdir -p build/ci_reports
+          gcc -O2 -DLUA_USE_POSIX -Ithird_party/lua-5.4.7 -c third_party/lua-5.4.7/*.c
+          ar rcs build/ci_reports/liblua54_host.a *.o
+          rm -f *.o
+          g++ -O2 -std=c++17 -pthread \
+            -Iasa-bridge-native/include \
+            -Iasa-bridge-native/src/main/cpp \
+            -Ithird_party/lua-5.4.7 \
+            asa-bridge-native/src/main/cpp/asa_bridge_core.cpp \
+            asa-bridge-native/src/test/cpp/test_bridge_and_lua.cpp \
+            build/ci_reports/liblua54_host.a \
+            -ldl -lm -o build/ci_reports/test_bridge_and_lua
+          ./build/ci_reports/test_bridge_and_lua | tee build/ci_reports/native_benchmark.txt
+
+      - name: Stage 1 — Build Asa Forge v1.1.0 Launcher APK & All 3 Sandbox Targets (BEFORE external .afmod!)
         run: |
           gradle \
+            :asa-bridge-native:assembleRelease \
             :asa-bridge-runtime:assembleRelease \
             :asa-launcher:assembleRelease \
             :targets:sandbox-basic:assembleDebug \
             :targets:sandbox-split:bundleDebug \
+            :targets:sandbox-lua:assembleDebug \
             --stacktrace
 
           LAUNCHER_APK="asa-launcher/build/outputs/apk/release/asa-launcher-release.apk"
           sha256sum "$LAUNCHER_APK" | awk '{print $1}' > "${RUNNER_TEMP}/launcher_sha256_before.txt"
           echo "LAUNCHER_SHA256_BEFORE=$(cat ${RUNNER_TEMP}/launcher_sha256_before.txt)"
           "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$LAUNCHER_APK"
+
+          # Verify 16 KB alignment of unpatched sandbox-lua APK
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk"
 
           mkdir -p "build/ci_split/extracted"
           keytool -genkeypair -v \
@@ -145,7 +158,6 @@ jobs:
             --output-dir="build/ci_split/extracted" \
             --device-spec="${RUNNER_TEMP}/android16_arm64_spec.json"
 
-          ls -lh build/ci_split/extracted/
           SPLIT_COUNT=$(find build/ci_split/extracted -maxdepth 1 -name '*.apk' | wc -l)
           if [ "$SPLIT_COUNT" -lt 2 ]; then
             echo "ERROR: Expected >=2 APKs from bundletool multi-split extraction, got ${SPLIT_COUNT}"
@@ -153,7 +165,7 @@ jobs:
           fi
           (cd build/ci_split/extracted && zip -0 ../sandbox-split-unpatched.apks *.apk)
 
-      - name: Stage 2 — Build External .afmod Modules, Real v1.0.0 Backward-Compat Check & Zero-Rebuild Proof
+      - name: Stage 2 — Build External API v1 & v2 .afmod Modules, Frozen v1.0.0 Compat, Lua Sandbox E2E & Zero-Rebuild Proof
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -163,9 +175,14 @@ jobs:
             :sample-modules:mod-config-overlay:assembleRelease \
             :sample-modules:mod-zero-rebuild-proof:assembleRelease \
             :sample-modules:mod-split-probe:assembleRelease \
+            :sample-modules:mod-lua-forge-kit:assembleRelease \
+            :sample-modules:mod-lua-vitality:assembleRelease \
             --stacktrace
 
-          mkdir -p "${ROOT}/build/ci_afmod/raw" "${ROOT}/build/ci_afmod/dist" "${ROOT}/build/ci_afmod/out_basic" "${ROOT}/build/ci_afmod/out_split" "${ROOT}/build/ci_afmod/v100_frozen" "${ROOT}/build/ci_afmod/out_v100_compat"
+          mkdir -p "${ROOT}/build/ci_afmod/raw" "${ROOT}/build/ci_afmod/dist" \
+            "${ROOT}/build/ci_afmod/out_basic" "${ROOT}/build/ci_afmod/out_split" \
+            "${ROOT}/build/ci_afmod/out_lua" "${ROOT}/build/ci_afmod/v100_frozen" \
+            "${ROOT}/build/ci_afmod/out_v100_compat"
 
           python3 - << 'PY'
           import zipfile
@@ -182,37 +199,58 @@ jobs:
           extract_dex("asa-bridge-runtime/build/outputs/apk/release/asa-bridge-runtime-release-unsigned.apk",
                       b"Lcom/asaforge/bridge/runtime/AsaBridgeComponentFactory;",
                       "build/ci_afmod/raw/bridge.dex")
+          with zipfile.ZipFile("asa-bridge-native/build/outputs/aar/asa-bridge-native-release.aar") as z:
+              open("build/ci_afmod/raw/libasa_bridge_native.so", "wb").write(z.read("jni/arm64-v8a/libasa_bridge_native.so"))
+
           extract_dex("sample-modules/mod-hello-native/build/outputs/apk/release/mod-hello-native-release-unsigned.apk",
                       b"Lcom/asaforge/samples/hello/HelloNativeModule;",
                       "build/ci_afmod/raw/hello.dex")
           with zipfile.ZipFile("sample-modules/mod-hello-native/build/outputs/apk/release/mod-hello-native-release-unsigned.apk") as z:
               open("build/ci_afmod/raw/libasa_hello.so", "wb").write(z.read("lib/arm64-v8a/libasa_hello.so"))
+
           extract_dex("sample-modules/mod-config-overlay/build/outputs/apk/release/mod-config-overlay-release-unsigned.apk",
                       b"Lcom/asaforge/samples/overlay/ConfigOverlayModule;",
                       "build/ci_afmod/raw/overlay.dex")
           open("build/ci_afmod/raw/overlay_defaults.json", "w").write('{"badgeText":"ASA FORGE • .AFMOD ACTIVE","accentHex":"#8D38FC"}')
+
           extract_dex("sample-modules/mod-zero-rebuild-proof/build/outputs/apk/release/mod-zero-rebuild-proof-release-unsigned.apk",
                       b"Lcom/asaforge/samples/zerorebuild/ZeroRebuildModule;",
                       "build/ci_afmod/raw/zerorebuild.dex")
           open("build/ci_afmod/raw/zerorebuild_defaults_110.json", "w").write('{"label":"ZERO-REBUILD v1.1.0 UPGRADED"}')
+
           extract_dex("sample-modules/mod-split-probe/build/outputs/apk/release/mod-split-probe-release-unsigned.apk",
                       b"Lcom/asaforge/samples/splitprobe/SplitProbeModule;",
                       "build/ci_afmod/raw/splitprobe.dex")
+
+          extract_dex("sample-modules/mod-lua-forge-kit/build/outputs/apk/release/mod-lua-forge-kit-release-unsigned.apk",
+                      b"Lcom/asaforge/samples/forgekit/ForgeKitModule;",
+                      "build/ci_afmod/raw/forgekit.dex")
+
+          extract_dex("sample-modules/mod-lua-vitality/build/outputs/apk/release/mod-lua-vitality-release-unsigned.apk",
+                      b"Lcom/asaforge/samples/vitality/VitalityModule;",
+                      "build/ci_afmod/raw/vitality.dex")
+          with zipfile.ZipFile("sample-modules/mod-lua-vitality/build/outputs/apk/release/mod-lua-vitality-release-unsigned.apk") as z:
+              open("build/ci_afmod/raw/libasa_vitality.so", "wb").write(z.read("lib/arm64-v8a/libasa_vitality.so"))
           PY
 
           PRIV="${RUNNER_TEMP}/asa_keys/pub_priv.pkcs8.der"
           PUB="${RUNNER_TEMP}/asa_keys/pub.spki.der"
 
+          # API v1 modules
           gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.hello_native Hello_Native_ARM64 1.0.0 100 com.asaforge.sandbox.basic com.asaforge.samples.hello.HelloNativeModule ${ROOT}/build/ci_afmod/raw/hello.dex ${ROOT}/build/ci_afmod/raw/libasa_hello.so - ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-hello-native-1.0.0.afmod"
           gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.config_overlay Config_Overlay_Pill 1.0.0 100 com.asaforge.sandbox.basic com.asaforge.samples.overlay.ConfigOverlayModule ${ROOT}/build/ci_afmod/raw/overlay.dex - ${ROOT}/build/ci_afmod/raw/overlay_defaults.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-config-overlay-1.0.0.afmod"
           gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.zero_rebuild Zero_Rebuild_Proof 1.1.0 110 com.asaforge.sandbox.basic com.asaforge.samples.zerorebuild.ZeroRebuildModule ${ROOT}/build/ci_afmod/raw/zerorebuild.dex - ${ROOT}/build/ci_afmod/raw/zerorebuild_defaults_110.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-zero-rebuild-1.1.0.afmod"
           gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.split_probe Split_Host_Probe 1.0.0 100 com.asaforge.sandbox.split com.asaforge.samples.splitprobe.SplitProbeModule ${ROOT}/build/ci_afmod/raw/splitprobe.dex - - ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-split-probe-1.0.0.afmod"
 
+          # API v2 Lua + Native C ABI + Declarative Overlay modules
+          gradle :asa-core:runCli --args="build-afmod-v2 com.asaforge.mod.lua_forge_kit Lua_Forge_Kit 1.0.0 100 com.asaforge.sandbox.lua com.asaforge.samples.forgekit.ForgeKitModule ${ROOT}/build/ci_afmod/raw/forgekit.dex - - ${ROOT}/sample-modules/mod-lua-forge-kit/payloads/lua ${ROOT}/sample-modules/mod-lua-forge-kit/payloads/assets LUA_54,FRAME_QUEUE,OVERLAY_UI,ASSETS,ITEM_SPAWN,INVENTORY_TX,CRAFTING,SIM_SPEED ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-lua-forge-kit-1.0.0.afmod"
+          gradle :asa-core:runCli --args="build-afmod-v2 com.asaforge.mod.lua_vitality Lua_Vitality_Native 1.0.0 100 com.asaforge.sandbox.lua com.asaforge.samples.vitality.VitalityModule ${ROOT}/build/ci_afmod/raw/vitality.dex ${ROOT}/build/ci_afmod/raw/libasa_vitality.so - ${ROOT}/sample-modules/mod-lua-vitality/payloads/lua ${ROOT}/sample-modules/mod-lua-vitality/payloads/assets LUA_54,FRAME_QUEUE,TICK,OVERLAY_UI,ASSETS,PLAYER_STATS ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-lua-vitality-1.0.0.afmod"
+
           for af in "${ROOT}/build/ci_afmod/dist/"*.afmod; do
             gradle :asa-core:runCli --args="verify-afmod ${CLI_TRUST_FLAG} ${af}"
           done
 
-          # Revision #4: Test REAL original frozen v1.0.0 .afmod artifacts from GitHub Release v1.0.0!
+          # Revision #4: Verify REAL frozen v1.0.0 .afmod artifacts from GitHub Release v1.0.0
           echo "=== Real Frozen v1.0.0 .afmod Backward-Compatibility Test ==="
           gh release download v1.0.0 -R "${GITHUB_REPOSITORY}" -p "*.afmod" -D "${ROOT}/build/ci_afmod/v100_frozen"
           for old_af in "${ROOT}/build/ci_afmod/v100_frozen/"*.afmod; do
@@ -228,7 +266,6 @@ jobs:
             ${ROOT}/build/ci_afmod/v100_frozen/mod-zero-rebuild-1.1.0.afmod"
           "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_v100_compat/signed/base.apk"
           "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_v100_compat/signed/base.apk"
-          echo "OK: Real frozen v1.0.0 .afmod artifacts verified & packaged cleanly as TRUSTED_BUILTIN!"
 
           # Zero-Rebuild Proof
           SHA_BEFORE=$(cat "${RUNNER_TEMP}/launcher_sha256_before.txt")
@@ -239,20 +276,31 @@ jobs:
             exit 1
           fi
 
-          # Multi-Split E2E
+          # E2E 1: Multi-Split (com.asaforge.sandbox.split)
           gradle :asa-core:runCli --args="patch-afmod ${CLI_TRUST_FLAG} \
             ${ROOT}/build/ci_split/extracted \
             ${ROOT}/build/ci_afmod/raw/bridge.dex \
             ${ROOT}/build/ci_afmod/out_split \
             ${ROOT}/build/ci_afmod/ci_local.p12 \
             ${ROOT}/build/ci_afmod/dist/mod-split-probe-1.0.0.afmod"
-
           for apk in "${ROOT}/build/ci_afmod/out_split/signed/"*.apk; do
             "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose --print-certs "$apk"
             "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "$apk"
           done
 
-          # Security Audit
+          # E2E 2: Native Lua 5.4 Sandbox (com.asaforge.sandbox.lua) with BOTH API v2 modules + libasa_bridge_native.so!
+          gradle :asa-core:runCli --args="patch-afmod ${CLI_TRUST_FLAG} \
+            --bridge-so ${ROOT}/build/ci_afmod/raw/libasa_bridge_native.so \
+            ${ROOT}/targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk \
+            ${ROOT}/build/ci_afmod/raw/bridge.dex \
+            ${ROOT}/build/ci_afmod/out_lua \
+            ${ROOT}/build/ci_afmod/ci_local.p12 \
+            ${ROOT}/build/ci_afmod/dist/mod-lua-forge-kit-1.0.0.afmod \
+            ${ROOT}/build/ci_afmod/dist/mod-lua-vitality-1.0.0.afmod"
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_lua/signed/base.apk"
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_lua/signed/base.apk"
+
+          # Security Audit on Asa Forge Launcher
           if "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump permissions "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | grep -q "android.permission.INTERNET"; then
             echo "ERROR: INTERNET permission detected!"
             exit 1
@@ -262,14 +310,39 @@ jobs:
             echo "ERROR: Prohibited module execution found in launcher!"
             exit 1
           fi
-          echo "OK: Phase 0 Hardening + Frozen v1.0.0 Compat + Zero-Rebuild Audit PASSED."
 
-      - name: Upload Asa Forge CI Artifacts
+          # Generate CI Regression & Benchmark Summary Report
+          cat > "${ROOT}/build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md" << EOF
+          # Asa Forge v1.1.0 — CI Regression & Native Benchmark Report
+
+          - **Signing Mode**: ${SIGNING_MODE}
+          - **Launcher APK SHA-256 (Zero-Rebuild Verified)**: \`${SHA_AFTER}\`
+          - **Real Frozen v1.0.0 .afmod Compat**: PASS (verified + packaged + apksigner + 16KB zipalign)
+          - **True Multi-Split (bundletool 3-APK) E2E**: PASS
+          - **Native Lua 5.4 Sandbox (2 API v2 .afmod + C ABI + Declarative Overlay) E2E**: PASS
+          - **Security Audit**: 0 INTERNET permission, 0 launcher module code execution, com.ctugames.km2 READ_ONLY_INSPECT
+
+          ## Host C++17 FrameCommandQueue & Single-Owner Lua 5.4.7 Benchmark
+          \`\`\`text
+          $(cat "${ROOT}/build/ci_reports/native_benchmark.txt")
+          \`\`\`
+
+          > **Hardware Verification Note (Revision #8)**: CI metrics reflect desktop/Linux runner tests only. Android 16 ARM64 device benchmarks (`dumpsys gfxinfo`, `dumpsys meminfo`, live HUD, & `CONFIG_CLASSPATH_RESOURCE` verification) require real hardware testing.
+          EOF
+          cat "${ROOT}/build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md"
+
+      - name: Upload Asa Forge v1.1.0 Artifacts, Modules & Benchmark Report
         uses: actions/upload-artifact@v4
         with:
-          name: asa-forge-phase0-artifacts
+          name: asa-forge-v1.1.0-artifacts
           path: |
             asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
+            targets/sandbox-basic/build/outputs/apk/debug/sandbox-basic-debug.apk
+            targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk
+            build/ci_split/sandbox-split-unpatched.apks
+            build/ci_afmod/out_lua/signed/base.apk
+            build/ci_afmod/dist/*.afmod
+            build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md
             asa-guard/build/test-results/test/*.xml
             asa-module/build/test-results/test/*.xml
             asa-core/build/test-results/test/*.xml

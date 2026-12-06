@@ -38,9 +38,11 @@ fun extractVerifiedDex(apkFile: File, expectedDescriptor: String): ByteArray {
  * Zero sample or game modules are compiled into asa-launcher — all modules are imported offline as .afmod!
  */
 val bundleAsaBridgeRuntime by tasks.registering {
-    dependsOn(":asa-bridge-runtime:assembleRelease")
+    dependsOn(":asa-bridge-runtime:assembleRelease", ":asa-bridge-native:assembleRelease")
     val bridgeApk = project(":asa-bridge-runtime").layout.buildDirectory.file("outputs/apk/release/asa-bridge-runtime-release-unsigned.apk")
+    val bridgeNativeAar = project(":asa-bridge-native").layout.buildDirectory.file("outputs/aar/asa-bridge-native-release.aar")
     inputs.file(bridgeApk)
+    inputs.file(bridgeNativeAar)
     outputs.dir(generatedAsaAssetsDir)
 
     doLast {
@@ -51,6 +53,12 @@ val bundleAsaBridgeRuntime by tasks.registering {
             "Lcom/asaforge/bridge/runtime/AsaBridgeComponentFactory;"
         )
         rootOut.resolve("asa-bridge-runtime.dex").writeBytes(bridgeDex)
+
+        ZipFile(bridgeNativeAar.get().asFile).use { zip ->
+            val soEntry = zip.getEntry("jni/arm64-v8a/libasa_bridge_native.so")
+                ?: error("Missing jni/arm64-v8a/libasa_bridge_native.so in asa-bridge-native-release.aar")
+            rootOut.resolve("libasa_bridge_native.so").writeBytes(zip.getInputStream(soEntry).use { it.readBytes() })
+        }
     }
 }
 
@@ -65,8 +73,8 @@ android {
         applicationId = "com.asaforge.launcher"
         minSdk = 28
         targetSdk = 36
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 110
+        versionName = "1.1.0"
     }
 
     signingConfigs {

@@ -8,20 +8,24 @@ import android.app.Activity;
 
 /**
  * Contract implemented by external .afmod modules.
- * New methods in future API versions MUST be Java default methods for binary backward compatibility.
+ * - Runtime initialization (onModuleInit) is strictly separated from host-ready lifecycle (onHostReady / onHostDetached).
+ * - Managed JVM exceptions are isolated per module (FAILED); native POSIX signals (SIGSEGV/SIGABRT)
+ *   cannot be caught by Java try/catch and will terminate the target process.
  */
 public interface AsaModuleEntry {
-    /**
-     * Called once after Application.attachBaseContext() has completed (Application Context is ready)
-     * and before the first Activity.onCreate().
-     * Managed JVM exceptions are caught and recorded as FAILED; native POSIX signals (SIGSEGV/SIGABRT)
-     * cannot be isolated by Java try/catch and will terminate the target process.
-     */
     void onModuleInit(AsaBridgeContext context);
 
     default void onActivityCreated(Activity activity, AsaBridgeContext context) {}
 
     default void onActivityDestroyed(Activity activity) {}
+
+    /** Invoked strictly after the authorized native/Lua host attaches and advertises capabilities. */
+    default void onHostReady(AsaHostInfo hostInfo, AsaBridgeContext context) {}
+
+    /** Invoked when the authorized native/Lua host detaches or resets its simulation session. */
+    default void onHostDetached() {}
+
+    default void onModuleShutdown() {}
 
     default String getDiagnosticSummary() {
         return "active";
