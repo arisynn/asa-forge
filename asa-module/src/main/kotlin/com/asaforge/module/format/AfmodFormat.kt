@@ -4,6 +4,7 @@
  */
 package com.asaforge.module.format
 
+import com.asaforge.guard.policy.ScopePolicy
 import com.asaforge.guard.security.Elf16KbValidator
 import com.asaforge.guard.security.SafeZipGuard
 import com.asaforge.guard.security.Sha256Util
@@ -82,6 +83,7 @@ data class AfmodManifest(
     val entryClass: String,
     val nativeLibraries: List<String>,
     val requestedCapabilities: List<String>,
+    val modificationScopes: List<String> = emptyList(),
     val dependencies: List<ModuleDependency>,
     val payloads: List<AfmodPayloadEntry>
 )
@@ -118,6 +120,7 @@ object AfmodBuilder {
         luaScripts: Map<String, ByteArray> = emptyMap(),
         moduleAssets: Map<String, ByteArray> = emptyMap(),
         requestedCapabilities: List<String> = emptyList(),
+        modificationScopes: List<String> = emptyList(),
         dependencies: List<ModuleDependency> = emptyList(),
         minAsaApiVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || requestedCapabilities.isNotEmpty()) 2 else 1,
         maxAsaApiVersion: Int = minAsaApiVersion,
@@ -129,6 +132,7 @@ object AfmodBuilder {
         require(minAsaApiVersion >= 1) { "minAsaApiVersion must be >= 1" }
         require(maxAsaApiVersion >= minAsaApiVersion) { "maxAsaApiVersion must be >= minAsaApiVersion" }
         require(schemaVersion in 1..2) { "schemaVersion must be 1 or 2" }
+        ScopePolicy.validateDeclaredScopes(modificationScopes)
 
         val payloadEntries = mutableListOf<AfmodPayloadEntry>()
         val zipPayloads = linkedMapOf<String, ByteArray>()
@@ -218,6 +222,7 @@ object AfmodBuilder {
             entryClass = entryClass,
             nativeLibBaseNames = libNames,
             requestedCapabilities = requestedCapabilities,
+            modificationScopes = modificationScopes,
             dependencies = dependencies,
             payloads = payloadEntries
         )
@@ -269,6 +274,7 @@ object AfmodBuilder {
         entryClass: String,
         nativeLibBaseNames: List<String>,
         requestedCapabilities: List<String>,
+        modificationScopes: List<String>,
         dependencies: List<ModuleDependency>,
         payloads: List<AfmodPayloadEntry>
     ): String {
@@ -278,6 +284,10 @@ object AfmodBuilder {
         val capsLine = if (schemaVersion >= 2) {
             val capsArr = requestedCapabilities.joinToString(",") { "\"${esc(it)}\"" }
             """  "requestedCapabilities": [$capsArr],""" + "\n"
+        } else ""
+        val scopesLine = if (modificationScopes.isNotEmpty()) {
+            val scopesArr = modificationScopes.joinToString(",") { "\"${esc(it)}\"" }
+            """  "modificationScopes": [$scopesArr],""" + "\n"
         } else ""
         val depsArr = dependencies.joinToString(",\n") { d ->
             """    {"moduleId":"${esc(d.moduleId)}","minVersionCode":${d.minVersionCode},"optional":${d.optional}}"""
@@ -302,7 +312,7 @@ object AfmodBuilder {
     "compatibleVersionCodes": [$compatArr]
   },
   "supportedAbis": [$abisArr],
-${capsLine}  "entrypoint": {
+${capsLine}${scopesLine}  "entrypoint": {
     "moduleClass": "${esc(entryClass)}",
     "nativeLibraries": [$libsArr]
   },
@@ -496,6 +506,7 @@ object AfmodParser {
             luaScripts = luaScripts,
             moduleAssets = moduleAssets,
             requestedCapabilities = manifest.requestedCapabilities,
+            modificationScopes = manifest.modificationScopes,
             dependencies = manifest.dependencies,
             publisherKeySha256 = sigReport.publisherKeySha256,
             publisherTrustLevel = sigReport.trustLevel.name
@@ -553,6 +564,10 @@ object AfmodParser {
         val caps = (root["requestedCapabilities"] as? List<*>)
             ?.mapNotNull { it as? String }
             ?: emptyList()
+        val scopes = (root["modificationScopes"] as? List<*>)
+            ?.mapNotNull { it as? String }
+            ?: emptyList()
+        ScopePolicy.validateDeclaredScopes(scopes)
 
         val deps = (root["dependencies"] as? List<*>)?.map { item ->
             val dm = item as? Map<String, Any?> ?: throw AfmodFormatException("Invalid dependency object.")
@@ -592,6 +607,7 @@ object AfmodParser {
             entryClass = reqStr(entryObj, "moduleClass"),
             nativeLibraries = nativeLibs,
             requestedCapabilities = caps,
+            modificationScopes = scopes,
             dependencies = deps,
             payloads = payloads
         )

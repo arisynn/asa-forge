@@ -8,6 +8,7 @@ import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.model.MultiModulePatchResult
 import com.asaforge.core.model.SplitSet
 import com.asaforge.core.signing.SigningManager
+import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.deps.DependencyResolver
@@ -40,7 +41,8 @@ object MultiModulePackager {
         builtinTrustedFingerprints: Set<String> = PublisherTrustStore.BUILTIN_TRUSTED_FINGERPRINTS,
         userPinnedFingerprints: Set<String> = emptySet(),
         enforcePublisherTrust: Boolean = true,
-        bridgeNativeLibsArm64: Map<String, ByteArray> = emptyMap()
+        bridgeNativeLibsArm64: Map<String, ByteArray> = emptyMap(),
+        targetRegistry: TargetRegistryStore = TargetRegistryStore()
     ): MultiModulePatchResult {
         val baseManifest = ApkInspector.parseManifestFromApk(cleanBaselineSplitSet.baseApk)
         val baselineInspection = ApkInspector.inspectSplitSet(cleanBaselineSplitSet)
@@ -67,7 +69,8 @@ object MultiModulePackager {
             builtinTrustedFingerprints = builtinTrustedFingerprints,
             userPinnedFingerprints = userPinnedFingerprints,
             enforcePublisherTrust = enforcePublisherTrust,
-            extraBridgeNativeLibs = bridgeNativeLibsArm64
+            extraBridgeNativeLibs = bridgeNativeLibsArm64,
+            targetRegistry = targetRegistry
         )
 
         if (outputDir.exists()) outputDir.deleteRecursively()

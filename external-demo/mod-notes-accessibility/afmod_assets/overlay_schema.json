@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "title": "Accessibility",
+  "accentHex": "#8D38FC",
+  "sections": [
+    {
+      "id": "reader",
+      "title": "Accessible Reader (AC-16 External App)",
+      "collapsed": false,
+      "controls": [
+        { "type": "toggle", "id": "high_contrast", "label": "High Contrast Typography", "default": true },
+        { "type": "slider", "id": "text_scale", "label": "Text Scale", "min": 1.0, "max": 2.0, "step": 0.25, "default": 1.25 }
+      ]
+    }
+  ]
+}

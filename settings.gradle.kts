@@ -37,3 +37,7 @@ include(":sample-modules:mod-zero-rebuild-proof")
 include(":sample-modules:mod-split-probe")
 include(":sample-modules:mod-lua-forge-kit")
 include(":sample-modules:mod-lua-vitality")
+
+// AC-16: Independent External Authorized App Outside Built-in Sandboxes (zero hardcode in launcher/core!)
+include(":external-demo:offline-notes")
+include(":external-demo:mod-notes-accessibility")

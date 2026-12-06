@@ -19,6 +19,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -26,15 +27,18 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.asaforge.core.inspector.ApkInspector
-import com.asaforge.core.inspector.WildDarknessReadOnlyValidator
+import com.asaforge.core.inspector.IntegritySignalScanner
 import com.asaforge.core.model.ApkInspectionReport
-import com.asaforge.core.model.WildDarknessCompatReport
 import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
 import com.asaforge.core.split.SplitApkManager
 import com.asaforge.guard.policy.TargetAuthorizationPolicy
+import com.asaforge.guard.policy.TargetEligibilityEvaluator
+import com.asaforge.guard.policy.TargetEvaluationReport
 import com.asaforge.guard.policy.TargetProfile
+import com.asaforge.guard.policy.TargetRegistryStore
+import com.asaforge.guard.policy.TargetStatus
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.launcher.security.KeystorePassphraseVault
@@ -54,10 +58,12 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "1.1.0"
+        private const val APP_VERSION = "1.2.0"
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
+        private const val REQ_IMPORT_TARGET_DESC = 4004
+        private const val REQ_INSPECT_EXTERNAL_APK = 4005
 
         private fun iconResForProfile(profile: TargetProfile): Int = when {
             profile.supportsLuaHost -> R.drawable.ic_spark_forge
@@ -97,6 +103,7 @@ class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var signingManager: SigningManager
     private lateinit var trustStore: PublisherTrustStore
+    private lateinit var targetRegistryStore: TargetRegistryStore
     private lateinit var registryStore: ModuleRegistryStore
     private lateinit var historyStore: InstallHistoryStore
     private lateinit var rollbackManager: ApkRollbackManager
@@ -114,7 +121,8 @@ class MainActivity : Activity() {
     private var selectedTargetPkg: String = TargetAuthorizationPolicy.SANDBOX_BASIC_PACKAGE
     private var deployedVersionsByPkg: MutableMap<String, Map<String, Int>> = mutableMapOf()
     private var lastInspectionByPkg: MutableMap<String, ApkInspectionReport?> = mutableMapOf()
-    private var wildDarknessCompat: WildDarknessCompatReport? = null
+    private var lastEvaluatedTargetReport: TargetEvaluationReport? = null
+    private var lastEvaluatedTargetLabel: String? = null
     private var launcherApkSha: String = "..."
     private var localTargetSignerSha: String = "..."
     private var showRawConsoleLog: Boolean = false
@@ -128,6 +136,7 @@ class MainActivity : Activity() {
 
         baselineVaultRoot = File(filesDir, "baselines")
         trustStore = PublisherTrustStore(File(filesDir, "trust/user_pinned_publishers.txt"))
+        targetRegistryStore = TargetRegistryStore(File(filesDir, "targets"), includeBuiltins = true)
         registryStore = ModuleRegistryStore(File(filesDir, "registry"), trustStore)
         historyStore = InstallHistoryStore(File(filesDir, "history/install_history.json"))
         rollbackManager = ApkRollbackManager(File(filesDir, "rollback"))
@@ -150,6 +159,7 @@ class MainActivity : Activity() {
                         showBanner("Aplikasi berhasil dipasang!", EMERALD_OK, R.drawable.ic_check_circle)
                         toast("Pemasangan berhasil!")
                         executor.execute {
+                            savedOutputDirFor(selectedTargetPkg).deleteRecursively()
                             historyStore.append(
                                 action = "INSTALL_SESSION",
                                 targetPackage = selectedTargetPkg,
@@ -355,8 +365,8 @@ class MainActivity : Activity() {
     }
 
     private fun savedOutputDirFor(pkg: String): File = File(filesDir, "patched_outputs/$pkg")
-    private fun authorizedProfiles(): List<TargetProfile> = TargetAuthorizationPolicy.getLauncherAuthorizedProfiles()
-    private fun targetMetaFor(pkg: String): TargetProfile = TargetAuthorizationPolicy.resolveProfile(pkg)
+    private fun authorizedProfiles(): List<TargetProfile> = TargetAuthorizationPolicy.getLauncherAuthorizedProfiles(targetRegistryStore)
+    private fun targetMetaFor(pkg: String): TargetProfile = TargetAuthorizationPolicy.resolveProfile(pkg, targetRegistryStore)
     private fun targetShortName(pkg: String): String = targetMetaFor(pkg).shortName
 
     private fun refreshAllInspections() {
@@ -376,13 +386,6 @@ class MainActivity : Activity() {
                     logLine("Inspect warning (${target.packageName}): ${err.message}")
                 }
             }
-
-            wildDarknessCompat = runCatching {
-                InstalledPackageHelper.findInstalledSplitSet(
-                    this,
-                    TargetAuthorizationPolicy.WILD_DARKNESS_PACKAGE
-                )?.let { WildDarknessReadOnlyValidator.validate(ApkInspector.inspectSplitSet(it)) }
-            }.getOrNull()
 
             runOnUiThread { renderActiveTab() }
         }
@@ -413,12 +416,18 @@ class MainActivity : Activity() {
     private fun renderAppsTab() {
         tabContentContainer.addView(sectionHeader("PILIH APLIKASI TARGET"))
 
-        // High-Contrast Target Switcher Cards
-        val selectorRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // High-Contrast Horizontally Scrollable Target Switcher Cards (scales dynamically with TargetRegistry!)
+        val selectorScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = marginBottom(14)
         }
+        val selectorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
         val profiles = authorizedProfiles()
+        if (profiles.none { it.packageName == selectedTargetPkg } && profiles.isNotEmpty()) {
+            selectedTargetPkg = profiles.first().packageName
+        }
         for ((idx, target) in profiles.withIndex()) {
             val isSel = (target.packageName == selectedTargetPkg)
             val rep = lastInspectionByPkg[target.packageName]
@@ -448,8 +457,8 @@ class MainActivity : Activity() {
                 } else {
                     roundedBox(SURFACE_CARD, STROKE_SUBTLE, 16)
                 }
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < profiles.lastIndex) marginEnd = dp(6)
+                layoutParams = LinearLayout.LayoutParams(dp(138), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx < profiles.lastIndex) marginEnd = dp(8)
                 }
                 setOnClickListener {
                     selectedTargetPkg = target.packageName
@@ -500,7 +509,8 @@ class MainActivity : Activity() {
             }
             selectorRow.addView(pillCard)
         }
-        tabContentContainer.addView(selectorRow)
+        selectorScroll.addView(selectorRow)
+        tabContentContainer.addView(selectorScroll)
 
         // Hero Card for Selected Target
         val targetMeta = targetMetaFor(selectedTargetPkg)
@@ -680,46 +690,137 @@ class MainActivity : Activity() {
         }
         tabContentContainer.addView(heroCard)
 
-        // Read-Only Protection Card: The Wild Darkness
-        tabContentContainer.addView(sectionHeader("PERLINDUNGAN APLIKASI PIHAK KETIGA"))
-        val km2 = wildDarknessCompat
+        // Dynamic General-Purpose Target Registry & 5-State Inspector Card
+        tabContentContainer.addView(sectionHeader("TARGET REGISTRY & INSPEKSI APLIKASI"))
         tabContentContainer.addView(makeCard().apply {
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = marginBottom(8)
+            addView(TextView(this@MainActivity).apply {
+                text = "Dukungan Aplikasi Modular Fleksibel"
+                textSize = 15.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(TEXT_PRIMARY)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Tambahkan target baru lewat file .target.json atau inspeksi aplikasi/APK mana pun secara baca-saja tanpa perlu rebuild Asa Forge."
+                textSize = 11.5f
+                setTextColor(TEXT_SECONDARY)
+                setPadding(0, dp(4), 0, dp(10))
+            })
 
-                addView(LinearLayout(this@MainActivity).apply {
-                    gravity = Gravity.CENTER
-                    background = roundedBox(AMBER_BG, AMBER_WARN, 12)
-                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) }
-                    addView(tintedIcon(R.drawable.ic_shield_lock, AMBER_WARN, 20))
+            val actionRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = marginBottom(8)
+            }
+            actionRow.addView(iconChip("Impor Target (.json)", R.drawable.ic_plus_circle, LILAC_SOFT) {
+                launchTargetDescriptorPicker()
+            })
+            actionRow.addView(iconChip("Inspeksi Aplikasi / APK", R.drawable.ic_shield_lock, CYAN_INFO) {
+                showInspectTargetChoiceDialog()
+            })
+            addView(actionRow)
+
+            // List user-registered external targets
+            val externalDescs = targetRegistryStore.listAllDescriptors().filter { !it.builtIn }
+            if (externalDescs.isNotEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Target Eksternal Terdaftar (${externalDescs.size})"
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(TEXT_MUTED)
+                    setPadding(0, dp(6), 0, dp(4))
                 })
+                for (d in externalDescs) {
+                    addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 10)
+                        layoutParams = marginBottom(6)
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${d.displayName} (${d.authorizationBasis.name})"
+                                textSize = 12f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(TEXT_PRIMARY)
+                            })
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${d.packageName} • ${d.hostContract.name}"
+                                textSize = 10.5f
+                                setTextColor(TEXT_MUTED)
+                            })
+                        })
+                        addView(iconChip("Hapus", R.drawable.ic_trash, ROSE_DANGER) {
+                            targetRegistryStore.removeUserDescriptor(d.packageName)
+                            if (selectedTargetPkg == d.packageName) {
+                                selectedTargetPkg = TargetAuthorizationPolicy.SANDBOX_BASIC_PACKAGE
+                            }
+                            showBanner("Target ${d.displayName} dihapus dari registry.", TEXT_SECONDARY, R.drawable.ic_info)
+                            refreshAllInspections()
+                        })
+                    })
+                }
+            }
+
+            // Latest 5-State Evaluation Report (SUPPORTED / UNSUPPORTED / INCOMPATIBLE / AUTHORIZATION_REQUIRED / TECHNICALLY_BLOCKED)
+            val evalRep = lastEvaluatedTargetReport
+            if (evalRep != null) {
+                val (fg, bg) = when (evalRep.status) {
+                    TargetStatus.SUPPORTED -> EMERALD_OK to EMERALD_BG
+                    TargetStatus.UNSUPPORTED -> CYAN_INFO to SURFACE_ELEVATED
+                    TargetStatus.INCOMPATIBLE -> AMBER_WARN to AMBER_BG
+                    TargetStatus.AUTHORIZATION_REQUIRED -> AMBER_WARN to AMBER_BG
+                    TargetStatus.TECHNICALLY_BLOCKED -> ROSE_DANGER to ROSE_BG
+                }
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 12)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(6) }
                     addView(TextView(this@MainActivity).apply {
-                        text = "The Wild Darkness"
-                        textSize = 15f
+                        text = lastEvaluatedTargetLabel ?: evalRep.packageName
+                        textSize = 13.5f
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(TEXT_PRIMARY)
                     })
                     addView(TextView(this@MainActivity).apply {
-                        text = if (km2 == null) {
-                            "Tidak terpasang di perangkat"
-                        } else {
-                            "v${km2.versionName} • ${km2.splitCount} paket • Mode Baca Saja"
-                        }
+                        text = evalRep.packageName
+                        textSize = 11f
+                        setTextColor(TEXT_MUTED)
+                        setPadding(0, 0, 0, dp(6))
+                    })
+                    addView(statusPill("${evalRep.status.name} • ${evalRep.status.labelId}", fg, bg).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = evalRep.primaryReason
                         textSize = 11.5f
                         setTextColor(TEXT_SECONDARY)
                     })
+                    if (evalRep.indications.isNotEmpty()) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = "Indikasi Teknis (Non-Blokir): " + evalRep.indications.joinToString(", ") { it.code }
+                            textSize = 10.5f
+                            setTextColor(CYAN_INFO)
+                            setPadding(0, dp(5), 0, 0)
+                        })
+                    }
+                    if (evalRep.verifiedBarriers.isNotEmpty()) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = "Penghalang Terverifikasi: " + evalRep.verifiedBarriers.joinToString(", ") { it.code }
+                            textSize = 10.5f
+                            setTextColor(ROSE_DANGER)
+                            setPadding(0, dp(4), 0, 0)
+                        })
+                    }
                 })
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = "Aplikasi tanpa otorisasi resmi dikunci otomatis ke mode inspeksi aman."
-                textSize = 11.5f
-                setTextColor(TEXT_MUTED)
-            })
+            }
         })
     }
 
@@ -1157,7 +1258,8 @@ class MainActivity : Activity() {
                     builtinTrustedFingerprints = trustStore.getBuiltinFingerprints(),
                     userPinnedFingerprints = trustStore.getUserPinnedFingerprints(),
                     enforcePublisherTrust = true,
-                    bridgeNativeLibsArm64 = bridgeNativeLibs
+                    bridgeNativeLibsArm64 = bridgeNativeLibs,
+                    targetRegistry = targetRegistryStore
                 )
                 stagingDir.deleteRecursively()
 
@@ -1368,6 +1470,162 @@ class MainActivity : Activity() {
             REQ_IMPORT_AFMOD -> handleSafAfmodImport(uri)
             REQ_EXPORT_AFMOD -> handleSafAfmodExport(uri)
             REQ_EXPORT_DIAG -> handleSafDiagExport(uri)
+            REQ_IMPORT_TARGET_DESC -> handleSafTargetDescriptorImport(uri)
+            REQ_INSPECT_EXTERNAL_APK -> handleSafExternalApkInspect(uri)
+        }
+    }
+
+    private fun launchTargetDescriptorPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_IMPORT_TARGET_DESC)
+    }
+
+    private fun launchExternalApkInspectorPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_INSPECT_EXTERNAL_APK)
+    }
+
+    private fun showInspectTargetChoiceDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Inspeksi Aplikasi / APK")
+            .setItems(arrayOf("Pilih Aplikasi Terpasang", "Pilih File .apk Offline (SAF)")) { _, which ->
+                if (which == 0) showInstalledAppPickerForInspect() else launchExternalApkInspectorPicker()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showInstalledAppPickerForInspect() {
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = packageManager.queryIntentActivities(mainIntent, 0)
+            .mapNotNull { ri ->
+                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                if (pkg == packageName) return@mapNotNull null
+                val label = ri.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                pkg to label
+            }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+
+        if (apps.isEmpty()) {
+            toast("Tidak ada aplikasi peluncur yang ditemukan.")
+            return
+        }
+        val labels = apps.map { "${it.second}\n(${it.first})" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Pilih Aplikasi untuk Inspeksi")
+            .setItems(labels) { _, which ->
+                val (pkg, label) = apps[which]
+                inspectInstalledTarget(pkg, label)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun inspectInstalledTarget(pkg: String, label: String) {
+        loadingOverlay.show("Menginspeksi $label", "Menganalisis kompatibilitas & sinyal integritas...", 0.5f)
+        executor.execute {
+            runCatching {
+                val splitSet = InstalledPackageHelper.findInstalledSplitSet(this, pkg)
+                    ?: error("Gagal mengakses paket APK untuk $pkg.")
+                val report = ApkInspector.inspectSplitSet(splitSet)
+                val signals = IntegritySignalScanner.scan(report)
+                val eval = TargetEligibilityEvaluator.evaluate(
+                    packageName = report.manifest.packageName,
+                    targetVersionCode = report.manifest.versionCode,
+                    targetAbis = report.allAbis,
+                    descriptor = targetRegistryStore.findDescriptor(report.manifest.packageName),
+                    detectedSignals = signals
+                )
+                lastEvaluatedTargetReport = eval
+                lastEvaluatedTargetLabel = "$label (v${report.manifest.versionName})"
+                logLine("INSPECT_TARGET $pkg -> status=${eval.status.name} indications=${eval.indications.map { it.code }} barriers=${eval.verifiedBarriers.map { it.code }}")
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    showBanner("Inspeksi $label: ${eval.status.name} (${eval.status.labelId})", CYAN_INFO, R.drawable.ic_info)
+                    renderActiveTab()
+                }
+            }.onFailure { err ->
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    showBanner("Gagal menginspeksi $label: ${err.message}", ROSE_DANGER, R.drawable.ic_info)
+                }
+            }
+        }
+    }
+
+    private fun handleSafTargetDescriptorImport(uri: Uri) {
+        loadingOverlay.show("Memverifikasi Target", "Memvalidasi TargetDescriptor (.target.json)...", 0.5f)
+        executor.execute {
+            runCatching {
+                val raw = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: error("Gagal membaca file target descriptor.")
+                val desc = targetRegistryStore.importDescriptorJson(raw)
+                historyStore.append(
+                    action = "REGISTER_TARGET",
+                    targetPackage = desc.packageName,
+                    summary = "Mendaftarkan ${desc.displayName} (${desc.authorizationBasis.name})"
+                )
+                logLine("TARGET_REGISTERED: ${desc.packageName} (${desc.displayName}, basis=${desc.authorizationBasis})")
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
+                        selectedTargetPkg = desc.packageName
+                    }
+                    showBanner("Target ${desc.displayName} terdaftar di Target Registry!", EMERALD_OK, R.drawable.ic_check_circle)
+                    refreshAllInspections()
+                }
+            }.onFailure { err ->
+                logLine("TARGET_IMPORT_REJECTED: ${err.message}")
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    showBanner("Descriptor ditolak: ${err.message}", ROSE_DANGER, R.drawable.ic_info)
+                }
+            }
+        }
+    }
+
+    private fun handleSafExternalApkInspect(uri: Uri) {
+        loadingOverlay.show("Menginspeksi APK", "Membaca manifest & sinyal integritas secara offline...", 0.5f)
+        executor.execute {
+            val tmpApk = File(cacheDir, "inspect_external_${System.currentTimeMillis()}.apk")
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    tmpApk.outputStream().use { output -> input.copyTo(output) }
+                } ?: error("Gagal membaca file APK.")
+                val report = ApkInspector.inspectSingle(tmpApk)
+                val signals = IntegritySignalScanner.scan(report)
+                val eval = TargetEligibilityEvaluator.evaluate(
+                    packageName = report.manifest.packageName,
+                    targetVersionCode = report.manifest.versionCode,
+                    targetAbis = report.allAbis,
+                    descriptor = targetRegistryStore.findDescriptor(report.manifest.packageName),
+                    detectedSignals = signals
+                )
+                lastEvaluatedTargetReport = eval
+                lastEvaluatedTargetLabel = "${report.manifest.packageName} (v${report.manifest.versionName} • Offline APK)"
+                logLine("INSPECT_APK ${report.manifest.packageName} -> status=${eval.status.name}")
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    showBanner("Inspeksi APK selesai: ${eval.status.name}", CYAN_INFO, R.drawable.ic_info)
+                    renderActiveTab()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    showBanner("Gagal menginspeksi APK: ${e.message}", ROSE_DANGER, R.drawable.ic_info)
+                }
+            } finally {
+                tmpApk.delete()
+            }
         }
     }
 
@@ -1399,7 +1657,7 @@ class MainActivity : Activity() {
                     logLine("IMPORT_OK: ${m.moduleId} v${m.version} (${sig.trustLevel}) for ${m.targetPackage}")
                     runOnUiThread {
                         loadingOverlay.dismiss()
-                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage)) {
+                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage, targetRegistryStore)) {
                             selectedTargetPkg = m.targetPackage
                         }
                         val targetLabel = targetShortName(m.targetPackage)
@@ -1428,7 +1686,7 @@ class MainActivity : Activity() {
                                     historyStore.append("IMPORT_AFMOD", m.targetPackage, "Menyetujui & menambahkan ${m.name} v${m.version}", listOf(m.moduleId), preview.archiveSha256)
                                     logLine("PINNED_AND_IMPORTED: ${m.moduleId}")
                                     runOnUiThread {
-                                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage)) {
+                                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage, targetRegistryStore)) {
                                             selectedTargetPkg = m.targetPackage
                                         }
                                         showBanner("${m.name} v${m.version} berhasil diimpor!", EMERALD_OK, R.drawable.ic_check_circle)

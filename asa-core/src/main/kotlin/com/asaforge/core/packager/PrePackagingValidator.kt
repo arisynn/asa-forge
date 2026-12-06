@@ -4,8 +4,12 @@
  */
 package com.asaforge.core.packager
 
+import com.asaforge.core.inspector.IntegritySignalScanner
 import com.asaforge.core.model.ApkInspectionReport
-import com.asaforge.guard.policy.TargetAuthorizationPolicy
+import com.asaforge.guard.policy.TargetAuthorizationException
+import com.asaforge.guard.policy.TargetEligibilityEvaluator
+import com.asaforge.guard.policy.TargetRegistryStore
+import com.asaforge.guard.policy.TargetStatus
 import com.asaforge.guard.security.Elf16KbValidator
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
@@ -17,17 +21,21 @@ class PackagingCompatibilityException(message: String) : IllegalArgumentExceptio
 
 /**
  * Unified pre-packaging security & compatibility validator shared by both AsaLauncher and AsaForgeCli.
- * Enforces:
- * 1. Target authorization policy (fail-closed; orthogonal to publisher trust).
+ *
+ * Independently enforces (never relying on declarative modificationScopes as a code security guarantee):
+ * 1. Dynamic Target Registry eligibility (5-state evaluation: SUPPORTED vs UNSUPPORTED / INCOMPATIBLE /
+ *    AUTHORIZATION_REQUIRED / TECHNICALLY_BLOCKED, distinguishing INDICATION from VERIFIED_BARRIER).
  * 2. Exact targetPackage match per module.
- * 3. Target versionCode compatibility (when declared by module).
+ * 3. Target versionCode compatibility (when declared by module or TargetDescriptor).
  * 4. ABI compatibility (ARM64 + overlap with host split ABIs).
  * 5. Live publisher trust re-verification against current trusted fingerprints.
  * 6. Negotiated API version bounds.
- * 7. ARM64 16 KB ELF alignment for every module native library.
+ * 7. ARM64 16 KB ELF alignment for every module & bridge native library.
  * 8. Zero native library collisions against host base APK AND all split APKs (never silently overwrite).
  */
 object PrePackagingValidator {
+
+    private val defaultRegistry = TargetRegistryStore(storeDir = null, includeBuiltins = true)
 
     fun validate(
         baselineInspection: ApkInspectionReport,
@@ -35,14 +43,38 @@ object PrePackagingValidator {
         builtinTrustedFingerprints: Set<String> = PublisherTrustStore.BUILTIN_TRUSTED_FINGERPRINTS,
         userPinnedFingerprints: Set<String> = emptySet(),
         enforcePublisherTrust: Boolean = true,
-        extraBridgeNativeLibs: Map<String, ByteArray> = emptyMap()
+        extraBridgeNativeLibs: Map<String, ByteArray> = emptyMap(),
+        targetRegistry: TargetRegistryStore = defaultRegistry
     ) {
         val targetPkg = baselineInspection.manifest.packageName
         val targetVersionCode = baselineInspection.manifest.versionCode
         val hostAbis = baselineInspection.allAbis
 
-        // 1. Target authorization (fail-closed)
-        TargetAuthorizationPolicy.assertPatchAuthorized(targetPkg)
+        // 1. Dynamic Target Registry evaluation (independent of publisher trust; never blocks on commercial/Play Store alone)
+        val descriptor = targetRegistry.findDescriptor(targetPkg)
+        val detectedSignals = IntegritySignalScanner.scan(baselineInspection)
+        val allRequestedScopes = orderedModules.flatMap { it.modificationScopes }
+        val requiresLuaHost = orderedModules.any { it.luaScripts.isNotEmpty() || "LUA_54" in it.requestedCapabilities }
+        val eval = TargetEligibilityEvaluator.evaluate(
+            packageName = targetPkg,
+            targetVersionCode = targetVersionCode,
+            targetAbis = hostAbis,
+            descriptor = descriptor,
+            detectedSignals = detectedSignals,
+            requestedModuleScopes = allRequestedScopes,
+            requiresLuaHost = requiresLuaHost
+        )
+        if (!eval.canPatch) {
+            when (eval.status) {
+                TargetStatus.INCOMPATIBLE -> throw PackagingCompatibilityException(
+                    "Target '$targetPkg' is INCOMPATIBLE: ${eval.primaryReason}"
+                )
+                else -> throw TargetAuthorizationException(
+                    "Target '$targetPkg' cannot be patched [status=${eval.status.name}]: ${eval.primaryReason}",
+                    status = eval.status
+                )
+            }
+        }
 
         // Collect ALL host native libraries across base APK and EVERY split APK
         val hostLibToApk = linkedMapOf<String, String>()
@@ -100,7 +132,7 @@ object PrePackagingValidator {
                 )
             }
 
-            // 5. Live publisher trust re-verification (prevents stale registry trust after revocation!)
+            // 5. Live publisher trust re-verification (independent of modificationScopes!)
             if (enforcePublisherTrust) {
                 val fp = mod.publisherKeySha256.uppercase()
                 val liveTrusted = fp.isNotBlank() && (fp in normalizedBuiltin || fp in normalizedPinned)

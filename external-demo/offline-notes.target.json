@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "packageName": "org.karisyono.offlinenotes",
+  "displayName": "Offline Notes",
+  "shortName": "Offline Notes",
+  "kindLabel": "External App",
+  "engineFamily": "ANDROID_JVM",
+  "hostContract": "JVM_APP_COMPONENT_FACTORY",
+  "distributionChannel": "DIRECT_APK",
+  "commercial": false,
+  "authorization": {
+    "basis": "OPEN_SOURCE_PERMISSIVE",
+    "reference": "Open-source MPL-2.0 standalone Offline Notes application (AC-16 external authorized target)"
+  },
+  "technicalProfile": {
+    "requiredAbis": ["arm64-v8a"],
+    "minTargetVersionCode": 1,
+    "maxTargetVersionCode": 10,
+    "multiSplitSupported": false,
+    "supportsLuaHost": false,
+    "requiresNativeBridge": false
+  },
+  "allowedScopes": [
+    "UI_CUSTOMIZATION",
+    "ACCESSIBILITY",
+    "OFFLINE_QOL"
+  ],
+  "verifiedBarriers": [],
+  "description": "Independent open-source Offline Notes app integrated via Dynamic Target Registry with zero hardcoded launcher references.",
+  "showInLauncherSwitcher": true
+}

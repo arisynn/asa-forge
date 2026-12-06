@@ -5,10 +5,12 @@
 package com.asaforge.core.cli
 
 import com.asaforge.core.inspector.ApkInspector
-import com.asaforge.core.inspector.WildDarknessReadOnlyValidator
+import com.asaforge.core.inspector.IntegritySignalScanner
 import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.SplitApkManager
+import com.asaforge.guard.policy.TargetEligibilityEvaluator
+import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.format.AfmodBuilder
@@ -18,39 +20,60 @@ import java.io.File
 import kotlin.system.exitProcess
 
 /**
- * Asa Forge CLI for CI & offline tooling: inspect, build-afmod, build-afmod-v2, verify-afmod, patch-afmod.
+ * Asa Forge CLI for CI & offline tooling: inspect, inspect-target, build-afmod, build-afmod-v2, verify-afmod, patch-afmod.
  */
 fun main(args: Array<String>) {
     if (args.isEmpty()) {
         System.err.println(
             "Usage:\n" +
                 "  inspect <apk-or-dir>\n" +
+                "  inspect-target [--target-descriptor <file.target.json>] <apk-or-dir>\n" +
                 "  build-afmod <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
-                "  build-afmod-v2 <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <luaDirOrDash> <assetsDirOrDash> <capsCsvOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
+                "  build-afmod-v2 [--scopes <csv>] <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <luaDirOrDash> <assetsDirOrDash> <capsCsvOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
                 "  verify-afmod [--allow-unpinned-test-key] <afmodPath>\n" +
-                "  patch-afmod [--allow-unpinned-test-key] [--bridge-so <path>] <targetApkOrDir> <bridgeDex> <outDir> <keystoreP12> <afmod1> [afmod2 ...]"
+                "  patch-afmod [--allow-unpinned-test-key] [--bridge-so <path>] [--target-descriptor <file.target.json>] <targetApkOrDir> <bridgeDex> <outDir> <keystoreP12> <afmod1> [afmod2 ...]"
         )
         exitProcess(1)
     }
 
     when (args[0]) {
-        "inspect" -> {
-            val input = File(args[1])
+        "inspect", "inspect-target" -> {
+            val registry = TargetRegistryStore(storeDir = null, includeBuiltins = true)
+            val positional = mutableListOf<String>()
+            var idx = 1
+            while (idx < args.size) {
+                when (args[idx]) {
+                    "--target-descriptor" -> {
+                        require(idx + 1 < args.size) { "--target-descriptor requires a file path" }
+                        registry.importDescriptorJson(File(args[++idx]).readBytes())
+                    }
+                    else -> positional += args[idx]
+                }
+                idx++
+            }
+            val input = File(positional.first())
             val splitSet = if (input.isDirectory) {
                 SplitApkManager.resolveFromDirectory(input)
             } else {
                 SplitApkManager.resolveFromFiles(listOf(input))
             }
             val report = ApkInspector.inspectSplitSet(splitSet)
+            val signals = IntegritySignalScanner.scan(report)
+            val eval = TargetEligibilityEvaluator.evaluate(
+                packageName = report.manifest.packageName,
+                targetVersionCode = report.manifest.versionCode,
+                targetAbis = report.allAbis,
+                descriptor = registry.findDescriptor(report.manifest.packageName),
+                detectedSignals = signals
+            )
             println("Package: ${report.manifest.packageName}")
             println("Version: ${report.manifest.versionName} (${report.manifest.versionCode})")
             println("AppComponentFactory: ${report.manifest.appComponentFactory}")
             println("DeployedModules: ${report.deployedModuleIds}")
             println("SignedVerified: ${report.signing.verified} (v3=${report.signing.v3Scheme})")
-            if (report.manifest.packageName == WildDarknessReadOnlyValidator.PACKAGE_NAME) {
-                val c = WildDarknessReadOnlyValidator.validate(report)
-                println("WildDarkness Policy: ${c.policyMode} | Eligible: ${c.eligibleForPatching}")
-            }
+            println("TargetStatus: ${eval.status.name} | CanPatch: ${eval.canPatch}")
+            println("PrimaryReason: ${eval.primaryReason}")
+            println("Indications: ${eval.indications.map { it.code }} | VerifiedBarriers: ${eval.verifiedBarriers.map { it.code }}")
         }
 
         "build-afmod" -> {
@@ -97,27 +120,40 @@ fun main(args: Array<String>) {
         }
 
         "build-afmod-v2" -> {
-            require(args.size >= 16) { "Expected 15 args for build-afmod-v2." }
-            val moduleId = args[1]
-            val name = args[2].replace("_", " ")
-            val version = args[3]
-            val versionCode = args[4].toInt()
-            val targetPkg = args[5]
-            val entryClass = args[6]
-            val dexBytes = File(args[7]).readBytes()
-            val nativeLibs = if (args[8] != "-" && File(args[8]).exists()) {
-                val f = File(args[8])
+            var scopes = emptyList<String>()
+            val positional = mutableListOf<String>()
+            var idx = 1
+            while (idx < args.size) {
+                when (args[idx]) {
+                    "--scopes" -> {
+                        require(idx + 1 < args.size) { "--scopes requires CSV value" }
+                        scopes = args[++idx].split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    }
+                    else -> positional += args[idx]
+                }
+                idx++
+            }
+            require(positional.size >= 15) { "Expected 15 positional args for build-afmod-v2." }
+            val moduleId = positional[0]
+            val name = positional[1].replace("_", " ")
+            val version = positional[2]
+            val versionCode = positional[3].toInt()
+            val targetPkg = positional[4]
+            val entryClass = positional[5]
+            val dexBytes = File(positional[6]).readBytes()
+            val nativeLibs = if (positional[7] != "-" && File(positional[7]).exists()) {
+                val f = File(positional[7])
                 mapOf(f.name to f.readBytes())
             } else emptyMap()
-            val cfgJson = if (args[9] != "-" && File(args[9]).exists()) File(args[9]).readText() else null
-            val luaScripts = readDirPayloads(args[10])
-            val assets = readDirPayloads(args[11])
-            val caps = if (args[12] != "-" && args[12].isNotBlank()) {
-                args[12].split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val cfgJson = if (positional[8] != "-" && File(positional[8]).exists()) File(positional[8]).readText() else null
+            val luaScripts = readDirPayloads(positional[9])
+            val assets = readDirPayloads(positional[10])
+            val caps = if (positional[11] != "-" && positional[11].isNotBlank()) {
+                positional[11].split(',').map { it.trim() }.filter { it.isNotEmpty() }
             } else emptyList()
-            val privKey = PublisherTrustStore.loadEd25519PrivateKey(File(args[13]).readBytes())
-            val pubKeyDer = File(args[14]).readBytes()
-            val outAfmod = File(args[15])
+            val privKey = PublisherTrustStore.loadEd25519PrivateKey(File(positional[12]).readBytes())
+            val pubKeyDer = File(positional[13]).readBytes()
+            val outAfmod = File(positional[14])
 
             val afmodBytes = AfmodBuilder.buildSignedAfmod(
                 moduleId = moduleId,
@@ -136,6 +172,7 @@ fun main(args: Array<String>) {
                 luaScripts = luaScripts,
                 moduleAssets = assets,
                 requestedCapabilities = caps,
+                modificationScopes = scopes,
                 minAsaApiVersion = 2,
                 maxAsaApiVersion = 2,
                 schemaVersion = 2,
@@ -144,7 +181,7 @@ fun main(args: Array<String>) {
             )
             outAfmod.parentFile?.mkdirs()
             outAfmod.writeBytes(afmodBytes)
-            println("AFMOD_V2_BUILT_OK file=${outAfmod.name} lua=${luaScripts.size} assets=${assets.size} bytes=${afmodBytes.size} sha256=${ApkInspector.sha256Hex(outAfmod)}")
+            println("AFMOD_V2_BUILT_OK file=${outAfmod.name} lua=${luaScripts.size} assets=${assets.size} scopes=$scopes bytes=${afmodBytes.size} sha256=${ApkInspector.sha256Hex(outAfmod)}")
         }
 
         "verify-afmod" -> {
@@ -167,13 +204,14 @@ fun main(args: Array<String>) {
             println(
                 "AFMOD_VERIFIED_OK id=${parsed.manifest.moduleId} v=${parsed.manifest.version} " +
                     "schema=${parsed.manifest.schemaVersion} negotiatedApi=v${parsed.negotiatedApiVersion} " +
-                    "trust=${parsed.signatureReport.trustLevel} pub=${parsed.signatureReport.publisherKeySha256}"
+                    "scopes=${parsed.manifest.modificationScopes} trust=${parsed.signatureReport.trustLevel} pub=${parsed.signatureReport.publisherKeySha256}"
             )
         }
 
         "patch-afmod" -> {
             var allowUnpinned = false
             var bridgeSoPath: String? = null
+            val registry = TargetRegistryStore(storeDir = null, includeBuiltins = true)
             val positional = mutableListOf<String>()
             var idx = 1
             while (idx < args.size) {
@@ -182,6 +220,10 @@ fun main(args: Array<String>) {
                     "--bridge-so" -> {
                         require(idx + 1 < args.size) { "--bridge-so requires a path" }
                         bridgeSoPath = args[++idx]
+                    }
+                    "--target-descriptor" -> {
+                        require(idx + 1 < args.size) { "--target-descriptor requires a file path" }
+                        registry.importDescriptorJson(File(args[++idx]).readBytes())
                     }
                     else -> positional += args[idx]
                 }
@@ -223,7 +265,8 @@ fun main(args: Array<String>) {
                 outputDir = outDir,
                 signingManager = SigningManager(keystore),
                 enforcePublisherTrust = !allowUnpinned,
-                bridgeNativeLibsArm64 = bridgeNativeLibs
+                bridgeNativeLibsArm64 = bridgeNativeLibs,
+                targetRegistry = registry
             )
             stagingDir.deleteRecursively()
 

@@ -177,12 +177,14 @@ jobs:
             :sample-modules:mod-split-probe:assembleRelease \
             :sample-modules:mod-lua-forge-kit:assembleRelease \
             :sample-modules:mod-lua-vitality:assembleRelease \
+            :external-demo:offline-notes:assembleDebug \
+            :external-demo:mod-notes-accessibility:assembleRelease \
             --stacktrace
 
           mkdir -p "${ROOT}/build/ci_afmod/raw" "${ROOT}/build/ci_afmod/dist" \
             "${ROOT}/build/ci_afmod/out_basic" "${ROOT}/build/ci_afmod/out_split" \
-            "${ROOT}/build/ci_afmod/out_lua" "${ROOT}/build/ci_afmod/v100_frozen" \
-            "${ROOT}/build/ci_afmod/out_v100_compat"
+            "${ROOT}/build/ci_afmod/out_lua" "${ROOT}/build/ci_afmod/out_external" \
+            "${ROOT}/build/ci_afmod/v100_frozen" "${ROOT}/build/ci_afmod/out_v100_compat"
 
           python3 - << 'PY'
           import zipfile
@@ -231,6 +233,10 @@ jobs:
                       "build/ci_afmod/raw/vitality.dex")
           with zipfile.ZipFile("sample-modules/mod-lua-vitality/build/outputs/apk/release/mod-lua-vitality-release-unsigned.apk") as z:
               open("build/ci_afmod/raw/libasa_vitality.so", "wb").write(z.read("lib/arm64-v8a/libasa_vitality.so"))
+
+          extract_dex("external-demo/mod-notes-accessibility/build/outputs/apk/release/mod-notes-accessibility-release-unsigned.apk",
+                      b"Lorg/karisyono/mod/notes_accessibility/NotesAccessibilityModule;",
+                      "build/ci_afmod/raw/notes_accessibility.dex")
           PY
 
           PRIV="${RUNNER_TEMP}/asa_keys/pub_priv.pkcs8.der"
@@ -242,9 +248,12 @@ jobs:
           gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.zero_rebuild Zero_Rebuild_Proof 1.1.0 110 com.asaforge.sandbox.basic com.asaforge.samples.zerorebuild.ZeroRebuildModule ${ROOT}/build/ci_afmod/raw/zerorebuild.dex - ${ROOT}/build/ci_afmod/raw/zerorebuild_defaults_110.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-zero-rebuild-1.1.0.afmod"
           gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.split_probe Split_Host_Probe 1.0.0 100 com.asaforge.sandbox.split com.asaforge.samples.splitprobe.SplitProbeModule ${ROOT}/build/ci_afmod/raw/splitprobe.dex - - ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-split-probe-1.0.0.afmod"
 
-          # API v2 Lua + Native C ABI + Declarative Overlay modules
-          gradle :asa-core:runCli --args="build-afmod-v2 com.asaforge.mod.lua_forge_kit Lua_Forge_Kit 1.0.0 100 com.asaforge.sandbox.lua com.asaforge.samples.forgekit.ForgeKitModule ${ROOT}/build/ci_afmod/raw/forgekit.dex - - ${ROOT}/sample-modules/mod-lua-forge-kit/payloads/lua ${ROOT}/sample-modules/mod-lua-forge-kit/payloads/assets LUA_54,FRAME_QUEUE,OVERLAY_UI,ASSETS,ITEM_SPAWN,INVENTORY_TX,CRAFTING,SIM_SPEED ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-lua-forge-kit-1.0.0.afmod"
-          gradle :asa-core:runCli --args="build-afmod-v2 com.asaforge.mod.lua_vitality Lua_Vitality_Native 1.0.0 100 com.asaforge.sandbox.lua com.asaforge.samples.vitality.VitalityModule ${ROOT}/build/ci_afmod/raw/vitality.dex ${ROOT}/build/ci_afmod/raw/libasa_vitality.so - ${ROOT}/sample-modules/mod-lua-vitality/payloads/lua ${ROOT}/sample-modules/mod-lua-vitality/payloads/assets LUA_54,FRAME_QUEUE,TICK,OVERLAY_UI,ASSETS,PLAYER_STATS ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-lua-vitality-1.0.0.afmod"
+          # API v2 Lua + Native C ABI + Declarative Overlay modules (with explicit in-scope modificationScopes)
+          gradle :asa-core:runCli --args="build-afmod-v2 --scopes LOCAL_GAMEPLAY,LOCAL_ITEMS_INVENTORY,UI_CUSTOMIZATION,OFFLINE_QOL com.asaforge.mod.lua_forge_kit Lua_Forge_Kit 1.0.0 100 com.asaforge.sandbox.lua com.asaforge.samples.forgekit.ForgeKitModule ${ROOT}/build/ci_afmod/raw/forgekit.dex - - ${ROOT}/sample-modules/mod-lua-forge-kit/payloads/lua ${ROOT}/sample-modules/mod-lua-forge-kit/payloads/assets LUA_54,FRAME_QUEUE,OVERLAY_UI,ASSETS,ITEM_SPAWN,INVENTORY_TX,CRAFTING,SIM_SPEED ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-lua-forge-kit-1.0.0.afmod"
+          gradle :asa-core:runCli --args="build-afmod-v2 --scopes LOCAL_GAMEPLAY,UI_CUSTOMIZATION,PERFORMANCE_OPTIMIZATION com.asaforge.mod.lua_vitality Lua_Vitality_Native 1.0.0 100 com.asaforge.sandbox.lua com.asaforge.samples.vitality.VitalityModule ${ROOT}/build/ci_afmod/raw/vitality.dex ${ROOT}/build/ci_afmod/raw/libasa_vitality.so - ${ROOT}/sample-modules/mod-lua-vitality/payloads/lua ${ROOT}/sample-modules/mod-lua-vitality/payloads/assets LUA_54,FRAME_QUEUE,TICK,OVERLAY_UI,ASSETS,PLAYER_STATS ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-lua-vitality-1.0.0.afmod"
+
+          # AC-16: External Authorized App Module (org.karisyono.offlinenotes — ZERO hardcode, ZERO launcher rebuild!)
+          gradle :asa-core:runCli --args="build-afmod-v2 --scopes UI_CUSTOMIZATION,ACCESSIBILITY,OFFLINE_QOL org.karisyono.mod.notes_accessibility Notes_Accessible_Reader 1.0.0 100 org.karisyono.offlinenotes org.karisyono.mod.notes_accessibility.NotesAccessibilityModule ${ROOT}/build/ci_afmod/raw/notes_accessibility.dex - - - ${ROOT}/external-demo/mod-notes-accessibility/afmod_assets OVERLAY_UI,ASSETS ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-notes-accessibility-1.0.0.afmod"
 
           for af in "${ROOT}/build/ci_afmod/dist/"*.afmod; do
             gradle :asa-core:runCli --args="verify-afmod ${CLI_TRUST_FLAG} ${af}"
@@ -300,9 +309,27 @@ jobs:
           "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_lua/signed/base.apk"
           "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_lua/signed/base.apk"
 
+          # E2E 3 (AC-16): External Authorized App Outside Built-In Sandboxes (org.karisyono.offlinenotes)
+          echo "=== AC-16 External Authorized App E2E (Zero Hardcode / Zero Rebuild) ==="
+          EXT_APK="${ROOT}/external-demo/offline-notes/build/outputs/apk/debug/offline-notes-debug.apk"
+          EXT_DESC="${ROOT}/external-demo/offline-notes.target.json"
+          gradle :asa-core:runCli --args="inspect-target ${EXT_APK}" | tee "${ROOT}/build/ci_reports/ac16_unregistered.txt"
+          grep -q "TargetStatus: UNSUPPORTED | CanPatch: false" "${ROOT}/build/ci_reports/ac16_unregistered.txt"
+          gradle :asa-core:runCli --args="inspect-target --target-descriptor ${EXT_DESC} ${EXT_APK}" | tee "${ROOT}/build/ci_reports/ac16_registered.txt"
+          grep -q "TargetStatus: SUPPORTED | CanPatch: true" "${ROOT}/build/ci_reports/ac16_registered.txt"
+          gradle :asa-core:runCli --args="patch-afmod ${CLI_TRUST_FLAG} \
+            --target-descriptor ${EXT_DESC} \
+            ${EXT_APK} \
+            ${ROOT}/build/ci_afmod/raw/bridge.dex \
+            ${ROOT}/build/ci_afmod/out_external \
+            ${ROOT}/build/ci_afmod/ci_local.p12 \
+            ${ROOT}/build/ci_afmod/dist/mod-notes-accessibility-1.0.0.afmod"
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_external/signed/base.apk"
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_external/signed/base.apk"
+
           # Security Audit on Asa Forge Launcher
-          if "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump permissions "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | grep -q "android.permission.INTERNET"; then
-            echo "ERROR: INTERNET permission detected!"
+          if "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump permissions "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | grep -qE "android.permission.INTERNET|android.permission.QUERY_ALL_PACKAGES"; then
+            echo "ERROR: Prohibited INTERNET or QUERY_ALL_PACKAGES permission detected!"
             exit 1
           fi
           if ! "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump xmltree "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" --file AndroidManifest.xml | grep -q "com.asaforge.sandbox.lua"; then
@@ -317,34 +344,38 @@ jobs:
 
           # Generate CI Regression & Benchmark Summary Report
           cat > "${ROOT}/build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md" << EOF
-          # Asa Forge v1.1.0 — CI Regression & Native Benchmark Report
+          # Asa Forge v1.2.0 — CI Regression, Dynamic Target Registry (AC-16) & Native Benchmark Report
 
           - **Signing Mode**: ${SIGNING_MODE}
           - **Launcher APK SHA-256 (Zero-Rebuild Verified)**: \`${SHA_AFTER}\`
           - **Real Frozen v1.0.0 .afmod Compat**: PASS (verified + packaged + apksigner + 16KB zipalign)
           - **True Multi-Split (bundletool 3-APK) E2E**: PASS
           - **Native Lua 5.4 Sandbox (2 API v2 .afmod + C ABI + Declarative Overlay) E2E**: PASS
-          - **Security Audit**: 0 INTERNET permission, 0 launcher module code execution, com.ctugames.km2 READ_ONLY_INSPECT
+          - **AC-16 External Authorized App (org.karisyono.offlinenotes, zero hardcode, zero launcher rebuild)**: PASS (UNSUPPORTED -> SUPPORTED -> patched + apksigner + 16KB zipalign)
+          - **Security Audit**: 0 INTERNET, 0 QUERY_ALL_PACKAGES, 0 launcher module code execution, 5-state Target Registry + INDICATION/VERIFIED_BARRIER separation active
 
           ## Host C++17 FrameCommandQueue & Single-Owner Lua 5.4.7 Benchmark
           \`\`\`text
           $(cat "${ROOT}/build/ci_reports/native_benchmark.txt")
           \`\`\`
 
-          > **Hardware Verification Note (Revision #8)**: CI metrics reflect desktop/Linux runner tests only. Android 16 ARM64 device benchmarks (\`dumpsys gfxinfo\`, \`dumpsys meminfo\`, live HUD, & \`CONFIG_CLASSPATH_RESOURCE\` verification) require real hardware testing.
+          > **Hardware Verification Note (Revision #8)**: CI metrics reflect desktop/Linux runner tests only. Real Android 16 ARM64 hardware verification is required before tagging a new release.
           EOF
           cat "${ROOT}/build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md"
 
-      - name: Upload Asa Forge v1.1.0 Artifacts, Modules & Benchmark Report
+      - name: Upload Asa Forge v1.2.0 Artifacts, Modules & Benchmark Report
         uses: actions/upload-artifact@v4
         with:
-          name: asa-forge-v1.1.0-artifacts
+          name: asa-forge-v1.2.0-artifacts
           path: |
             asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
             targets/sandbox-basic/build/outputs/apk/debug/sandbox-basic-debug.apk
             targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk
+            external-demo/offline-notes/build/outputs/apk/debug/offline-notes-debug.apk
+            external-demo/offline-notes.target.json
             build/ci_split/sandbox-split-unpatched.apks
             build/ci_afmod/out_lua/signed/base.apk
+            build/ci_afmod/out_external/signed/base.apk
             build/ci_afmod/dist/*.afmod
             build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md
             asa-guard/build/test-results/test/*.xml

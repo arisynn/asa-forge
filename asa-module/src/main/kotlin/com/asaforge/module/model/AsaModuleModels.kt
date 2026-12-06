@@ -39,6 +39,7 @@ data class AsaModulePayload(
     val luaScripts: Map<String, ByteArray> = emptyMap(),
     val moduleAssets: Map<String, ByteArray> = emptyMap(),
     val requestedCapabilities: List<String> = emptyList(),
+    val modificationScopes: List<String> = emptyList(),
     val dependencies: List<ModuleDependency> = emptyList(),
     val publisherKeySha256: String = "",
     val publisherTrustLevel: String = "UNTRUSTED_UNPINNED"
