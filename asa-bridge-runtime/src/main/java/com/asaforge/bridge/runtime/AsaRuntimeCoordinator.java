@@ -98,7 +98,28 @@ public final class AsaRuntimeCoordinator {
     }
 
     public static synchronized List<ModuleTelemetry> getTelemetrySnapshot() {
-        return Collections.unmodifiableList(new ArrayList<>(telemetryList));
+        List<ModuleTelemetry> refreshed = new ArrayList<>(telemetryList.size());
+        for (ModuleTelemetry t : telemetryList) {
+            if ("ACTIVE".equals(t.state)) {
+                String liveSummary = t.summary;
+                for (ActiveBinding b : activeBindings) {
+                    if (t.moduleId.equals(b.context.getModuleId())) {
+                        try {
+                            String s = b.entry.getDiagnosticSummary();
+                            if (s != null) liveSummary = s;
+                        } catch (Throwable ignored) {}
+                        break;
+                    }
+                }
+                refreshed.add(new ModuleTelemetry(
+                    t.moduleId, t.name, t.version, t.negotiatedApiVersion,
+                    t.state, t.contextReadyAtInit, liveSummary, t.error
+                ));
+            } else {
+                refreshed.add(t);
+            }
+        }
+        return Collections.unmodifiableList(refreshed);
     }
 
     public static synchronized void ensureInitialized(Application app, ClassLoader classLoader) {
@@ -371,7 +392,12 @@ public final class AsaRuntimeCoordinator {
                 dispatchActivityCreated(activity);
             }
             @Override public void onActivityStarted(Activity activity) {}
-            @Override public void onActivityResumed(Activity activity) {}
+            @Override
+            public void onActivityResumed(Activity activity) {
+                if (AsaDeclarativeOverlayHost.hasRegisteredPanels()) {
+                    AsaDeclarativeOverlayHost.ensureAttached(activity);
+                }
+            }
             @Override public void onActivityPaused(Activity activity) {}
             @Override public void onActivityStopped(Activity activity) {}
             @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}

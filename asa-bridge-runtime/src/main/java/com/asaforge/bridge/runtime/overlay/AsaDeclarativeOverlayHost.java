@@ -96,6 +96,22 @@ public final class AsaDeclarativeOverlayHost {
         return !panels.isEmpty();
     }
 
+    public static void ensureAttached(final Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (!hasRegisteredPanels()) return;
+        ViewGroup content = activity.findViewById(android.R.id.content);
+        if (!(content instanceof FrameLayout)) return;
+        View existing;
+        synchronized (AsaDeclarativeOverlayHost.class) {
+            existing = attachedRoots.get(activity);
+        }
+        if (existing != null && existing.getParent() == content) {
+            existing.bringToFront();
+            return;
+        }
+        attachToActivity(activity);
+    }
+
     public static void attachToActivity(final Activity activity) {
         if (activity == null || activity.isFinishing()) return;
         final List<RegisteredPanel> snapshot;
@@ -104,7 +120,7 @@ public final class AsaDeclarativeOverlayHost {
             snapshot = new ArrayList<>(panels.values());
         }
 
-        activity.runOnUiThread(new Runnable() {
+        final Runnable attachTask = new Runnable() {
             @Override
             public void run() {
                 if (activity.isFinishing() || activity.isDestroyed()) return;
@@ -117,6 +133,9 @@ public final class AsaDeclarativeOverlayHost {
                 final DisplayMetrics dm = activity.getResources().getDisplayMetrics();
 
                 final FrameLayout overlayLayer = new FrameLayout(activity);
+                overlayLayer.setClickable(false);
+                overlayLayer.setFocusable(false);
+                overlayLayer.setElevation(dp(d, 16));
                 overlayLayer.setLayoutParams(new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -326,11 +345,19 @@ public final class AsaDeclarativeOverlayHost {
                 overlayLayer.addView(fab);
                 overlayLayer.addView(panel);
                 content.addView(overlayLayer);
+                overlayLayer.bringToFront();
                 synchronized (AsaDeclarativeOverlayHost.class) {
                     attachedRoots.put(activity, overlayLayer);
                 }
             }
-        });
+        };
+
+        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        if (decor != null) {
+            decor.post(attachTask);
+        } else {
+            activity.runOnUiThread(attachTask);
+        }
     }
 
     public static void detachFromActivity(final Activity activity) {
