@@ -1425,7 +1425,7 @@ class MainActivity : Activity() {
                                     historyStore.append("IMPORT_AFMOD", m.targetPackage, "Menyetujui & menambahkan ${m.name} v${m.version}", listOf(m.moduleId), preview.archiveSha256)
                                     logLine("PINNED_AND_IMPORTED: ${m.moduleId}")
                                     runOnUiThread {
-                                        if (AUTHORIZED_TARGETS.any { it.packageName == m.targetPackage }) {
+                                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage)) {
                                             selectedTargetPkg = m.targetPackage
                                         }
                                         showBanner("${m.name} v${m.version} berhasil diimpor!", EMERALD_OK, R.drawable.ic_check_circle)
