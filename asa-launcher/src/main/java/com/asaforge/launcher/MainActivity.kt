@@ -1140,10 +1140,13 @@ class MainActivity : Activity() {
                     )
                 }
 
-                val bridgeNativeLibs = runCatching {
+                val needsNativeBridge = meta.supportsLuaHost || payloads.any { it.negotiatedApiVersion >= 2 }
+                val bridgeNativeLibs = if (needsNativeBridge) {
                     val bytes = assets.open("asaforge/libasa_bridge_native.so").use { it.readBytes() }
-                    if (payloads.any { it.negotiatedApiVersion >= 2 }) mapOf("libasa_bridge_native.so" to bytes) else emptyMap()
-                }.getOrDefault(emptyMap())
+                    mapOf("libasa_bridge_native.so" to bytes)
+                } else {
+                    emptyMap()
+                }
 
                 val result = MultiModulePackager.patchAndSignMultiModule(
                     cleanBaselineSplitSet = staged,

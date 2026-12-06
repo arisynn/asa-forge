@@ -73,7 +73,7 @@ android {
         applicationId = "com.asaforge.launcher"
         minSdk = 28
         targetSdk = 36
-        versionCode = 110
+        versionCode = 111
         versionName = "1.1.0"
     }
 

@@ -9,6 +9,7 @@
         <package android:name="com.ctugames.km2" />
         <package android:name="com.asaforge.sandbox.basic" />
         <package android:name="com.asaforge.sandbox.split" />
+        <package android:name="com.asaforge.sandbox.lua" />
         <package android:name="com.wildre.patchtarget" />
     </queries>
 

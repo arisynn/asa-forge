@@ -305,6 +305,10 @@ jobs:
             echo "ERROR: INTERNET permission detected!"
             exit 1
           fi
+          if ! "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump xmltree "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" --file AndroidManifest.xml | grep -q "com.asaforge.sandbox.lua"; then
+            echo "ERROR: com.asaforge.sandbox.lua missing from compiled launcher AndroidManifest <queries>!"
+            exit 1
+          fi
           if grep -rnE "DexClassLoader|InMemoryDexClassLoader|System\.load\(" \
             "${ROOT}/asa-launcher/src" "${ROOT}/asa-core/src/main" "${ROOT}/asa-module/src/main" "${ROOT}/asa-guard/src/main"; then
             echo "ERROR: Prohibited module execution found in launcher!"

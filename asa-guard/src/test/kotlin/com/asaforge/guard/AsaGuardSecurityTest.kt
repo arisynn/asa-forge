@@ -18,6 +18,7 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -46,6 +47,31 @@ class AsaGuardSecurityTest {
             fail("Expected TargetAuthorizationException for com.ctugames.km2")
         } catch (e: TargetAuthorizationException) {
             assertTrue(e.message!!.contains("READ-ONLY"))
+        }
+    }
+
+    @Test
+    fun launcherManifestQueriesCoversAllBuiltinTargetProfiles() {
+        val manifestFile = listOf(
+            File("../asa-launcher/src/main/AndroidManifest.xml"),
+            File("asa-launcher/src/main/AndroidManifest.xml")
+        ).firstOrNull { it.exists() }
+            ?: error("Could not locate asa-launcher/src/main/AndroidManifest.xml from ${File(".").absolutePath}")
+
+        val xml = manifestFile.readText(StandardCharsets.UTF_8)
+        assertFalse(
+            "Launcher manifest must never declare INTERNET permission",
+            xml.contains("android.permission.INTERNET")
+        )
+        assertFalse(
+            "Launcher manifest must never declare broad QUERY_ALL_PACKAGES permission",
+            xml.contains("android.permission.QUERY_ALL_PACKAGES")
+        )
+        for (profile in TargetAuthorizationPolicy.BUILTIN_PROFILES) {
+            assertTrue(
+                "AndroidManifest <queries> must declare '${profile.packageName}' for Android 11-16 package visibility",
+                xml.contains("""android:name="${profile.packageName}"""")
+            )
         }
     }
 
