@@ -70,7 +70,7 @@ object PrePackagingValidator {
                     "Target '$targetPkg' is INCOMPATIBLE: ${eval.primaryReason}"
                 )
                 else -> throw TargetAuthorizationException(
-                    "Target '$targetPkg' cannot be patched [status=${eval.status.name}]: ${eval.primaryReason}",
+                    "Target '$targetPkg' is READ-ONLY / cannot be patched [status=${eval.status.name}]: ${eval.primaryReason}",
                     status = eval.status
                 )
             }
