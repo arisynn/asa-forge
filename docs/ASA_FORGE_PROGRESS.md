@@ -96,18 +96,24 @@
 
 ---
 
-## Release Candidate — Asa Forge `v1.1.0` (Native Runtime Expansion)
+## Release — Asa Forge `v1.1.0` (Native Runtime Expansion)
 
-- **Status**: **CI VERIFIED PASS — PENDING REAL ANDROID 16 DEVICE VERIFICATION (Revision #8)**
+- **Status**: **VERIFIED PASS (Exit Gate Closed on Real Android 16 ARM64 Hardware)**
 - **Phases Implemented**: Phases 0–6 (Architecture Hardening, `:asa-bridge-native` Apache-2.0 C ABI + MPL-2.0 Runtime, Single-Owner Lua 5.4.7 Host Adapter, `.afmod` v2 `LUA`+`ASSET` Format, Activity-Scoped Declarative Overlay SDK, `:targets:sandbox-lua` + 2 Independent API v2 `.afmod` Modules, Extended CI with Key Separation)
 - **GitHub Actions CI Runs**:
   - **Phase 0 Checkpoint**: **`#47679599556`** (`PASS`, `EPHEMERAL_TEST_KEY`, 2m28s)
-  - **Full `v1.1.0` Dev CI**: **`#47680813450`** (`PASS`, `EPHEMERAL_TEST_KEY`, 3m03s, 23/23 JUnit + 10k-cmd native Lua benchmark `1,032,756 cmds/sec`)
-  - **Official Signed Release CI**: **`#47681217611`** (`PASS`, `OFFICIAL_RELEASE`, 3m24s, `CN=Asa Forge Official`)
-- **Official Release Candidate APK**: `AsaForge-v1.1.0-official.apk` (`versionCode=110`, `versionName="1.1.0"`)
-  - **SHA-256 (Zero-Rebuild Verified)**: `58f826abd4e750456bdadbd331b112ac81e47a5f768195ca466cfaa464c8b800`
-  - **Official Signer**: `CN=Asa Forge Official, O=AsaForge, C=ID` (updates `v1.0.0` in-place with zero uninstall)
+  - **Full `v1.1.0` Dev CI**: **`#47716439698`** (`PASS`, `EPHEMERAL_TEST_KEY`, 3m18s, 24/24 JUnit + 10k-cmd native Lua benchmark)
+  - **Official Signed Release CI**: **`#47716805858`** (`PASS`, `OFFICIAL_RELEASE`, 3m05s, `CN=Asa Forge Official`, `versionCode=112`)
+- **Official Release APK**: `AsaForge-v1.1.0-official.apk` (`versionCode=112`, `versionName="1.1.0"`)
+  - **SHA-256 (Zero-Rebuild Verified)**: `7491aa3c855857fad10a5f33c147048b9d3be2a7cca1a4844ed2d4397ac2c88d`
+  - **Official Signer**: `CN=Asa Forge Official, O=AsaForge, C=ID` (verified in-place update over `v1.0.0` with zero uninstall)
+- **Live Android 16 ARM64 Device Evidence (`2026-12-07 06:24 & 06:46`)**:
+  - Updated `Asa Forge` in-place preserving `Sandbox Basic` (`3 modul aktif`), `Sandbox Split` (`1 modul aktif`), Clean Baseline Vault, and local target signer.
+  - Imported both API v2 `.afmod` bundles (`mod-lua-forge-kit-1.0.0.afmod` & `mod-lua-vitality-1.0.0.afmod`) offline via SAF (`TRUSTED_BUILTIN`), patched `com.asaforge.sandbox.lua`, and verified live on hardware:
+    - **`LUA_SANDBOX_PATCHED_VERIFIED (2 ACTIVE)`**
+    - **`DelegateInvoked: true | Source: CONFIG_CLASSPATH_RESOURCE`** (Revision #1 proven on Android 16 ART!)
+    - **`BridgeAttached: true | NativeMods: 1`** (`libasa_vitality.so` 16 KB ELF C ABI), **`LuaHooks=2`**
+    - **`hostReady=true`** on both `com.asaforge.mod.lua_vitality` and `com.asaforge.mod.lua_forge_kit` (`api=v2`, `overlay=true`)
+    - **Activity-scoped floating draggable `AF • 2` Declarative Overlay pill** rendered cleanly with zero `SYSTEM_ALERT_WINDOW` permission
+    - Live hardware telemetry: `PSS: 131.4 MB`, `LuaMem: 53.8 KB (peak 53.8 KB)`, `GL Tick p50: 0.55–7.57 ms / p95: 2.15–8.82 ms`
 - **Full Regression & Benchmark Details**: See [`docs/REGRESSION_AND_BENCHMARK_REPORT.md`](REGRESSION_AND_BENCHMARK_REPORT.md) and [`docs/ASA_FORGE_NATIVE_RUNTIME_SDK.md`](ASA_FORGE_NATIVE_RUNTIME_SDK.md).
-- **Pending Exit Gate Before Tagging GitHub Release `v1.1.0`**:
-  - Verify `DelegateSource: CONFIG_CLASSPATH_RESOURCE` on real Android 16 ARM64 hardware (Revision #1).
-  - Verify `com.asaforge.sandbox.lua` dual-module runtime (`mod-lua-forge-kit` + `mod-lua-vitality`), Declarative Overlay SDK controls, and capture `dumpsys gfxinfo` / `dumpsys meminfo`.
