@@ -1,0 +1,242 @@
+name: Build & Verify Asa Forge v1.0 (Android 16 ARM64)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK 36, Build-Tools 36.0.0, NDK 27.2 & CMake
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Download Official Google bundletool 1.17.2
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/bundletool.jar" \
+            "https://github.com/google/bundletool/releases/download/1.17.2/bundletool-all-1.17.2.jar"
+          java -jar "${RUNNER_TEMP}/bundletool.jar" version
+
+      - name: Decode Official Signing & Ed25519 Publisher Secrets (ephemeral runner tmp)
+        env:
+          ASAFORGE_KEYSTORE_B64: ${{ secrets.ASAFORGE_KEYSTORE_B64 }}
+          ASAFORGE_PUBLISHER_ED25519_B64: ${{ secrets.ASAFORGE_PUBLISHER_ED25519_B64 }}
+          ASAFORGE_PUBLISHER_ED25519_PUB_B64: ${{ secrets.ASAFORGE_PUBLISHER_ED25519_PUB_B64 }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/asa_keys"
+          printf '%s' "$ASAFORGE_KEYSTORE_B64" | base64 -d > "${RUNNER_TEMP}/asa_keys/asaforge_official.p12"
+          printf '%s' "$ASAFORGE_PUBLISHER_ED25519_B64" | base64 -d > "${RUNNER_TEMP}/asa_keys/pub_priv.pkcs8.der"
+          printf '%s' "$ASAFORGE_PUBLISHER_ED25519_PUB_B64" | base64 -d > "${RUNNER_TEMP}/asa_keys/pub.spki.der"
+          echo "ASAFORGE_KEYSTORE_PATH=${RUNNER_TEMP}/asa_keys/asaforge_official.p12" >> "$GITHUB_ENV"
+
+      - name: Run 4-pillar JVM unit, rollback & .afmod security tests
+        run: gradle :asa-guard:test :asa-module:test :asa-core:test --info
+
+      - name: Stage 1 — Build Officially Signed Asa Forge Launcher APK & Targets (BEFORE external .afmod!)
+        env:
+          ASAFORGE_KEYSTORE_PASSWORD: ${{ secrets.ASAFORGE_KEYSTORE_PASSWORD }}
+          ASAFORGE_KEY_ALIAS: ${{ secrets.ASAFORGE_KEY_ALIAS }}
+          ASAFORGE_KEY_PASSWORD: ${{ secrets.ASAFORGE_KEY_PASSWORD }}
+        run: |
+          gradle \
+            :asa-bridge-runtime:assembleRelease \
+            :asa-launcher:assembleRelease \
+            :targets:sandbox-basic:assembleDebug \
+            :targets:sandbox-split:bundleDebug \
+            --stacktrace
+
+          LAUNCHER_APK="asa-launcher/build/outputs/apk/release/asa-launcher-release.apk"
+          sha256sum "$LAUNCHER_APK" | awk '{print $1}' > "${RUNNER_TEMP}/launcher_sha256_before.txt"
+          echo "LAUNCHER_SHA256_BEFORE=$(cat ${RUNNER_TEMP}/launcher_sha256_before.txt)"
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$LAUNCHER_APK"
+
+          # Generate genuine Android 16 ARM64 multi-split APKs via Google bundletool
+          mkdir -p "build/ci_split/extracted"
+          keytool -genkeypair -v \
+            -keystore "${RUNNER_TEMP}/sandbox_split_debug.p12" -storetype PKCS12 \
+            -storepass android -keypass android -alias sandboxdebug \
+            -keyalg RSA -keysize 2048 -validity 365 \
+            -dname "CN=AsaForge Sandbox Split Debug, O=AsaForge, C=ID"
+
+          cat > "${RUNNER_TEMP}/android16_arm64_spec.json" << 'JSON'
+          {
+            "supportedAbis": ["arm64-v8a"],
+            "supportedLocales": ["in", "id", "en"],
+            "screenDensity": 480,
+            "sdkVersion": 36
+          }
+          JSON
+
+          java -jar "${RUNNER_TEMP}/bundletool.jar" build-apks \
+            --bundle="targets/sandbox-split/build/outputs/bundle/debug/sandbox-split-debug.aab" \
+            --output="build/ci_split/sandbox-split-universal-set.apks" \
+            --ks="${RUNNER_TEMP}/sandbox_split_debug.p12" \
+            --ks-pass="pass:android" \
+            --ks-key-alias="sandboxdebug" \
+            --key-pass="pass:android"
+
+          java -jar "${RUNNER_TEMP}/bundletool.jar" extract-apks \
+            --apks="build/ci_split/sandbox-split-universal-set.apks" \
+            --output-dir="build/ci_split/extracted" \
+            --device-spec="${RUNNER_TEMP}/android16_arm64_spec.json"
+
+          ls -lh build/ci_split/extracted/
+          SPLIT_COUNT=$(find build/ci_split/extracted -maxdepth 1 -name '*.apk' | wc -l)
+          echo "BUNDLETOOL_SPLIT_COUNT=${SPLIT_COUNT}"
+          if [ "$SPLIT_COUNT" -lt 2 ]; then
+            echo "ERROR: Expected >=2 APKs from bundletool multi-split extraction, got ${SPLIT_COUNT}"
+            exit 1
+          fi
+
+          (cd build/ci_split/extracted && zip -0 ../sandbox-split-unpatched.apks *.apk)
+
+      - name: Stage 2 — Build External .afmod Modules, Zero-Rebuild Proof & Multi-Split E2E
+        run: |
+          ROOT="$PWD"
+          gradle \
+            :sample-modules:mod-hello-native:assembleRelease \
+            :sample-modules:mod-config-overlay:assembleRelease \
+            :sample-modules:mod-zero-rebuild-proof:assembleRelease \
+            :sample-modules:mod-split-probe:assembleRelease \
+            --stacktrace
+
+          mkdir -p "${ROOT}/build/ci_afmod/raw" "${ROOT}/build/ci_afmod/dist" "${ROOT}/build/ci_afmod/out_basic" "${ROOT}/build/ci_afmod/out_split"
+
+          python3 - << 'PY'
+          import zipfile
+          def extract_dex(apk, desc, out_path):
+              with zipfile.ZipFile(apk) as z:
+                  for n in sorted(z.namelist()):
+                      if n.startswith("classes") and n.endswith(".dex"):
+                          d = z.read(n)
+                          if desc in d:
+                              open(out_path, "wb").write(d)
+                              return
+              raise RuntimeError(f"Missing {desc} in {apk}")
+
+          extract_dex("asa-bridge-runtime/build/outputs/apk/release/asa-bridge-runtime-release-unsigned.apk",
+                      b"Lcom/asaforge/bridge/runtime/AsaBridgeComponentFactory;",
+                      "build/ci_afmod/raw/bridge.dex")
+          extract_dex("sample-modules/mod-hello-native/build/outputs/apk/release/mod-hello-native-release-unsigned.apk",
+                      b"Lcom/asaforge/samples/hello/HelloNativeModule;",
+                      "build/ci_afmod/raw/hello.dex")
+          with zipfile.ZipFile("sample-modules/mod-hello-native/build/outputs/apk/release/mod-hello-native-release-unsigned.apk") as z:
+              open("build/ci_afmod/raw/libasa_hello.so", "wb").write(z.read("lib/arm64-v8a/libasa_hello.so"))
+          extract_dex("sample-modules/mod-config-overlay/build/outputs/apk/release/mod-config-overlay-release-unsigned.apk",
+                      b"Lcom/asaforge/samples/overlay/ConfigOverlayModule;",
+                      "build/ci_afmod/raw/overlay.dex")
+          open("build/ci_afmod/raw/overlay_defaults.json", "w").write('{"badgeText":"ASA FORGE • .AFMOD ACTIVE","accentHex":"#8D38FC"}')
+          extract_dex("sample-modules/mod-zero-rebuild-proof/build/outputs/apk/release/mod-zero-rebuild-proof-release-unsigned.apk",
+                      b"Lcom/asaforge/samples/zerorebuild/ZeroRebuildModule;",
+                      "build/ci_afmod/raw/zerorebuild.dex")
+          open("build/ci_afmod/raw/zerorebuild_defaults_100.json", "w").write('{"label":"ZERO-REBUILD v1.0.0 VERIFIED"}')
+          open("build/ci_afmod/raw/zerorebuild_defaults_110.json", "w").write('{"label":"ZERO-REBUILD v1.1.0 UPGRADED"}')
+          extract_dex("sample-modules/mod-split-probe/build/outputs/apk/release/mod-split-probe-release-unsigned.apk",
+                      b"Lcom/asaforge/samples/splitprobe/SplitProbeModule;",
+                      "build/ci_afmod/raw/splitprobe.dex")
+          PY
+
+          PRIV="${RUNNER_TEMP}/asa_keys/pub_priv.pkcs8.der"
+          PUB="${RUNNER_TEMP}/asa_keys/pub.spki.der"
+
+          gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.hello_native Hello_Native_ARM64 1.0.0 100 com.asaforge.sandbox.basic com.asaforge.samples.hello.HelloNativeModule ${ROOT}/build/ci_afmod/raw/hello.dex ${ROOT}/build/ci_afmod/raw/libasa_hello.so - ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-hello-native-1.0.0.afmod"
+          gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.config_overlay Config_Overlay_Pill 1.0.0 100 com.asaforge.sandbox.basic com.asaforge.samples.overlay.ConfigOverlayModule ${ROOT}/build/ci_afmod/raw/overlay.dex - ${ROOT}/build/ci_afmod/raw/overlay_defaults.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-config-overlay-1.0.0.afmod"
+          gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.zero_rebuild Zero_Rebuild_Proof 1.0.0 100 com.asaforge.sandbox.basic com.asaforge.samples.zerorebuild.ZeroRebuildModule ${ROOT}/build/ci_afmod/raw/zerorebuild.dex - ${ROOT}/build/ci_afmod/raw/zerorebuild_defaults_100.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-zero-rebuild-1.0.0.afmod"
+          gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.zero_rebuild Zero_Rebuild_Proof 1.1.0 110 com.asaforge.sandbox.basic com.asaforge.samples.zerorebuild.ZeroRebuildModule ${ROOT}/build/ci_afmod/raw/zerorebuild.dex - ${ROOT}/build/ci_afmod/raw/zerorebuild_defaults_110.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-zero-rebuild-1.1.0.afmod"
+          gradle :asa-core:runCli --args="build-afmod com.asaforge.mod.split_probe Split_Host_Probe 1.0.0 100 com.asaforge.sandbox.split com.asaforge.samples.splitprobe.SplitProbeModule ${ROOT}/build/ci_afmod/raw/splitprobe.dex - - ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-split-probe-1.0.0.afmod"
+
+          for af in "${ROOT}/build/ci_afmod/dist/"*.afmod; do
+            gradle :asa-core:runCli --args="verify-afmod ${af}"
+          done
+
+          SHA_BEFORE=$(cat "${RUNNER_TEMP}/launcher_sha256_before.txt")
+          SHA_AFTER=$(sha256sum "asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | awk '{print $1}')
+          echo "ZERO_REBUILD_CHECK before=${SHA_BEFORE} after=${SHA_AFTER}"
+          if [ "$SHA_BEFORE" != "$SHA_AFTER" ]; then
+            echo "ERROR: Launcher APK SHA-256 changed after building external .afmod!"
+            exit 1
+          fi
+          echo "OK: ZERO-REBUILD PROOF VERIFIED!"
+
+          gradle :asa-core:runCli --args="patch-afmod \
+            ${ROOT}/targets/sandbox-basic/build/outputs/apk/debug/sandbox-basic-debug.apk \
+            ${ROOT}/build/ci_afmod/raw/bridge.dex \
+            ${ROOT}/build/ci_afmod/out_basic \
+            ${ROOT}/build/ci_afmod/ci_local.p12 \
+            ${ROOT}/build/ci_afmod/dist/mod-hello-native-1.0.0.afmod \
+            ${ROOT}/build/ci_afmod/dist/mod-config-overlay-1.0.0.afmod \
+            ${ROOT}/build/ci_afmod/dist/mod-zero-rebuild-1.1.0.afmod"
+
+          cp "${ROOT}/build/ci_afmod/out_basic/signed/base.apk" "${ROOT}/build/ci_afmod/sandbox-basic-3afmod-patched.apk"
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/sandbox-basic-3afmod-patched.apk"
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/sandbox-basic-3afmod-patched.apk"
+
+          gradle :asa-core:runCli --args="patch-afmod \
+            ${ROOT}/build/ci_split/extracted \
+            ${ROOT}/build/ci_afmod/raw/bridge.dex \
+            ${ROOT}/build/ci_afmod/out_split \
+            ${ROOT}/build/ci_afmod/ci_local.p12 \
+            ${ROOT}/build/ci_afmod/dist/mod-split-probe-1.0.0.afmod"
+
+          PATCHED_SPLIT_COUNT=0
+          for apk in "${ROOT}/build/ci_afmod/out_split/signed/"*.apk; do
+            echo "--- Checking split: $(basename "$apk") ---"
+            "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose --print-certs "$apk"
+            "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "$apk"
+            PATCHED_SPLIT_COUNT=$((PATCHED_SPLIT_COUNT + 1))
+          done
+          echo "PATCHED_MULTI_SPLIT_COUNT=${PATCHED_SPLIT_COUNT}"
+          if [ "$PATCHED_SPLIT_COUNT" -lt 2 ]; then
+            echo "ERROR: Expected >=2 patched multi-split APKs!"
+            exit 1
+          fi
+
+          if "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump permissions "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | grep -q "android.permission.INTERNET"; then
+            echo "ERROR: INTERNET permission detected!"
+            exit 1
+          fi
+          if grep -rnE "DexClassLoader|InMemoryDexClassLoader|System\.load\(" \
+            "${ROOT}/asa-launcher/src" "${ROOT}/asa-core/src/main" "${ROOT}/asa-module/src/main" "${ROOT}/asa-guard/src/main"; then
+            echo "ERROR: Prohibited module execution found in launcher!"
+            exit 1
+          fi
+          echo "OK: Full Asa Forge v1.0.0 Release Audit PASSED."
+
+      - name: Upload Asa Forge v1.0.0 Official Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: asa-forge-v1.0.0-artifacts
+          path: |
+            asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
+            targets/sandbox-basic/build/outputs/apk/debug/sandbox-basic-debug.apk
+            build/ci_split/sandbox-split-unpatched.apks
+            build/ci_afmod/sandbox-basic-3afmod-patched.apk
+            build/ci_afmod/out_split/signed/*.apk
+            build/ci_afmod/dist/*.afmod
+            asa-guard/build/test-results/test/*.xml
+            asa-module/build/test-results/test/*.xml
+            asa-core/build/test-results/test/*.xml

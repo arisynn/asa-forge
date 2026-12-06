@@ -1,0 +1,93 @@
+# Asa Forge — Implementation & Verification Progress Log (`ASA_FORGE_PROGRESS.md`)
+
+> **Platform**: **Asa Forge** (`com.asaforge.launcher`, *"Beyond the original."*)  
+> **Official Release Signer**: `CN=Asa Forge Official, O=AsaForge, C=ID` (`SHA-256: CA:E7:5D:FA:99:2A:9A:C5:03:41:98:E5:FF:B8:99:37:0C:4C:8A:4B:F5:F3:23:53:29:DA:26:85:3B:46:D4:EE`) — stored locally in gitignored `work/keys/` + GitHub Secrets (`ASAFORGE_KEYSTORE_*`).  
+> **Official Ed25519 Module Publisher**: `SHA-256: 14:5D:BF:91:04:E7:DB:7E:BE:30:3A:32:D3:3C:0C:83:34:76:41:FE:5D:AF:77:77:51:CF:34:AD:7D:83:7C:56` (`TRUSTED_BUILTIN`) — private key stored ONLY in gitignored `work/keys/` + GitHub Secret `ASAFORGE_PUBLISHER_ED25519_B64`.
+
+---
+
+## Checkpoint Baseline — WildRE Patcher `v0.1.1`
+- **Git Tag**: `v0.1.1-wildre` (`e6a64c8`) — **VERIFIED PASS**.
+
+## Milestone M1 — Rebranding, Hardened Keystore & Clean Baseline Vault
+- **Status**: **VERIFIED PASS** (`be13dc7`, CI `#47659951596`, live Android 16 ARM64 `21:23`).
+
+## Milestone M2 — 4-Pillar Architecture, Context-Ready `AsaBridge` Multi-Module & Brand Motion Graphics
+- **Status**: **VERIFIED PASS (Exit Gate Closed on Real Android 16 ARM64 Hardware)**
+- **Commits**: `16f439b`, `fdd75b7`, `c1b7824` | **CI Run**: `#47662636411` (`PASS`, 12/12 tests)
+- **Live Android 16 Device Evidence (`2026-12-06 21:50–21:51`)**:
+  - Authentic GPU `AnimatedVectorDrawable` SVG brand splash + vector monogram/wordmark.
+  - Patched 2 simultaneous modules from locked Clean Baseline; `PATCHED_AND_VERIFIED (2 ACTIVE)`, `ContextReadyAtInit: true`, `DelegateInvoked: true`.
+
+## Milestone M3 — External `.afmod` Format, Ed25519 Trust Store, Official Release Signing & Zero-Rebuild Proof
+- **Status**: **VERIFIED PASS (Exit Gate Closed on Real Android 16 ARM64 Hardware)**
+- **Commits**: `ba62bfd`, `5c8981f`, `db07bf5` | **CI Run**: `#47664568190` (`PASS`, 14/14 tests)
+- **Live Android 16 Device Evidence (`2026-12-06 22:54–22:55`)**:
+  - Installed officially signed `asa-forge-m3-official.apk` (`CN=Asa Forge Official`).
+  - Imported all 3 external `.afmod` packages offline via SAF (`TRUSTED_BUILTIN`): `hello_native`, `config_overlay`, and `zero_rebuild`.
+  - Confirmed 5-state lifecycle (`PENDING_CHANGES -> ACTIVE`), **`REUSED_LOCKED_CLEAN_BASELINE`** (zero DEX stacking), and all 3 `.afmod` modules running `ACTIVE` simultaneously inside `com.asaforge.sandbox.basic`.
+
+---
+
+## Milestone M4 + M5 — Full 4-Tab Module Manager UI, APK Rollback Vault, Installation History & `bundletool` True Multi-Split Target
+
+- **Status**: **VERIFIED PASS (Exit Gate Closed on Real Android 16 ARM64 Hardware)**
+- **Commits**: `691fcf9`, `84ed635`
+- **GitHub Actions CI Run**: **`#47671140930`** (`PASS`, 3m15s)
+- **Live Android 16 Device Evidence (`2026-12-06 23:15–23:30`)**:
+  - **In-Place Official Key Update**: Updated `Asa Forge` (`com.asaforge.launcher`) from M3 to `v0.4.0-m4m5` (`versionCode=4`) in-place with ZERO uninstall; locked Clean Baselines, local keystore (`B2:05:E3:EA...`), and `.afmod` registry preserved intact.
+  - **M4 Module Manager, Multi-Version & Diagnostics Export (`23:22` screenshot + exported `asaforge-diagnostics.txt`)**:
+    - Imported `mod-zero-rebuild-1.1.0.afmod` (`TRUSTED_BUILTIN`), patched & installed cleanly on `com.asaforge.sandbox.basic`: **`PATCHED_AND_VERIFIED (1 ACTIVE)`**, `versionCode: 110`, `label='ZERO-REBUILD v1.1.0 UPGRADED'`, `ContextReadyAtInit: true`.
+    - Confirmed same-signer APK rollback snapshot creation (`Saved same-signer APK rollback snapshot before re-patching`) and offline SAF Diagnostic Log export (`asaforge-diagnostics.txt`).
+  - **M5 True Multi-Split Target (`23:30` screenshot on `com.asaforge.sandbox.split`)**:
+    - Installed genuine 3-split `bundletool` bundle (`base.apk` + `split_config.arm64_v8a.apk` + `split_config.id.apk`).
+    - Imported `mod-split-probe-1.0.0.afmod` (`TRUSTED_BUILTIN`), patched all 3 splits cleanly from locked Clean Baseline, and installed atomically via multi-split `PackageInstaller.Session`.
+    - Live output on `Asa Sandbox Split`: **`MULTI_SPLIT_PATCHED_VERIFIED (1 ACTIVE)`**, `InstalledSplitApks: 2 (+1 base = 3 total)`, `HostNativeSplit: Host Split Native OK (libsandbox_split.so in arm64_v8a split, 16KB ELF)`, `LocaleResource: ID-Split Bahasa Indonesia Aktif`, `DelegateInvoked: true`, `AsaBridgeInitialized: true`, `com.asaforge.mod.split_probe v1.0.0 [ACTIVE]` (`ContextReady=true`, `multiSplitHostVerified=true | detectedSplits=2`).
+  - **Read-Only Protection Verified (`23:17` screenshot)**: `com.ctugames.km2` (`v1.4.31`, 4 splits, `ORIGINAL_PLAY_STORE`) locked permanently to `READ_ONLY_INSPECT`.
+- **Unit & Integration Tests (15/15 PASS)**:
+  - `AsaGuardSecurityTest`: **7/7 PASS**
+  - `AfmodFormatAndRegistryTest`: **2/2 PASS**
+  - `DependencyResolverTest`: **3/3 PASS**
+  - `InstallHistoryAndRollbackTest`: **1/1 PASS** (persistent history + APK rollback snapshot save/list/prune + explicit rollback vs data-loss separation)
+  - `AsaCorePipelineTest`: **2/2 PASS**
+- **Implemented Features**:
+  - **M4 Module Manager (4-Tab Navigation Dock)**:
+    - **Apps Tab**: Authorized target switcher (`com.asaforge.sandbox.basic` Single APK vs `com.asaforge.sandbox.split` Multi-Split) + permanent fail-closed read-only `com.ctugames.km2` card + exact `moduleId@versionCode` sync detection.
+    - **Modules Tab**: Offline SAF `.afmod` import, exact version-aware `ACTIVE` / `PENDING_CHANGES` / `INSTALLED` badges, auto-exclusive multi-version toggle, Module Details modal, SAF `.afmod` Export, and version Delete.
+    - **History Tab**: Same-signer **APK Rollback Vault** (auto-snapshots before & after every build, in-place restore preserving app data) + **Clean Baseline Restore** with explicit data-loss warning + persistent **Installation & Patch Timeline**.
+    - **Diagnostics Tab**: Device & Android 16 telemetry, Launcher APK SHA-256 (Zero-Rebuild ID), Trusted Publishers Store viewer/unpinner (orthogonal to target policy), live console log, and SAF `.txt` Diagnostic Log Export.
+  - **M5 True Multi-Split Target (`bundletool 1.17.2`)**:
+    - Built `:targets:sandbox-split:bundleDebug` (`.aab` with ABI/language/density splits + NDK 27.2 16 KB ELF `libsandbox_split.so`).
+    - Extracted genuine Android 16 ARM64 split APKs via Google **`bundletool 1.17.2`**:
+      1. `base-master_2.apk` (`2,405,534 B`) — base APK
+      2. `base-arm64_v8a.apk` (`29,037 B`) — ARM64 native split (`libsandbox_split.so`)
+      3. `base-id.apk` (`8,538 B`) — Indonesian language split
+    - Built `:sample-modules:mod-split-probe` -> `mod-split-probe-1.0.0.afmod` targeting `com.asaforge.sandbox.split`.
+    - Patched all 3 splits via `AsaForgeCli patch-afmod`: `BridgeDex: classes4.dex`, `ModuleDexes: {com.asaforge.mod.split_probe=classes5.dex}`, `ApkVerifierOK: true`.
+    - Verified **all 3 patched split APKs** (`base.apk`, `base-arm64_v8a.apk`, `base-id.apk`) with `apksigner verify --min-sdk-version 28 --verbose` (Scheme v2+v3) AND `zipalign -c -v -P 16 4` (16 KB Android 16 alignment).
+- **Cryptographic Zero-Rebuild Proof (CI `#47671140930`)**:
+  - `asa-launcher-release.apk` (`v0.4.0-m4m5`, `versionCode=4`, signed with `CN=Asa Forge Official`):
+    - `SHA-256 = d158800e0983b1debc31d5944d16f1ca66cef04ce43d83411f35e3c594ef450b` (**100% bit-identical** before & after building all 5 `.afmod` files!).
+  - Security Audit: **0 `INTERNET`**, **0 `DexClassLoader`/`InMemoryDexClassLoader`/`System.load(`**.
+- **Release Artifacts Built (CI `#47671140930`)**:
+  - `asa-launcher-release.apk` (`9.2 MB`, `d158800e...`) — **Updates M3 Asa Forge IN-PLACE (zero uninstall!)**
+  - `sandbox-split-unpatched.apks` (`2.4 MB`, `09c0c9fa...`) — genuine 3-split bundle
+  - `mod-split-probe-1.0.0.afmod` (`3.5 KB`, `e1ad799c...`) — multi-split module
+  - `mod-zero-rebuild-1.1.0.afmod` (`3.8 KB`, `38f848ee...`) — v1.1.0 upgrade for multi-version & in-place APK rollback test
+
+---
+
+## Final Release — Asa Forge `v1.0.0` (Standalone Repository `arisynn/asa-forge`)
+
+- **Status**: **RELEASED & CI VERIFIED (PASS)**
+- **Standalone Repository**: `https://github.com/arisynn/asa-forge` (public open-source release under MPL-2.0 / Apache-2.0 SDK)
+- **GitHub Actions CI Run**: **`#47675299219`** (`PASS`, 15/15 JUnit tests + `bundletool` 3-split E2E + Zero-Rebuild Proof + Security Audit)
+- **Official Release APK**: `AsaForge-v1.0.0-official.apk` (`versionCode=100`, `versionName="1.0.0"`)
+  - **SHA-256**: `e9472dba043a21ddfa0949e4675acb0cee70409fe5bc7b3a91f762085411a193`
+  - **Official Signer**: `CN=Asa Forge Official, O=AsaForge, C=ID` (same permanent keystore — **in-place update over M3/M4 with zero uninstall!**)
+- **UI/UX & Release Polish**:
+  - Consumer-grade Obsidian Black + Electric Purple Android UI (zero raw terminal dumps on `Aplikasi`, `Modul`, `Riwayat`; technical console tucked cleanly behind collapsible developer toggle in `Info`).
+  - 17 custom Lucide-style 24dp vector icons across navigation dock, target cards, action buttons, and timeline rows.
+  - Upgraded minimalist stroke-trace -> fill-bloom AF logo intro (`avd_asa_forge_intro.xml` + `AsaSplashOverlay.kt`).
+  - Animated AF logo loading modal (`AsaLoadingOverlay.kt`) with human-friendly step feedback.
+  - Offline Clean Baseline patching even when target is uninstalled + automatic `onResume()` refresh + rollback snapshot deduplication + guided Clean Baseline restore dialog.

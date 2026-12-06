@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_asa_forge_mark">
+
+    <target
+        android:name="grp_letter_a"
+        android:animation="@animator/anim_letter_a_slide" />
+    <target
+        android:name="path_letter_a"
+        android:animation="@animator/anim_letter_a_alpha" />
+    <target
+        android:name="grp_letter_f"
+        android:animation="@animator/anim_letter_f_slide" />
+    <target
+        android:name="path_letter_f"
+        android:animation="@animator/anim_letter_f_alpha" />
+    <target
+        android:name="path_silhouette"
+        android:animation="@animator/anim_silhouette_fade" />
+</animated-vector>

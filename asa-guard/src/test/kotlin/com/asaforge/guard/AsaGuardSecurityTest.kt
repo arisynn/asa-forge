@@ -1,0 +1,142 @@
+package com.asaforge.guard
+
+import com.asaforge.guard.policy.PolicyMode
+import com.asaforge.guard.policy.TargetAuthorizationException
+import com.asaforge.guard.policy.TargetAuthorizationPolicy
+import com.asaforge.guard.security.Elf16KbValidator
+import com.asaforge.guard.security.SafeZipGuard
+import com.asaforge.guard.security.Sha256Util
+import com.asaforge.guard.security.StrictJsonException
+import com.asaforge.guard.security.StrictJsonParser
+import com.asaforge.guard.security.ZipSecurityException
+import com.asaforge.guard.trust.AfmodSignatureVerifier
+import com.asaforge.guard.trust.PublisherTrustLevel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class AsaGuardSecurityTest {
+
+    @Test
+    fun targetAuthorizationIsOrthogonalToPublisherTrustAndBlocksWildDarkness() {
+        assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.basic"))
+        assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.split"))
+        assertFalse(TargetAuthorizationPolicy.isPatchAuthorized("com.ctugames.km2"))
+        assertEquals(PolicyMode.READ_ONLY_INSPECT, TargetAuthorizationPolicy.evaluateMode("com.ctugames.km2"))
+        assertEquals(PolicyMode.READ_ONLY_INSPECT, TargetAuthorizationPolicy.evaluateMode("com.unknown.retail"))
+
+        try {
+            TargetAuthorizationPolicy.assertPatchAuthorized("com.ctugames.km2")
+            fail("Expected TargetAuthorizationException for com.ctugames.km2")
+        } catch (e: TargetAuthorizationException) {
+            assertTrue(e.message!!.contains("READ-ONLY"))
+        }
+    }
+
+    @Test(expected = ZipSecurityException::class)
+    fun rejectsZipSlipPathTraversal() {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { z ->
+            z.putNextEntry(ZipEntry("../../keystore/asaforge_local.p12"))
+            z.write("evil".toByteArray())
+            z.closeEntry()
+        }
+        SafeZipGuard.readValidatedEntries(ByteArrayInputStream(baos.toByteArray()))
+    }
+
+    @Test(expected = ZipSecurityException::class)
+    fun rejectsZipBombExceedingTotalUncompressedCap() {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { z ->
+            z.putNextEntry(ZipEntry("dex/bomb.dex"))
+            z.write(ByteArray(1024 * 1024) { 0 }) // 1 MB of zeros compresses tiny -> high ratio & over 512KB cap
+            z.closeEntry()
+        }
+        SafeZipGuard.readValidatedEntries(
+            ByteArrayInputStream(baos.toByteArray()),
+            maxTotalUncompressedBytes = 512L * 1024L
+        )
+    }
+
+    @Test(expected = ZipSecurityException::class)
+    fun rejectsDuplicateZipEntrySmuggling() {
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { z ->
+            z.putNextEntry(ZipEntry("dex/module.dex"))
+            z.write("first".toByteArray())
+            z.closeEntry()
+            z.putNextEntry(ZipEntry("DEX/MODULE.DEX"))
+            z.write("second".toByteArray())
+            z.closeEntry()
+        }
+        SafeZipGuard.readValidatedEntries(ByteArrayInputStream(baos.toByteArray()))
+    }
+
+    @Test(expected = StrictJsonException::class)
+    fun rejectsDuplicateJsonKeysInManifest() {
+        val dupJson = """{"moduleId":"a","moduleId":"b"}""".toByteArray(StandardCharsets.UTF_8)
+        StrictJsonParser.parseObject(dupJson)
+    }
+
+    @Test
+    fun ed25519VerifiesExactRawManifestAndRejectsTampering() {
+        val kp = AfmodSignatureVerifier.generateEd25519KeyPair()
+        val rawManifest = """{"schemaVersion":1,"moduleId":"com.asaforge.mod.test"}""".toByteArray(StandardCharsets.UTF_8)
+        val sig = AfmodSignatureVerifier.signRawManifestBytes(rawManifest, kp.private)
+        val pubBytes = kp.public.encoded
+        val fp = Sha256Util.colonHex(Sha256Util.digestBytes(pubBytes))
+
+        val ok = AfmodSignatureVerifier.verifyRawManifestBytes(
+            rawManifestBytes = rawManifest,
+            signatureBase64Bytes = sig,
+            publicKeyEncoded = pubBytes,
+            builtinTrustedFingerprints = setOf(fp)
+        )
+        assertTrue(ok.signatureValid)
+        assertEquals(PublisherTrustLevel.TRUSTED_BUILTIN, ok.trustLevel)
+
+        val tampered = rawManifest.copyOf().also { it[it.lastIndex - 2] = 'X'.code.toByte() }
+        val bad = AfmodSignatureVerifier.verifyRawManifestBytes(tampered, sig, pubBytes, setOf(fp))
+        assertFalse(bad.signatureValid)
+        assertEquals(PublisherTrustLevel.INVALID_SIGNATURE, bad.trustLevel)
+    }
+
+    @Test
+    fun elf16KbValidatorAccepts16KbAndRejects4Kb() {
+        val elf16k = buildSyntheticElf64Arm64(loadAlign = 0x4000L)
+        val ok = Elf16KbValidator.validate(elf16k)
+        assertTrue(ok.validArm64)
+        assertTrue(ok.aligned16Kb)
+
+        val elf4k = buildSyntheticElf64Arm64(loadAlign = 0x1000L)
+        val bad = Elf16KbValidator.validate(elf4k)
+        assertTrue(bad.validArm64)
+        assertFalse(bad.aligned16Kb)
+    }
+
+    private fun buildSyntheticElf64Arm64(loadAlign: Long): ByteArray {
+        val bytes = ByteArray(128)
+        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        bytes[0] = 0x7F
+        bytes[1] = 'E'.code.toByte()
+        bytes[2] = 'L'.code.toByte()
+        bytes[3] = 'F'.code.toByte()
+        bytes[4] = 2 // ELF64
+        b.putShort(18, 183) // EM_AARCH64
+        b.putLong(32, 64L)  // e_phoff
+        b.putShort(54, 56)  // e_phentsize
+        b.putShort(56, 1)   // e_phnum
+        b.putInt(64, 1)     // PT_LOAD
+        b.putLong(64 + 48, loadAlign)
+        return bytes
+    }
+}

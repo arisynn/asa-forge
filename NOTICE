@@ -1,0 +1,42 @@
+Asa Forge
+Copyright (c) 2026 Karisyono <arisyn@outlook.co.id>
+
+================================================================================
+LICENSING SUMMARY
+================================================================================
+
+1. Core Platform — Mozilla Public License 2.0 (MPL-2.0)
+   The following modules and components are licensed under the Mozilla Public
+   License, v. 2.0 (see root LICENSE):
+   - asa-launcher/        (AsaLauncher)
+   - asa-core/            (AsaCore)
+   - asa-guard/           (AsaGuard)
+   - asa-module/          (AsaModule)
+   - asa-bridge-runtime/  (AsaBridge Runtime)
+   - targets/             (Authorized self-owned sandbox test targets)
+   - sample-modules/      (Clean-room reference modules)
+
+2. Bridge SDK — Apache License 2.0 (Apache-2.0)
+   The public module interface SDK is licensed under the Apache License,
+   Version 2.0 (see asa-bridge-sdk/LICENSE):
+   - asa-bridge-sdk/      (AsaBridge SDK)
+
+3. Independent External `.afmod` Modules
+   External `.afmod` modules created independently against `asa-bridge-sdk`
+   are separate works and may be distributed under any license chosen by their
+   respective authors (open-source or proprietary/closed-source).
+
+4. Brand, Name, and Logo Rights (Separate Rights)
+   The "Asa Forge" name, "Beyond the original." tagline, and official vector
+   logos/branding assets are reserved separately by Karisyono (see TRADEMARKS.md).
+
+================================================================================
+THIRD-PARTY DEPENDENCIES
+================================================================================
+
+Asa Forge builds with standard Android SDK / NDK APIs and the following
+open-source libraries (resolved via Maven/Gradle):
+- Google Android `apksig` (Apache-2.0)
+- Bouncy Castle (`bcprov-jdk18on`, `bcpkix-jdk18on`) (MIT-style Bouncy Castle License)
+- Google `bundletool` (CI verification only, Apache-2.0)
+- JUnit 4 (Eclipse Public License 1.0, test scope only)

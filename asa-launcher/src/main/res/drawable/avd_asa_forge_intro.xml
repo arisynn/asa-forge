@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_asa_forge_intro_canvas">
+    <target android:name="intro_a" android:animation="@animator/anim_intro_a" />
+    <target android:name="intro_f" android:animation="@animator/anim_intro_f" />
+    <target android:name="intro_sil" android:animation="@animator/anim_intro_sil" />
+</animated-vector>

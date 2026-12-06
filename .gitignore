@@ -1,0 +1,24 @@
+# Local secrets, keystores, and artifacts (NEVER commit!)
+work/
+*.p12
+*.jks
+*.keystore
+*.der
+*.pem
+*.key
+*.env
+*.apk
+*.apks
+*.aab
+*.afmod
+
+# Gradle & IDE build outputs
+.gradle/
+build/
+**/build/
+.cxx/
+**/.cxx/
+local.properties
+.idea/
+*.iml
+.DS_Store
