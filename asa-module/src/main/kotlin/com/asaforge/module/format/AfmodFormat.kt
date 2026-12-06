@@ -9,7 +9,6 @@ import com.asaforge.guard.security.SafeZipGuard
 import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.security.StrictJsonParser
 import com.asaforge.guard.trust.AfmodSignatureVerifier
-import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.SignatureVerificationReport
 import com.asaforge.module.model.AsaModulePayload
 import com.asaforge.module.model.ModuleDependency
@@ -22,9 +21,45 @@ import java.util.zip.ZipOutputStream
 
 class AfmodFormatException(message: String) : IllegalArgumentException(message)
 
+/**
+ * Semantic API range negotiation supporting backward compatibility with API v1 modules
+ * (which declare min=1, max=1) while enabling API v2 modules and rejecting invalid/out-of-range bounds.
+ */
+object AfmodApiNegotiator {
+    const val MIN_SUPPORTED_ASA_API = 1
+    const val MAX_SUPPORTED_ASA_API = 2
+
+    fun negotiate(
+        minModuleApi: Int,
+        maxModuleApi: Int?,
+        supportedMin: Int = MIN_SUPPORTED_ASA_API,
+        supportedMax: Int = MAX_SUPPORTED_ASA_API
+    ): Int {
+        if (minModuleApi < 1) {
+            throw AfmodFormatException("Invalid minAsaApiVersion: $minModuleApi (must be >= 1).")
+        }
+        if (maxModuleApi != null && maxModuleApi < minModuleApi) {
+            throw AfmodFormatException(
+                "Invalid API range: maxAsaApiVersion ($maxModuleApi) < minAsaApiVersion ($minModuleApi)."
+            )
+        }
+        val effectiveMax = maxModuleApi ?: Int.MAX_VALUE
+        val low = maxOf(minModuleApi, supportedMin)
+        val high = minOf(effectiveMax, supportedMax)
+        if (low > high) {
+            val maxStr = maxModuleApi?.toString() ?: "unbounded"
+            throw AfmodFormatException(
+                "Incompatible Asa API range: module declares [$minModuleApi..$maxStr], " +
+                    "runtime supports [$supportedMin..$supportedMax]."
+            )
+        }
+        return high
+    }
+}
+
 data class AfmodPayloadEntry(
     val path: String,
-    val type: String, // DEX, NATIVE_LIB, CONFIG, ASSET
+    val type: String, // DEX, NATIVE_LIB, CONFIG, LUA, ASSET
     val size: Long,
     val sha256: String,
     val abi: String? = null
@@ -46,6 +81,7 @@ data class AfmodManifest(
     val supportedAbis: List<String>,
     val entryClass: String,
     val nativeLibraries: List<String>,
+    val requestedCapabilities: List<String>,
     val dependencies: List<ModuleDependency>,
     val payloads: List<AfmodPayloadEntry>
 )
@@ -55,11 +91,12 @@ data class ParsedAfmod(
     val rawManifestBytes: ByteArray,
     val signatureReport: SignatureVerificationReport,
     val modulePayload: AsaModulePayload,
+    val negotiatedApiVersion: Int,
     val archiveSha256: String
 )
 
 /**
- * Builds canonical, Ed25519-signed .afmod ZIP containers.
+ * Builds canonical, Ed25519-signed .afmod ZIP containers (schema v1 & v2).
  * Single canonical byte rule: Ed25519 signs the exact raw UTF-8 bytes of manifest.json stored in the ZIP.
  */
 object AfmodBuilder {
@@ -78,12 +115,21 @@ object AfmodBuilder {
         dexBytes: ByteArray,
         nativeLibsArm64: Map<String, ByteArray> = emptyMap(),
         defaultConfigJson: String? = null,
+        luaScripts: Map<String, ByteArray> = emptyMap(),
+        moduleAssets: Map<String, ByteArray> = emptyMap(),
+        requestedCapabilities: List<String> = emptyList(),
         dependencies: List<ModuleDependency> = emptyList(),
-        minAsaApiVersion: Int = 1,
-        maxAsaApiVersion: Int = 1,
+        minAsaApiVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || requestedCapabilities.isNotEmpty()) 2 else 1,
+        maxAsaApiVersion: Int = minAsaApiVersion,
+        schemaVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || requestedCapabilities.isNotEmpty() || minAsaApiVersion >= 2) 2 else 1,
+        supportedAbis: List<String> = listOf("arm64-v8a"),
         publisherPrivateKey: PrivateKey,
         publisherPublicKeyDer: ByteArray
     ): ByteArray {
+        require(minAsaApiVersion >= 1) { "minAsaApiVersion must be >= 1" }
+        require(maxAsaApiVersion >= minAsaApiVersion) { "maxAsaApiVersion must be >= minAsaApiVersion" }
+        require(schemaVersion in 1..2) { "schemaVersion must be 1 or 2" }
+
         val payloadEntries = mutableListOf<AfmodPayloadEntry>()
         val zipPayloads = linkedMapOf<String, ByteArray>()
 
@@ -129,7 +175,34 @@ object AfmodBuilder {
             )
         }
 
+        // 4. Optional Lua 5.4 scripts (schema v2 / API v2)
+        for ((relPath, scriptBytes) in luaScripts.toSortedMap()) {
+            val cleanRel = sanitizeRelativePath(relPath, "lua")
+            val fullPath = "lua/$cleanRel"
+            zipPayloads[fullPath] = scriptBytes
+            payloadEntries += AfmodPayloadEntry(
+                path = fullPath,
+                type = "LUA",
+                size = scriptBytes.size.toLong(),
+                sha256 = Sha256Util.hex(scriptBytes)
+            )
+        }
+
+        // 5. Optional module assets (schema v2 / API v2)
+        for ((relPath, assetBytes) in moduleAssets.toSortedMap()) {
+            val cleanRel = sanitizeRelativePath(relPath, "assets")
+            val fullPath = "assets/$cleanRel"
+            zipPayloads[fullPath] = assetBytes
+            payloadEntries += AfmodPayloadEntry(
+                path = fullPath,
+                type = "ASSET",
+                size = assetBytes.size.toLong(),
+                sha256 = Sha256Util.hex(assetBytes)
+            )
+        }
+
         val manifestJsonStr = serializeManifest(
+            schemaVersion = schemaVersion,
             moduleId = moduleId,
             name = name,
             version = version,
@@ -141,8 +214,10 @@ object AfmodBuilder {
             maxAsaApiVersion = maxAsaApiVersion,
             targetPackage = targetPackage,
             compatibleVersionCodes = compatibleVersionCodes,
+            supportedAbis = supportedAbis,
             entryClass = entryClass,
             nativeLibBaseNames = libNames,
+            requestedCapabilities = requestedCapabilities,
             dependencies = dependencies,
             payloads = payloadEntries
         )
@@ -167,9 +242,18 @@ object AfmodBuilder {
         return baos.toByteArray()
     }
 
+    private fun sanitizeRelativePath(path: String, kind: String): String {
+        val trimmed = path.trimStart('/')
+        require(trimmed.isNotEmpty() && !trimmed.contains("..") && !trimmed.contains('\\')) {
+            "Invalid relative $kind path: '$path'"
+        }
+        return trimmed
+    }
+
     private fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
 
     private fun serializeManifest(
+        schemaVersion: Int,
         moduleId: String,
         name: String,
         version: String,
@@ -181,13 +265,20 @@ object AfmodBuilder {
         maxAsaApiVersion: Int,
         targetPackage: String,
         compatibleVersionCodes: List<Long>,
+        supportedAbis: List<String>,
         entryClass: String,
         nativeLibBaseNames: List<String>,
+        requestedCapabilities: List<String>,
         dependencies: List<ModuleDependency>,
         payloads: List<AfmodPayloadEntry>
     ): String {
         val compatArr = compatibleVersionCodes.joinToString(",")
+        val abisArr = supportedAbis.joinToString(",") { "\"${esc(it)}\"" }
         val libsArr = nativeLibBaseNames.joinToString(",") { "\"${esc(it)}\"" }
+        val capsLine = if (schemaVersion >= 2) {
+            val capsArr = requestedCapabilities.joinToString(",") { "\"${esc(it)}\"" }
+            """  "requestedCapabilities": [$capsArr],""" + "\n"
+        } else ""
         val depsArr = dependencies.joinToString(",\n") { d ->
             """    {"moduleId":"${esc(d.moduleId)}","minVersionCode":${d.minVersionCode},"optional":${d.optional}}"""
         }
@@ -196,7 +287,7 @@ object AfmodBuilder {
             """    {"path":"${esc(p.path)}","type":"${esc(p.type)}","size":${p.size},"sha256":"${esc(p.sha256)}"$abiField}"""
         }
         return """{
-  "schemaVersion": 1,
+  "schemaVersion": $schemaVersion,
   "moduleId": "${esc(moduleId)}",
   "name": "${esc(name)}",
   "version": "${esc(version)}",
@@ -210,8 +301,8 @@ object AfmodBuilder {
     "packageName": "${esc(targetPackage)}",
     "compatibleVersionCodes": [$compatArr]
   },
-  "supportedAbis": ["arm64-v8a"],
-  "entrypoint": {
+  "supportedAbis": [$abisArr],
+${capsLine}  "entrypoint": {
     "moduleClass": "${esc(entryClass)}",
     "nativeLibraries": [$libsArr]
   },
@@ -227,18 +318,22 @@ $payloadsArr
 }
 
 /**
- * Hardened .afmod container parser & verifier.
- * - Never executes DEX or native code inside the launcher process.
+ * Hardened .afmod container parser & verifier (schema v1 & v2).
+ * - Never executes DEX, Lua, or native code inside the launcher process.
  * - Rejects ZipSlip, ZipBomb, duplicate ZIP entries, duplicate JSON keys, unlisted files,
- *   tampered SHA-256 payloads, non-16KB ELF libs, and invalid Ed25519 signatures.
+ *   tampered SHA-256 payloads, non-16KB ELF libs, invalid API ranges, and invalid Ed25519 signatures.
  */
 object AfmodParser {
-    const val CURRENT_ASA_API_VERSION = 1
+    const val CURRENT_ASA_API_VERSION = AfmodApiNegotiator.MAX_SUPPORTED_ASA_API
+    private const val MAX_LUA_SCRIPT_BYTES = 2L * 1024 * 1024
+    private const val MAX_ASSET_BYTES = 8L * 1024 * 1024
+
     private val ALLOWED_ZIP_PREFIXES = setOf(
         "manifest.json",
         "META-INF/",
         "dex/",
         "lib/arm64-v8a/",
+        "lua/",
         "assets/",
         "config/"
     )
@@ -247,7 +342,9 @@ object AfmodParser {
         afmodBytes: ByteArray,
         builtinTrustedFingerprints: Set<String>,
         userPinnedFingerprints: Set<String> = emptySet(),
-        requireValidSignature: Boolean = true
+        requireValidSignature: Boolean = true,
+        supportedMinApi: Int = AfmodApiNegotiator.MIN_SUPPORTED_ASA_API,
+        supportedMaxApi: Int = AfmodApiNegotiator.MAX_SUPPORTED_ASA_API
     ): ParsedAfmod {
         val archiveSha = Sha256Util.hex(afmodBytes)
         val entries = SafeZipGuard.readValidatedEntries(
@@ -278,13 +375,22 @@ object AfmodParser {
         val root = StrictJsonParser.parseObject(rawManifest)
         val manifest = parseManifestObject(root)
 
-        if (manifest.minAsaApiVersion > CURRENT_ASA_API_VERSION) {
+        // Enforce schemaVersion vs supported runtime API (old v1 runtimes reject schema v2!)
+        if (manifest.schemaVersion >= 2 && supportedMaxApi < 2) {
             throw AfmodFormatException(
-                "Module requires Asa API v${manifest.minAsaApiVersion}, launcher supports v$CURRENT_ASA_API_VERSION."
+                "Module uses .afmod schemaVersion ${manifest.schemaVersion}, which requires Asa API >= 2 (runtime max: v$supportedMaxApi)."
             )
         }
 
-        // 3. Enforce 100% payload completeness (every ZIP payload listed & every listed payload matches size + SHA-256)
+        // 3. Enforce semantic API version negotiation (both minAsaApiVersion AND maxAsaApiVersion!)
+        val negotiatedApi = AfmodApiNegotiator.negotiate(
+            minModuleApi = manifest.minAsaApiVersion,
+            maxModuleApi = manifest.maxAsaApiVersion,
+            supportedMin = supportedMinApi,
+            supportedMax = supportedMaxApi
+        )
+
+        // 4. Enforce 100% payload completeness
         val metaKeys = setOf("manifest.json", "META-INF/ASA_SIGNATURE.sig", "META-INF/PUBLISHER.pub")
         val actualPayloadPaths = entries.keys.filter { it !in metaKeys }.toSet()
         val declaredPaths = manifest.payloads.map { it.path }.toSet()
@@ -301,6 +407,8 @@ object AfmodParser {
         var dexBytes: ByteArray? = null
         val nativeLibs = linkedMapOf<String, ByteArray>()
         var defaultConfig: String? = null
+        val luaScripts = linkedMapOf<String, ByteArray>()
+        val moduleAssets = linkedMapOf<String, ByteArray>()
 
         for (p in manifest.payloads) {
             val bytes = entries[p.path]
@@ -331,10 +439,40 @@ object AfmodParser {
                     nativeLibs[libFileName] = bytes
                 }
                 "CONFIG" -> {
-                    // Validate config JSON via StrictJsonParser too
                     StrictJsonParser.parseObject(bytes)
                     defaultConfig = String(bytes, StandardCharsets.UTF_8)
                 }
+                "LUA" -> {
+                    if (negotiatedApi < 2) {
+                        throw AfmodFormatException("LUA payload '${p.path}' requires negotiated Asa API >= 2.")
+                    }
+                    if (!p.path.startsWith("lua/") || !p.path.endsWith(".lua")) {
+                        throw AfmodFormatException("LUA payload '${p.path}' must reside under lua/*.lua.")
+                    }
+                    if (bytes.size.toLong() > MAX_LUA_SCRIPT_BYTES) {
+                        throw AfmodFormatException("LUA payload '${p.path}' exceeds 2 MB limit.")
+                    }
+                    // Reject null bytes in Lua source (disallow precompiled Lua bytecode for safety)
+                    if (bytes.size >= 4 && bytes[0] == 0x1B.toByte() && bytes[1] == 'L'.code.toByte()) {
+                        throw AfmodFormatException("Precompiled Lua bytecode rejected in '${p.path}'; UTF-8 source required.")
+                    }
+                    val rel = p.path.removePrefix("lua/")
+                    luaScripts[rel] = bytes
+                }
+                "ASSET" -> {
+                    if (negotiatedApi < 2) {
+                        throw AfmodFormatException("ASSET payload '${p.path}' requires negotiated Asa API >= 2.")
+                    }
+                    if (!p.path.startsWith("assets/")) {
+                        throw AfmodFormatException("ASSET payload '${p.path}' must reside under assets/.")
+                    }
+                    if (bytes.size.toLong() > MAX_ASSET_BYTES) {
+                        throw AfmodFormatException("ASSET payload '${p.path}' exceeds 8 MB limit.")
+                    }
+                    val rel = p.path.removePrefix("assets/")
+                    moduleAssets[rel] = bytes
+                }
+                else -> throw AfmodFormatException("Unsupported payload type '${p.type}' for '${p.path}'.")
             }
         }
 
@@ -347,11 +485,20 @@ object AfmodParser {
             versionCode = manifest.versionCode,
             targetPackage = manifest.targetPackage,
             minAsaApiVersion = manifest.minAsaApiVersion,
+            maxAsaApiVersion = manifest.maxAsaApiVersion,
+            negotiatedApiVersion = negotiatedApi,
+            compatibleVersionCodes = manifest.compatibleVersionCodes,
+            supportedAbis = manifest.supportedAbis,
             entryClassName = manifest.entryClass,
             dexBytes = finalDex,
             nativeLibsArm64 = nativeLibs,
             defaultConfigJson = defaultConfig,
-            dependencies = manifest.dependencies
+            luaScripts = luaScripts,
+            moduleAssets = moduleAssets,
+            requestedCapabilities = manifest.requestedCapabilities,
+            dependencies = manifest.dependencies,
+            publisherKeySha256 = sigReport.publisherKeySha256,
+            publisherTrustLevel = sigReport.trustLevel.name
         )
 
         return ParsedAfmod(
@@ -359,6 +506,7 @@ object AfmodParser {
             rawManifestBytes = rawManifest,
             signatureReport = sigReport,
             modulePayload = payload,
+            negotiatedApiVersion = negotiatedApi,
             archiveSha256 = archiveSha
         )
     }
@@ -386,7 +534,7 @@ object AfmodParser {
                 ?: throw AfmodFormatException("Missing integer '$key' in manifest.json.")
 
         val schemaVersion = reqInt(root, "schemaVersion")
-        if (schemaVersion != 1) throw AfmodFormatException("Unsupported schemaVersion: $schemaVersion")
+        if (schemaVersion !in 1..2) throw AfmodFormatException("Unsupported schemaVersion: $schemaVersion")
 
         val targetObj = root["target"] as? Map<String, Any?>
             ?: throw AfmodFormatException("Missing 'target' object in manifest.json.")
@@ -402,6 +550,9 @@ object AfmodParser {
         val abis = (root["supportedAbis"] as? List<*>)
             ?.mapNotNull { it as? String }
             ?: listOf("arm64-v8a")
+        val caps = (root["requestedCapabilities"] as? List<*>)
+            ?.mapNotNull { it as? String }
+            ?: emptyList()
 
         val deps = (root["dependencies"] as? List<*>)?.map { item ->
             val dm = item as? Map<String, Any?> ?: throw AfmodFormatException("Invalid dependency object.")
@@ -440,6 +591,7 @@ object AfmodParser {
             supportedAbis = abis,
             entryClass = reqStr(entryObj, "moduleClass"),
             nativeLibraries = nativeLibs,
+            requestedCapabilities = caps,
             dependencies = deps,
             payloads = payloads
         )

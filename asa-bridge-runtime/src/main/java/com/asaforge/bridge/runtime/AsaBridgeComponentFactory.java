@@ -15,40 +15,98 @@ import android.util.Log;
 
 /**
  * Clean-room Android 16 (API 28-36) AppComponentFactory dispatcher for Asa Forge.
- * - Delegates Application/Activity/Provider/Service/Receiver creation to original host factory.
- * - Defers module initialization until Application.attachBaseContext() is complete
- *   (triggered cleanly right before first Activity/Provider/Service creation when baseContext != null).
+ * - Resolves host delegate explicitly from assets/asaforge/runtime-config.json via ClassLoader
+ *   resource stream (validated against self-recursion and AppComponentFactory assignability).
+ * - Retains temporary legacy fallback ONLY if classpath resource is unavailable prior to
+ *   attachBaseContext(), recording exact delegateResolutionSource for real Android 16 verification.
+ * - Defers module initialization until Application.attachBaseContext() completes.
  */
 public class AsaBridgeComponentFactory extends AppComponentFactory {
     private static final String TAG = "AsaBridge_Factory";
 
-    private static final String[] KNOWN_SANDBOX_DELEGATES = new String[] {
+    // Temporary fallback retained strictly until CONFIG_CLASSPATH_RESOURCE is verified on real Android 16 hardware (Revision #1)
+    private static final String[] LEGACY_FALLBACK_DELEGATES = new String[] {
         "com.asaforge.sandbox.basic.SandboxBasicComponentFactory",
         "com.asaforge.sandbox.split.SandboxSplitComponentFactory",
+        "com.asaforge.sandbox.lua.SandboxLuaComponentFactory",
         "com.wildre.patchtarget.DefaultTargetComponentFactory",
         "androidx.core.app.CoreComponentFactory"
     };
 
+    private static volatile String lastResolutionSource = "UNRESOLVED";
+    private static volatile String lastResolvedDelegate = "";
+
     private volatile AppComponentFactory delegate;
+    private volatile boolean resolutionAttempted = false;
     private volatile Application capturedApp;
     private volatile ClassLoader capturedClassLoader;
 
+    public static String getLastResolutionSource() {
+        return lastResolutionSource;
+    }
+
+    public static String getLastResolvedDelegate() {
+        return lastResolvedDelegate;
+    }
+
     private synchronized AppComponentFactory resolveDelegate(ClassLoader cl) {
-        if (delegate != null) return delegate;
-        for (String candidate : KNOWN_SANDBOX_DELEGATES) {
-            try {
-                Class<?> cls = Class.forName(candidate, false, cl);
-                Object inst = cls.getDeclaredConstructor().newInstance();
-                if (inst instanceof AppComponentFactory) {
-                    delegate = (AppComponentFactory) inst;
-                    Log.i(TAG, "Delegated host AppComponentFactory -> " + candidate);
-                    return delegate;
-                }
-            } catch (Throwable ignored) {
-                // Try next known delegate
+        if (resolutionAttempted) return delegate;
+        resolutionAttempted = true;
+
+        DelegateFactoryResolver.ResolutionResult res = DelegateFactoryResolver.resolveFromClassLoader(cl);
+        if (res.source == DelegateFactoryResolver.ResolutionSource.CONFIG_CLASSPATH_RESOURCE && res.className != null) {
+            AppComponentFactory loaded = instantiateValidatedFactory(cl, res.className);
+            if (loaded != null) {
+                delegate = loaded;
+                lastResolutionSource = DelegateFactoryResolver.ResolutionSource.CONFIG_CLASSPATH_RESOURCE.name();
+                lastResolvedDelegate = res.className;
+                Log.i(TAG, "Explicit host delegate resolved via CONFIG_CLASSPATH_RESOURCE -> " + res.className);
+                return delegate;
+            }
+            lastResolutionSource = DelegateFactoryResolver.ResolutionSource.INVALID_REJECTED.name();
+            Log.w(TAG, "Declared delegateFactory could not be loaded as AppComponentFactory: " + res.className);
+            return null;
+        }
+
+        if (res.source == DelegateFactoryResolver.ResolutionSource.INVALID_REJECTED) {
+            lastResolutionSource = res.source.name();
+            Log.w(TAG, res.reason);
+            return null;
+        }
+
+        if (res.source == DelegateFactoryResolver.ResolutionSource.DEFAULT_SUPER) {
+            lastResolutionSource = res.source.name();
+            Log.i(TAG, "Host declares no custom AppComponentFactory; using Android default super.");
+            return null;
+        }
+
+        // FALLBACK_LEGACY only when ClassLoader.getResourceAsStream returned null prior to attachBaseContext
+        for (String candidate : LEGACY_FALLBACK_DELEGATES) {
+            AppComponentFactory loaded = instantiateValidatedFactory(cl, candidate);
+            if (loaded != null) {
+                delegate = loaded;
+                lastResolutionSource = DelegateFactoryResolver.ResolutionSource.FALLBACK_LEGACY.name();
+                lastResolvedDelegate = candidate;
+                Log.i(TAG, "Host delegate resolved via FALLBACK_LEGACY -> " + candidate + " (" + res.reason + ")");
+                return delegate;
             }
         }
+        lastResolutionSource = DelegateFactoryResolver.ResolutionSource.DEFAULT_SUPER.name();
         return null;
+    }
+
+    private AppComponentFactory instantiateValidatedFactory(ClassLoader cl, String className) {
+        if (!DelegateFactoryResolver.isValidDelegateClassName(className)) return null;
+        try {
+            Class<?> cls = Class.forName(className, false, cl);
+            if (!AppComponentFactory.class.isAssignableFrom(cls)) {
+                Log.w(TAG, "Class is not an AppComponentFactory: " + className);
+                return null;
+            }
+            return (AppComponentFactory) cls.getDeclaredConstructor().newInstance();
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     @Override
@@ -60,7 +118,6 @@ public class AsaBridgeComponentFactory extends AppComponentFactory {
             ? d.instantiateApplication(cl, className)
             : super.instantiateApplication(cl, className);
         capturedApp = app;
-        // Safe while baseContext is null: Application.mActivityLifecycleCallbacks is allocated at construction.
         app.registerActivityLifecycleCallbacks(AsaRuntimeCoordinator.createLifecycleForwarder(cl));
         return app;
     }
@@ -68,7 +125,6 @@ public class AsaBridgeComponentFactory extends AppComponentFactory {
     @Override
     public Activity instantiateActivity(ClassLoader cl, String className, Intent intent)
         throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        // By the time instantiateActivity runs, Application.attachBaseContext() & Application.onCreate() have finished!
         AsaRuntimeCoordinator.ensureInitialized(capturedApp, cl != null ? cl : capturedClassLoader);
         AppComponentFactory d = resolveDelegate(cl);
         return (d != null)

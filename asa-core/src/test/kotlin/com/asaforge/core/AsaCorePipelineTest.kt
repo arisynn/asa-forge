@@ -3,7 +3,9 @@ package com.asaforge.core
 import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.inspector.AxmlManifestParser
 import com.asaforge.core.packager.AlignedApkZipWriter
+import com.asaforge.core.packager.HostNativeLibraryCollisionException
 import com.asaforge.core.packager.MultiModulePackager
+import com.asaforge.core.packager.PackagingCompatibilityException
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
 import com.asaforge.core.split.SplitApkManager
@@ -79,7 +81,8 @@ class AsaCorePipelineTest {
             bridgeRuntimeDexBytes = bridgeDex,
             modules = listOf(mod1, mod2),
             outputDir = File(workDir, "out1"),
-            signingManager = signer
+            signingManager = signer,
+            enforcePublisherTrust = false
         )
         assertTrue(out1.verifiedByApkVerifier)
         assertEquals("classes2.dex", out1.bridgeDexName)
@@ -99,7 +102,8 @@ class AsaCorePipelineTest {
             bridgeRuntimeDexBytes = bridgeDex,
             modules = listOf(mod1),
             outputDir = File(workDir, "out2"),
-            signingManager = signer
+            signingManager = signer,
+            enforcePublisherTrust = false
         )
         val inspected2 = ApkInspector.inspectSingle(out2.signedSplitSet.baseApk)
         assertEquals(listOf("classes.dex", "classes2.dex", "classes3.dex"), inspected2.splits.first().dexEntries)
@@ -132,6 +136,184 @@ class AsaCorePipelineTest {
         } catch (expected: TargetAuthorizationException) {
             assertTrue(expected.message!!.contains("READ-ONLY"))
         }
+    }
+
+    @Test
+    fun rejectsHostNativeLibraryCollisionInBaseAndSplitApks() {
+        val workDir = tempFolder.newFolder("collision_test")
+        val baseApk = File(workDir, "base.apk")
+        val splitApk = File(workDir, "split_config.arm64_v8a.apk")
+        val baseAxml = buildSyntheticAxml("com.asaforge.sandbox.split", "1.0.0", 1, "com.asaforge.sandbox.split.SandboxSplitComponentFactory")
+        val splitAxml = buildSyntheticSplitAxml("com.asaforge.sandbox.split", "config.arm64_v8a")
+
+        AlignedApkZipWriter(baseApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", baseAxml, storeUncompressed = false)
+            w.writeEntry("classes.dex", "dex\n035\u0000HOST".toByteArray(), storeUncompressed = true)
+            w.writeEntry("lib/arm64-v8a/libhost_base.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
+        }
+        AlignedApkZipWriter(splitApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", splitAxml, storeUncompressed = false)
+            w.writeEntry("lib/arm64-v8a/libsandbox_split.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
+        }
+
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(baseApk, splitApk))
+        val signer = SigningManager(File(workDir, "ks.p12"))
+
+        // 1. Collision with base APK native lib MUST throw HostNativeLibraryCollisionException
+        val baseCollider = AsaModulePayload(
+            moduleId = "com.asaforge.mod.collide_base",
+            name = "Base Collider",
+            version = "1.0.0",
+            versionCode = 1,
+            targetPackage = "com.asaforge.sandbox.split",
+            compatibleVersionCodes = listOf(1L),
+            entryClassName = "com.example.Mod",
+            dexBytes = "dex\n035\u0000MOD".toByteArray(),
+            nativeLibsArm64 = mapOf("libhost_base.so" to buildSyntheticElf64Arm64(0x4000L))
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(baseCollider),
+                outputDir = File(workDir, "out_base_col"),
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected HostNativeLibraryCollisionException for base APK collision")
+        } catch (expected: HostNativeLibraryCollisionException) {
+            assertTrue(expected.message!!.contains("libhost_base.so"))
+        }
+
+        // 2. Collision with SPLIT APK native lib MUST ALSO throw HostNativeLibraryCollisionException!
+        val splitCollider = baseCollider.copy(
+            moduleId = "com.asaforge.mod.collide_split",
+            nativeLibsArm64 = mapOf("libsandbox_split.so" to buildSyntheticElf64Arm64(0x4000L))
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(splitCollider),
+                outputDir = File(workDir, "out_split_col"),
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected HostNativeLibraryCollisionException for split APK collision")
+        } catch (expected: HostNativeLibraryCollisionException) {
+            assertTrue(expected.message!!.contains("libsandbox_split.so"))
+            assertTrue(expected.message!!.contains("split_config.arm64_v8a.apk"))
+        }
+    }
+
+    @Test
+    fun rejectsIncompatiblePackageVersionCodeAbiAndUntrustedPublisher() {
+        val workDir = tempFolder.newFolder("compat_test")
+        val baseApk = File(workDir, "base.apk")
+        val axml = buildSyntheticAxml("com.asaforge.sandbox.basic", "1.0.0", 1, "com.asaforge.sandbox.basic.SandboxBasicComponentFactory")
+        AlignedApkZipWriter(baseApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", axml, storeUncompressed = false)
+            w.writeEntry("classes.dex", "dex\n035\u0000HOST".toByteArray(), storeUncompressed = true)
+        }
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(baseApk))
+        val signer = SigningManager(File(workDir, "ks.p12"))
+        val validMod = AsaModulePayload(
+            moduleId = "com.asaforge.mod.check",
+            name = "Compat Check",
+            version = "1.0.0",
+            versionCode = 1,
+            targetPackage = "com.asaforge.sandbox.basic",
+            compatibleVersionCodes = listOf(1L),
+            supportedAbis = listOf("arm64-v8a"),
+            entryClassName = "com.example.Mod",
+            dexBytes = "dex\n035\u0000MOD".toByteArray()
+        )
+
+        // Wrong target package
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                splitSet, "dex\n035\u0000BR".toByteArray(),
+                listOf(validMod.copy(targetPackage = "com.asaforge.sandbox.split")),
+                File(workDir, "o1"), signer, enforcePublisherTrust = false
+            )
+            fail("Expected PackagingCompatibilityException for wrong targetPackage")
+        } catch (expected: PackagingCompatibilityException) {
+            assertTrue(expected.message!!.contains("cannot package into"))
+        }
+
+        // Incompatible versionCode
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                splitSet, "dex\n035\u0000BR".toByteArray(),
+                listOf(validMod.copy(compatibleVersionCodes = listOf(99L))),
+                File(workDir, "o2"), signer, enforcePublisherTrust = false
+            )
+            fail("Expected PackagingCompatibilityException for incompatible versionCode")
+        } catch (expected: PackagingCompatibilityException) {
+            assertTrue(expected.message!!.contains("versionCode=1"))
+        }
+
+        // Incompatible ABI
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                splitSet, "dex\n035\u0000BR".toByteArray(),
+                listOf(validMod.copy(supportedAbis = listOf("armeabi-v7a"))),
+                File(workDir, "o3"), signer, enforcePublisherTrust = false
+            )
+            fail("Expected PackagingCompatibilityException for missing arm64-v8a")
+        } catch (expected: PackagingCompatibilityException) {
+            assertTrue(expected.message!!.contains("arm64-v8a"))
+        }
+
+        // Untrusted publisher when enforcePublisherTrust = true
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                splitSet, "dex\n035\u0000BR".toByteArray(),
+                listOf(validMod.copy(publisherKeySha256 = "00:11", publisherTrustLevel = "UNTRUSTED_UNPINNED")),
+                File(workDir, "o4"), signer, enforcePublisherTrust = true
+            )
+            fail("Expected SecurityException for untrusted publisher")
+        } catch (expected: SecurityException) {
+            assertTrue(expected.message!!.contains("Publisher trust verification failed"))
+        }
+    }
+
+    private fun buildSyntheticSplitAxml(packageName: String, splitName: String): ByteArray {
+        val strings = listOf("manifest", "package", packageName, "split", splitName)
+        val strData = ByteArrayOutputStream()
+        val offsets = IntArray(strings.size)
+        for (i in strings.indices) {
+            offsets[i] = strData.size()
+            val s = strings[i]
+            val b = s.toByteArray(StandardCharsets.UTF_16LE)
+            strData.write(s.length and 0xFF); strData.write((s.length shr 8) and 0xFF)
+            strData.write(b); strData.write(0); strData.write(0)
+        }
+        while (strData.size() % 4 != 0) strData.write(0)
+        val strBytes = strData.toByteArray()
+        val spSize = 28 + strings.size * 4 + strBytes.size
+        val spBuf = ByteBuffer.allocate(spSize).order(ByteOrder.LITTLE_ENDIAN)
+        spBuf.putShort(1); spBuf.putShort(28); spBuf.putInt(spSize)
+        spBuf.putInt(strings.size); spBuf.putInt(0); spBuf.putInt(0)
+        spBuf.putInt(28 + strings.size * 4); spBuf.putInt(0)
+        offsets.forEach { spBuf.putInt(it) }; spBuf.put(strBytes)
+
+        val attrs = listOf(intArrayOf(-1, 1, 2, 3, 2), intArrayOf(-1, 3, 4, 3, 4))
+        val sz = 36 + attrs.size * 20
+        val eBuf = ByteBuffer.allocate(sz).order(ByteOrder.LITTLE_ENDIAN)
+        eBuf.putShort(0x0102); eBuf.putShort(16); eBuf.putInt(sz); eBuf.putInt(1); eBuf.putInt(-1)
+        eBuf.putInt(-1); eBuf.putInt(0); eBuf.putShort(20); eBuf.putShort(20); eBuf.putShort(attrs.size.toShort())
+        eBuf.putShort(0); eBuf.putShort(0); eBuf.putShort(0)
+        attrs.forEach { a ->
+            eBuf.putInt(a[0]); eBuf.putInt(a[1]); eBuf.putInt(a[2])
+            eBuf.putShort(8); eBuf.put(0); eBuf.put(a[3].toByte()); eBuf.putInt(a[4])
+        }
+
+        val total = 8 + spSize + sz
+        val out = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+        out.putShort(3); out.putShort(8); out.putInt(total)
+        out.put(spBuf.array()); out.put(eBuf.array())
+        return out.array()
     }
 
     private fun buildSyntheticElf64Arm64(loadAlign: Long): ByteArray {

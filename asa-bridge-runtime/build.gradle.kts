@@ -33,4 +33,5 @@ android {
 
 dependencies {
     implementation(project(":asa-bridge-sdk"))
+    testImplementation("junit:junit:4.13.2")
 }

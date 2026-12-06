@@ -30,9 +30,16 @@ class AsaGuardSecurityTest {
     fun targetAuthorizationIsOrthogonalToPublisherTrustAndBlocksWildDarkness() {
         assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.basic"))
         assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.split"))
+        assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.lua"))
         assertFalse(TargetAuthorizationPolicy.isPatchAuthorized("com.ctugames.km2"))
         assertEquals(PolicyMode.READ_ONLY_INSPECT, TargetAuthorizationPolicy.evaluateMode("com.ctugames.km2"))
         assertEquals(PolicyMode.READ_ONLY_INSPECT, TargetAuthorizationPolicy.evaluateMode("com.unknown.retail"))
+
+        val launcherTargets = TargetAuthorizationPolicy.getLauncherAuthorizedProfiles().map { it.packageName }
+        assertTrue(launcherTargets.contains("com.asaforge.sandbox.basic"))
+        assertTrue(launcherTargets.contains("com.asaforge.sandbox.split"))
+        assertTrue(launcherTargets.contains("com.asaforge.sandbox.lua"))
+        assertFalse(launcherTargets.contains("com.ctugames.km2"))
 
         try {
             TargetAuthorizationPolicy.assertPatchAuthorized("com.ctugames.km2")

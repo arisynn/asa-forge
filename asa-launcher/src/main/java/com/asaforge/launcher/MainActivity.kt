@@ -34,6 +34,7 @@ import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
 import com.asaforge.core.split.SplitApkManager
 import com.asaforge.guard.policy.TargetAuthorizationPolicy
+import com.asaforge.guard.policy.TargetProfile
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.launcher.security.KeystorePassphraseVault
@@ -53,35 +54,16 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "1.0.0"
+        private const val APP_VERSION = "1.1.0"
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
 
-        private data class TargetMeta(
-            val packageName: String,
-            val shortName: String,
-            val fullName: String,
-            val kindLabel: String,
-            val iconRes: Int
-        )
-
-        private val AUTHORIZED_TARGETS = listOf(
-            TargetMeta(
-                TargetAuthorizationPolicy.SANDBOX_BASIC_PACKAGE,
-                "Sandbox Basic",
-                "Asa Sandbox Basic",
-                "Single APK",
-                R.drawable.ic_smartphone
-            ),
-            TargetMeta(
-                TargetAuthorizationPolicy.SANDBOX_SPLIT_PACKAGE,
-                "Sandbox Split",
-                "Asa Sandbox Split",
-                "Multi-Split",
-                R.drawable.ic_layers
-            )
-        )
+        private fun iconResForProfile(profile: TargetProfile): Int = when {
+            profile.supportsLuaHost -> R.drawable.ic_spark_forge
+            profile.isMultiSplit -> R.drawable.ic_layers
+            else -> R.drawable.ic_smartphone
+        }
 
         private val BG_OBSIDIAN = Color.parseColor("#06050D")
         private val SURFACE_CARD = Color.parseColor("#110E1D")
@@ -373,13 +355,13 @@ class MainActivity : Activity() {
     }
 
     private fun savedOutputDirFor(pkg: String): File = File(filesDir, "patched_outputs/$pkg")
-    private fun targetMetaFor(pkg: String): TargetMeta =
-        AUTHORIZED_TARGETS.firstOrNull { it.packageName == pkg } ?: AUTHORIZED_TARGETS.first()
+    private fun authorizedProfiles(): List<TargetProfile> = TargetAuthorizationPolicy.getLauncherAuthorizedProfiles()
+    private fun targetMetaFor(pkg: String): TargetProfile = TargetAuthorizationPolicy.resolveProfile(pkg)
     private fun targetShortName(pkg: String): String = targetMetaFor(pkg).shortName
 
     private fun refreshAllInspections() {
         executor.execute {
-            for (target in AUTHORIZED_TARGETS) {
+            for (target in authorizedProfiles()) {
                 runCatching {
                     val splitSet = InstalledPackageHelper.findInstalledSplitSet(this, target.packageName)
                     if (splitSet != null) {
@@ -436,7 +418,8 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = marginBottom(14)
         }
-        for ((idx, target) in AUTHORIZED_TARGETS.withIndex()) {
+        val profiles = authorizedProfiles()
+        for ((idx, target) in profiles.withIndex()) {
             val isSel = (target.packageName == selectedTargetPkg)
             val rep = lastInspectionByPkg[target.packageName]
             val depCount = deployedVersionsByPkg[target.packageName]?.size ?: 0
@@ -466,7 +449,7 @@ class MainActivity : Activity() {
                     roundedBox(SURFACE_CARD, STROKE_SUBTLE, 16)
                 }
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx == 0) marginEnd = dp(8)
+                    if (idx < profiles.lastIndex) marginEnd = dp(6)
                 }
                 setOnClickListener {
                     selectedTargetPkg = target.packageName
@@ -477,7 +460,7 @@ class MainActivity : Activity() {
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    addView(tintedIcon(target.iconRes, if (isSel) LILAC_SOFT else TEXT_MUTED, 18).apply {
+                    addView(tintedIcon(iconResForProfile(target), if (isSel) LILAC_SOFT else TEXT_MUTED, 18).apply {
                         layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
                     })
                     addView(TextView(this@MainActivity).apply {
@@ -547,14 +530,14 @@ class MainActivity : Activity() {
                     gravity = Gravity.CENTER
                     background = roundedBox(SURFACE_ACTIVE, VIOLET_PRIMARY, 14)
                     layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(12) }
-                    addView(tintedIcon(targetMeta.iconRes, LILAC_SOFT, 22))
+                    addView(tintedIcon(iconResForProfile(targetMeta), LILAC_SOFT, 22))
                 })
 
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     addView(TextView(this@MainActivity).apply {
-                        text = targetMeta.fullName
+                        text = targetMeta.displayName
                         textSize = 16.5f
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(TEXT_PRIMARY)
@@ -1157,12 +1140,21 @@ class MainActivity : Activity() {
                     )
                 }
 
+                val bridgeNativeLibs = runCatching {
+                    val bytes = assets.open("asaforge/libasa_bridge_native.so").use { it.readBytes() }
+                    if (payloads.any { it.negotiatedApiVersion >= 2 }) mapOf("libasa_bridge_native.so" to bytes) else emptyMap()
+                }.getOrDefault(emptyMap())
+
                 val result = MultiModulePackager.patchAndSignMultiModule(
                     cleanBaselineSplitSet = staged,
                     bridgeRuntimeDexBytes = bridgeDex,
                     modules = payloads,
                     outputDir = outDir,
-                    signingManager = signingManager
+                    signingManager = signingManager,
+                    builtinTrustedFingerprints = trustStore.getBuiltinFingerprints(),
+                    userPinnedFingerprints = trustStore.getUserPinnedFingerprints(),
+                    enforcePublisherTrust = true,
+                    bridgeNativeLibsArm64 = bridgeNativeLibs
                 )
                 stagingDir.deleteRecursively()
 
@@ -1404,7 +1396,7 @@ class MainActivity : Activity() {
                     logLine("IMPORT_OK: ${m.moduleId} v${m.version} (${sig.trustLevel}) for ${m.targetPackage}")
                     runOnUiThread {
                         loadingOverlay.dismiss()
-                        if (AUTHORIZED_TARGETS.any { it.packageName == m.targetPackage }) {
+                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage)) {
                             selectedTargetPkg = m.targetPackage
                         }
                         val targetLabel = targetShortName(m.targetPackage)

@@ -123,10 +123,11 @@ public final class AsaRuntimeCoordinator {
                 String moduleId = m.optString("moduleId", "unknown");
                 String name = m.optString("name", moduleId);
                 String version = m.optString("version", "0.0.0");
+                int negotiatedApi = m.optInt("negotiatedApiVersion", 1);
                 String entryClass = m.optString("entryClass", "");
                 boolean contextReady = (app.getBaseContext() != null && app.getAssets() != null);
 
-                AsaBridgeContext ctx = createContext(app, moduleId, version);
+                AsaBridgeContext ctx = createContext(app, moduleId, version, negotiatedApi);
                 try {
                     Class<?> cls = Class.forName(entryClass, true, classLoader);
                     Object obj = cls.getDeclaredConstructor().newInstance();
@@ -185,10 +186,11 @@ public final class AsaRuntimeCoordinator {
     private static AsaBridgeContext createContext(
         final Application app,
         final String moduleId,
-        final String moduleVersion
+        final String moduleVersion,
+        final int negotiatedApiVersion
     ) {
         return new AsaBridgeContext() {
-            @Override public int getAsaApiVersion() { return AsaApiVersion.CURRENT; }
+            @Override public int getAsaApiVersion() { return negotiatedApiVersion; }
             @Override public String getModuleId() { return moduleId; }
             @Override public String getModuleVersion() { return moduleVersion; }
             @Override public String getTargetPackageName() { return app.getPackageName(); }

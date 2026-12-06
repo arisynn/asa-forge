@@ -128,4 +128,124 @@ class AfmodFormatAndRegistryTest {
             requireValidSignature = true
         )
     }
+
+    @Test
+    fun negotiatesApiVersionRangesAndEnforcesMaxApiVersion() {
+        // Legacy v1.0.0 module (min=1, max=1) negotiates cleanly to v1 on v1.1.0 runtime (1..2)
+        assertEquals(1, com.asaforge.module.format.AfmodApiNegotiator.negotiate(1, 1, 1, 2))
+        // New v2 module (min=2, max=2) negotiates to v2 on v1.1.0 runtime (1..2)
+        assertEquals(2, com.asaforge.module.format.AfmodApiNegotiator.negotiate(2, 2, 1, 2))
+        // Open-ended v1..null negotiates to highest supported (v2)
+        assertEquals(2, com.asaforge.module.format.AfmodApiNegotiator.negotiate(1, null, 1, 2))
+
+        // Old runtime (1..1) MUST reject API v2 module
+        try {
+            com.asaforge.module.format.AfmodApiNegotiator.negotiate(2, 2, 1, 1)
+            fail("Expected AfmodFormatException when v1 runtime loads API v2 module")
+        } catch (expected: AfmodFormatException) {
+            assertTrue(expected.message!!.contains("Incompatible Asa API range"))
+        }
+
+        // Future runtime dropping v1 (2..3) MUST reject module with maxAsaApiVersion=1
+        try {
+            com.asaforge.module.format.AfmodApiNegotiator.negotiate(1, 1, 2, 3)
+            fail("Expected AfmodFormatException when maxAsaApiVersion < supportedMin")
+        } catch (expected: AfmodFormatException) {
+            assertTrue(expected.message!!.contains("Incompatible Asa API range"))
+        }
+
+        // Invalid range (max < min) MUST be rejected
+        try {
+            com.asaforge.module.format.AfmodApiNegotiator.negotiate(2, 1, 1, 2)
+            fail("Expected AfmodFormatException for max < min")
+        } catch (expected: AfmodFormatException) {
+            assertTrue(expected.message!!.contains("Invalid API range"))
+        }
+    }
+
+    @Test
+    fun rejectsRevokedPublisherOnReloadAfterUnpin() {
+        val kp = AfmodSignatureVerifier.generateEd25519KeyPair()
+        val fp = Sha256Util.colonHex(Sha256Util.digestBytes(kp.public.encoded))
+        val afmod = AfmodBuilder.buildSignedAfmod(
+            moduleId = "com.asaforge.mod.revocation_test",
+            name = "Revocation Test",
+            version = "1.0.0",
+            versionCode = 1,
+            author = "Test",
+            publisherId = "temp-pub",
+            description = "Tests live trust re-verification after unpinning.",
+            targetPackage = "com.asaforge.sandbox.basic",
+            compatibleVersionCodes = listOf(1L),
+            entryClass = "com.example.RevokeMod",
+            dexBytes = validDex(),
+            publisherPrivateKey = kp.private,
+            publisherPublicKeyDer = kp.public.encoded
+        )
+        val work = tempFolder.newFolder("revoke_reg")
+        val trustStore = PublisherTrustStore(File(work, "pinned.txt"))
+        val registry = ModuleRegistryStore(File(work, "registry"), trustStore)
+
+        trustStore.pinPublisherFingerprint(fp)
+        registry.importAfmod(afmod, autoEnable = true, requireTrustedPublisher = true)
+        assertEquals(1, registry.loadVerifiedPayloadsForTarget("com.asaforge.sandbox.basic").size)
+
+        // Revoke publisher -> cached registry metadata MUST NOT grant access on next packaging load!
+        trustStore.unpinPublisherFingerprint(fp)
+        try {
+            registry.loadVerifiedPayloadsForTarget("com.asaforge.sandbox.basic", requireTrustedPublisher = true)
+            fail("Expected SecurityException after revoking publisher from PublisherTrustStore")
+        } catch (expected: SecurityException) {
+            assertTrue(expected.message!!.contains("no longer trusted"))
+        }
+    }
+
+    @Test
+    fun buildsAndVerifiesSchemaV2AfmodWithLuaAndAssetsAndRejectsOnV1Runtime() {
+        val kp = AfmodSignatureVerifier.generateEd25519KeyPair()
+        val fp = Sha256Util.colonHex(Sha256Util.digestBytes(kp.public.encoded))
+        val afmodV2 = AfmodBuilder.buildSignedAfmod(
+            moduleId = "com.asaforge.mod.lua_sample",
+            name = "Lua Sample",
+            version = "1.0.0",
+            versionCode = 100,
+            author = "Asa Forge",
+            publisherId = "asaforge-official",
+            description = "v2 module with LUA & ASSET payloads.",
+            targetPackage = "com.asaforge.sandbox.lua",
+            compatibleVersionCodes = listOf(1L),
+            entryClass = "com.asaforge.samples.lua.SampleEntry",
+            dexBytes = validDex(),
+            luaScripts = mapOf("main.lua" to "return { ok = true }\n".toByteArray()),
+            moduleAssets = mapOf("overlay_schema.json" to """{"title":"Test"}""".toByteArray()),
+            requestedCapabilities = listOf("LUA_54", "OVERLAY_UI"),
+            publisherPrivateKey = kp.private,
+            publisherPublicKeyDer = kp.public.encoded
+        )
+
+        val parsed = AfmodParser.parseAndVerify(
+            afmodBytes = afmodV2,
+            builtinTrustedFingerprints = setOf(fp),
+            requireValidSignature = true
+        )
+        assertEquals(2, parsed.manifest.schemaVersion)
+        assertEquals(2, parsed.negotiatedApiVersion)
+        assertTrue(parsed.modulePayload.luaScripts.containsKey("main.lua"))
+        assertTrue(parsed.modulePayload.moduleAssets.containsKey("overlay_schema.json"))
+        assertEquals(listOf("LUA_54", "OVERLAY_UI"), parsed.modulePayload.requestedCapabilities)
+
+        // Simulated v1.0.0 runtime (supportedMaxApi = 1) MUST explicitly reject schema v2 module!
+        try {
+            AfmodParser.parseAndVerify(
+                afmodBytes = afmodV2,
+                builtinTrustedFingerprints = setOf(fp),
+                requireValidSignature = true,
+                supportedMinApi = 1,
+                supportedMaxApi = 1
+            )
+            fail("Expected AfmodFormatException on v1 runtime loading v2 module")
+        } catch (expected: AfmodFormatException) {
+            assertTrue(expected.message!!.contains("schemaVersion 2"))
+        }
+    }
 }

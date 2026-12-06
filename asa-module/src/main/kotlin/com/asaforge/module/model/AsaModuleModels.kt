@@ -28,9 +28,18 @@ data class AsaModulePayload(
     val versionCode: Int,
     val targetPackage: String,
     val minAsaApiVersion: Int = 1,
+    val maxAsaApiVersion: Int? = null,
+    val negotiatedApiVersion: Int = minAsaApiVersion,
+    val compatibleVersionCodes: List<Long> = emptyList(),
+    val supportedAbis: List<String> = listOf("arm64-v8a"),
     val entryClassName: String,
     val dexBytes: ByteArray,
     val nativeLibsArm64: Map<String, ByteArray> = emptyMap(),
     val defaultConfigJson: String? = null,
-    val dependencies: List<ModuleDependency> = emptyList()
+    val luaScripts: Map<String, ByteArray> = emptyMap(),
+    val moduleAssets: Map<String, ByteArray> = emptyMap(),
+    val requestedCapabilities: List<String> = emptyList(),
+    val dependencies: List<ModuleDependency> = emptyList(),
+    val publisherKeySha256: String = "",
+    val publisherTrustLevel: String = "UNTRUSTED_UNPINNED"
 )

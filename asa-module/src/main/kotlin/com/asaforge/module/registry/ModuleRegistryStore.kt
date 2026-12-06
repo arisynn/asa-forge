@@ -143,18 +143,34 @@ class ModuleRegistryStore(
     }
 
     /**
-     * Re-verifies every enabled .afmod archive from disk before handing payloads to AsaCore MultiModulePackager.
+     * Re-verifies every enabled .afmod archive AND live publisher trust status from disk before handing
+     * payloads to AsaCore MultiModulePackager. Revoked/unpinned publishers are rejected immediately
+     * regardless of cached registry_index.json metadata.
      */
-    fun loadVerifiedPayloadsForTarget(targetPackage: String): List<AsaModulePayload> {
+    fun loadVerifiedPayloadsForTarget(
+        targetPackage: String,
+        requireTrustedPublisher: Boolean = true
+    ): List<AsaModulePayload> {
         val enabled = listRecords().filter { it.enabled && it.targetPackage == targetPackage }
+        val builtinFps = trustStore.getBuiltinFingerprints()
+        val pinnedFps = trustStore.getUserPinnedFingerprints()
         return enabled.map { rec ->
             val raw = readRawAfmodBytes(rec)
             val parsed = AfmodParser.parseAndVerify(
                 afmodBytes = raw,
-                builtinTrustedFingerprints = trustStore.getBuiltinFingerprints(),
-                userPinnedFingerprints = trustStore.getUserPinnedFingerprints(),
+                builtinTrustedFingerprints = builtinFps,
+                userPinnedFingerprints = pinnedFps,
                 requireValidSignature = true
             )
+            if (requireTrustedPublisher &&
+                parsed.signatureReport.trustLevel != PublisherTrustLevel.TRUSTED_BUILTIN &&
+                parsed.signatureReport.trustLevel != PublisherTrustLevel.TRUSTED_USER_PINNED
+            ) {
+                throw SecurityException(
+                    "Publisher key ${parsed.signatureReport.publisherKeySha256} for module '${rec.moduleId}' " +
+                        "is no longer trusted (revoked or unpinned from PublisherTrustStore)."
+                )
+            }
             parsed.modulePayload
         }
     }

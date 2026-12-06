@@ -8,9 +8,8 @@ import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.model.MultiModulePatchResult
 import com.asaforge.core.model.SplitSet
 import com.asaforge.core.signing.SigningManager
-import com.asaforge.guard.policy.TargetAuthorizationPolicy
-import com.asaforge.guard.security.Elf16KbValidator
 import com.asaforge.guard.security.Sha256Util
+import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.deps.DependencyResolver
 import com.asaforge.module.model.AsaModulePayload
 import java.io.File
@@ -19,11 +18,12 @@ import java.util.zip.ZipFile
 
 /**
  * Clean-room Multi-Module APK Packager:
- * - Enforces TargetAuthorizationPolicy (fail-closed; blocks com.ctugames.km2 regardless of module trust).
- * - Resolves module dependency order & checks native library collisions via DependencyResolver.
- * - Validates every injected ARM64 native library for ELF64 AArch64 + 16 KB page alignment.
- * - Injects AsaBridge runtime DEX + ordered module DEXes + 16 KB aligned .so libs + runtime-config.json.
- * - Streams unmodified target APK entries with low RAM usage and uniformly signs all splits via SigningManager.
+ * - Delegates full pre-packaging checks to PrePackagingValidator (target auth, package match,
+ *   versionCode, ABI, live publisher trust, API negotiation, 16 KB ELF, & host base+split .so collision).
+ * - Resolves module dependency order & cross-module native library collisions via DependencyResolver.
+ * - Injects AsaBridge runtime DEX (+ optional native bridge .so) + ordered module DEXes +
+ *   16 KB aligned module .so libs + namespaced config/Lua/assets + canonical runtime-config.json.
+ * - Streams unmodified target APK entries and uniformly signs all splits (v2/v3) via SigningManager.
  */
 object MultiModulePackager {
     const val ASA_BRIDGE_FACTORY_CLASS = "com.asaforge.bridge.runtime.AsaBridgeComponentFactory"
@@ -36,16 +36,21 @@ object MultiModulePackager {
         bridgeRuntimeDexBytes: ByteArray,
         modules: List<AsaModulePayload>,
         outputDir: File,
-        signingManager: SigningManager
+        signingManager: SigningManager,
+        builtinTrustedFingerprints: Set<String> = PublisherTrustStore.BUILTIN_TRUSTED_FINGERPRINTS,
+        userPinnedFingerprints: Set<String> = emptySet(),
+        enforcePublisherTrust: Boolean = true,
+        bridgeNativeLibsArm64: Map<String, ByteArray> = emptyMap()
     ): MultiModulePatchResult {
         val baseManifest = ApkInspector.parseManifestFromApk(cleanBaselineSplitSet.baseApk)
-        TargetAuthorizationPolicy.assertPatchAuthorized(baseManifest.packageName)
-
         val baselineInspection = ApkInspector.inspectSplitSet(cleanBaselineSplitSet)
+
+        // Ensure clean baseline is not already patched
         require(!baselineInspection.hasAsaRuntimeConfig) {
             "MultiModulePackager requires an unpatched Clean Baseline SplitSet (found existing Asa Forge runtime config)."
         }
 
+        // Guard against outputDir overlapping baseline inputs
         val canonicalOut = outputDir.canonicalFile
         cleanBaselineSplitSet.allApks.forEach { apk ->
             require(!apk.canonicalFile.path.startsWith(canonicalOut.path + File.separator)) {
@@ -54,14 +59,16 @@ object MultiModulePackager {
         }
 
         val orderedModules = DependencyResolver.resolveLoadOrder(modules)
-        orderedModules.forEach { mod ->
-            mod.nativeLibsArm64.forEach { (libName, elfBytes) ->
-                val elf = Elf16KbValidator.validate(elfBytes)
-                require(elf.validArm64 && elf.aligned16Kb) {
-                    "Native lib '$libName' in module '${mod.moduleId}' failed Android 16 ARM64/16KB check: ${elf.error}"
-                }
-            }
-        }
+
+        // Unified pre-packaging validation (TargetAuth, package, versionCode, ABI, live trust, 16KB ELF, host base+split .so collisions)
+        PrePackagingValidator.validate(
+            baselineInspection = baselineInspection,
+            orderedModules = orderedModules,
+            builtinTrustedFingerprints = builtinTrustedFingerprints,
+            userPinnedFingerprints = userPinnedFingerprints,
+            enforcePublisherTrust = enforcePublisherTrust,
+            extraBridgeNativeLibs = bridgeNativeLibsArm64
+        )
 
         if (outputDir.exists()) outputDir.deleteRecursively()
         outputDir.mkdirs()
@@ -74,6 +81,7 @@ object MultiModulePackager {
             inputBaseApk = cleanBaselineSplitSet.baseApk,
             outputUnsignedApk = unsignedBase,
             bridgeRuntimeDexBytes = bridgeRuntimeDexBytes,
+            bridgeNativeLibsArm64 = bridgeNativeLibsArm64,
             orderedModules = orderedModules,
             packageName = baseManifest.packageName
         )
@@ -129,6 +137,7 @@ object MultiModulePackager {
         inputBaseApk: File,
         outputUnsignedApk: File,
         bridgeRuntimeDexBytes: ByteArray,
+        bridgeNativeLibsArm64: Map<String, ByteArray>,
         orderedModules: List<AsaModulePayload>,
         packageName: String
     ): BaseRepackMeta {
@@ -147,9 +156,12 @@ object MultiModulePackager {
                 }
             }
 
-            val injectedLibPaths = orderedModules.flatMap { mod ->
-                mod.nativeLibsArm64.keys.map { "lib/arm64-v8a/$it" }
-            }.toSet()
+            val injectedLibPaths = buildSet {
+                bridgeNativeLibsArm64.keys.forEach { add("lib/arm64-v8a/$it") }
+                orderedModules.forEach { mod ->
+                    mod.nativeLibsArm64.keys.forEach { add("lib/arm64-v8a/$it") }
+                }
+            }
 
             var nextDexCounter = maxDexIndex + 1
             val bridgeDexName = "classes${nextDexCounter++}.dex"
@@ -163,7 +175,13 @@ object MultiModulePackager {
                     if (entry.isDirectory) continue
                     if (SIGNATURE_META_REGEX.matches(name)) continue
                     if (name == ApkInspector.RUNTIME_CONFIG_ASSET) continue
-                    if (name in injectedLibPaths) continue
+
+                    // Never silently overwrite host native libraries; PrePackagingValidator already blocks collisions
+                    if (name in injectedLibPaths) {
+                        throw HostNativeLibraryCollisionException(
+                            "Refusing to overwrite host native library '$name' inside base.apk."
+                        )
+                    }
 
                     if (name == "AndroidManifest.xml") {
                         val rawManifest = zip.getInputStream(entry).use { it.readBytes() }
@@ -178,16 +196,19 @@ object MultiModulePackager {
                     }
                 }
 
-                // 1. Inject AsaBridge runtime DEX (uncompressed 4B aligned)
+                // 1. Inject AsaBridge runtime DEX (uncompressed 4B aligned) & optional native bridge lib (16KB aligned)
                 writer.writeEntry(bridgeDexName, bridgeRuntimeDexBytes, storeUncompressed = true)
+                for ((libName, elfBytes) in bridgeNativeLibsArm64.toSortedMap()) {
+                    writer.writeEntry("lib/arm64-v8a/$libName", elfBytes, storeUncompressed = true)
+                }
 
-                // 2. Inject each enabled module's DEX, 16KB native libs, and default config
+                // 2. Inject each enabled module's DEX, 16KB native libs, config, Lua scripts, and namespaced assets
                 for (mod in orderedModules) {
                     val dexName = "classes${nextDexCounter++}.dex"
                     moduleDexById[mod.moduleId] = dexName
                     writer.writeEntry(dexName, mod.dexBytes, storeUncompressed = true)
 
-                    for ((libName, elfBytes) in mod.nativeLibsArm64) {
+                    for ((libName, elfBytes) in mod.nativeLibsArm64.toSortedMap()) {
                         writer.writeEntry("lib/arm64-v8a/$libName", elfBytes, storeUncompressed = true)
                     }
 
@@ -200,6 +221,16 @@ object MultiModulePackager {
                             storeUncompressed = false
                         )
                     }
+
+                    for ((relLua, scriptBytes) in mod.luaScripts.toSortedMap()) {
+                        val luaPath = "assets/asaforge/modules/${mod.moduleId}/lua/$relLua"
+                        writer.writeEntry(luaPath, scriptBytes, storeUncompressed = false)
+                    }
+
+                    for ((relAsset, assetBytes) in mod.moduleAssets.toSortedMap()) {
+                        val assetPath = "assets/asaforge/modules/${mod.moduleId}/assets/$relAsset"
+                        writer.writeEntry(assetPath, assetBytes, storeUncompressed = false)
+                    }
                 }
 
                 // 3. Inject canonical assets/asaforge/runtime-config.json
@@ -209,6 +240,7 @@ object MultiModulePackager {
                     delegateFactory = prevFactory,
                     bridgeDexName = bridgeDexName,
                     bridgeDexSha256 = Sha256Util.hex(bridgeRuntimeDexBytes),
+                    bridgeNativeLibs = bridgeNativeLibsArm64.keys.sorted(),
                     orderedModules = orderedModules,
                     moduleDexById = moduleDexById
                 )
@@ -248,33 +280,44 @@ object MultiModulePackager {
         delegateFactory: String,
         bridgeDexName: String,
         bridgeDexSha256: String,
+        bridgeNativeLibs: List<String>,
         orderedModules: List<AsaModulePayload>,
         moduleDexById: Map<String, String>
     ): String {
         fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+        val maxApi = orderedModules.maxOfOrNull { it.negotiatedApiVersion } ?: 1
+        val bridgeLibsJson = bridgeNativeLibs.joinToString(",") { "\"${esc(it)}\"" }
         val modulesJson = orderedModules.joinToString(",\n") { mod ->
             val dexName = moduleDexById[mod.moduleId] ?: ""
             val dexSha = Sha256Util.hex(mod.dexBytes)
-            val libsJson = mod.nativeLibsArm64.keys.joinToString(",") { "\"${esc(it)}\"" }
+            val libsJson = mod.nativeLibsArm64.keys.sorted().joinToString(",") { "\"${esc(it)}\"" }
+            val luaJson = mod.luaScripts.keys.sorted().joinToString(",") { "\"${esc(it)}\"" }
+            val assetsJson = mod.moduleAssets.keys.sorted().joinToString(",") { "\"${esc(it)}\"" }
+            val capsJson = mod.requestedCapabilities.joinToString(",") { "\"${esc(it)}\"" }
             """    {
       "moduleId": "${esc(mod.moduleId)}",
       "name": "${esc(mod.name)}",
       "version": "${esc(mod.version)}",
       "versionCode": ${mod.versionCode},
+      "negotiatedApiVersion": ${mod.negotiatedApiVersion},
       "entryClass": "${esc(mod.entryClassName)}",
       "dexName": "${esc(dexName)}",
       "dexSha256": "${esc(dexSha)}",
-      "nativeLibs": [$libsJson]
+      "nativeLibs": [$libsJson],
+      "luaScripts": [$luaJson],
+      "assets": [$assetsJson],
+      "requestedCapabilities": [$capsJson]
     }"""
         }
         return """{
-  "schemaVersion": 1,
-  "asaApiVersion": 1,
+  "schemaVersion": 2,
+  "asaApiVersion": $maxApi,
   "launcher": "com.asaforge.launcher",
   "targetPackage": "${esc(packageName)}",
   "delegateFactory": "${esc(delegateFactory)}",
   "bridgeDex": "${esc(bridgeDexName)}",
   "bridgeDexSha256": "${esc(bridgeDexSha256)}",
+  "bridgeNativeLibs": [$bridgeLibsJson],
   "modules": [
 $modulesJson
   ]
