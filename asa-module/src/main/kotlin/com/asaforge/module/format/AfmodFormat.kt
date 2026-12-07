@@ -23,6 +23,65 @@ import java.util.zip.ZipOutputStream
 class AfmodFormatException(message: String) : IllegalArgumentException(message)
 
 /**
+ * Validates APK entry paths declared in .afmod manifest.json "removeEntries".
+ *
+ * Security & structural safety policy:
+ * - Only exact non-code asset/raw file paths under `assets/` or `res/raw/` are allowed.
+ * - Native libraries (`lib/`), DEX bytecode (`classes*.dex`), `AndroidManifest.xml`,
+ *   `resources.arsc`, `META-INF/`, `assets/asaforge/`, and `assets/dexopt/` can NEVER be removed.
+ * - Rejects path traversal, leading/trailing slashes, backslashes, wildcards, duplicates, or >100 entries.
+ */
+object AfmodRemoveEntryPolicy {
+    const val MAX_REMOVE_ENTRIES = 100
+
+    private val ALLOWED_PREFIXES = listOf("assets/", "res/raw/")
+    private val PROTECTED_PREFIXES = listOf("assets/asaforge/", "assets/dexopt/")
+
+    fun validateAll(entries: List<String>): List<String> {
+        if (entries.isEmpty()) return emptyList()
+        if (entries.size > MAX_REMOVE_ENTRIES) {
+            throw AfmodFormatException(
+                "Too many removeEntries (${entries.size}); maximum allowed per module is $MAX_REMOVE_ENTRIES."
+            )
+        }
+        val normalized = LinkedHashSet<String>(entries.size)
+        for (raw in entries) {
+            val path = validateSingle(raw)
+            if (!normalized.add(path)) {
+                throw AfmodFormatException("Duplicate entry in removeEntries: '$path'.")
+            }
+        }
+        return normalized.toList()
+    }
+
+    fun validateSingle(rawPath: String): String {
+        val path = rawPath.trim()
+        if (path.isEmpty()) {
+            throw AfmodFormatException("Blank path in removeEntries is not allowed.")
+        }
+        if (path.startsWith("/") || path.endsWith("/") || path.contains('\\') || path.contains("..")) {
+            throw AfmodFormatException("Invalid or unsafe path in removeEntries: '$rawPath'.")
+        }
+        if (path.any { it == '*' || it == '?' || it.code < 0x20 }) {
+            throw AfmodFormatException("Wildcards or control characters are forbidden in removeEntries: '$rawPath'.")
+        }
+        val lower = path.lowercase()
+        if (ALLOWED_PREFIXES.none { lower.startsWith(it) }) {
+            throw AfmodFormatException(
+                "Forbidden removeEntries path '$path': only exact asset/raw paths under 'assets/' or 'res/raw/' are permitted " +
+                    "(code, native libraries, manifest, and signature entries cannot be removed)."
+            )
+        }
+        if (PROTECTED_PREFIXES.any { lower.startsWith(it) }) {
+            throw AfmodFormatException(
+                "Protected runtime path cannot be removed in removeEntries: '$path'."
+            )
+        }
+        return path
+    }
+}
+
+/**
  * Semantic API range negotiation supporting backward compatibility with API v1 modules
  * (which declare min=1, max=1) while enabling API v2 modules and rejecting invalid/out-of-range bounds.
  */
@@ -84,6 +143,7 @@ data class AfmodManifest(
     val nativeLibraries: List<String>,
     val requestedCapabilities: List<String>,
     val modificationScopes: List<String> = emptyList(),
+    val removeEntries: List<String> = emptyList(),
     val dependencies: List<ModuleDependency>,
     val payloads: List<AfmodPayloadEntry>
 )
@@ -119,12 +179,13 @@ object AfmodBuilder {
         defaultConfigJson: String? = null,
         luaScripts: Map<String, ByteArray> = emptyMap(),
         moduleAssets: Map<String, ByteArray> = emptyMap(),
+        removeEntries: List<String> = emptyList(),
         requestedCapabilities: List<String> = emptyList(),
         modificationScopes: List<String> = emptyList(),
         dependencies: List<ModuleDependency> = emptyList(),
-        minAsaApiVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || requestedCapabilities.isNotEmpty()) 2 else 1,
+        minAsaApiVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || removeEntries.isNotEmpty() || requestedCapabilities.isNotEmpty()) 2 else 1,
         maxAsaApiVersion: Int = minAsaApiVersion,
-        schemaVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || requestedCapabilities.isNotEmpty() || minAsaApiVersion >= 2) 2 else 1,
+        schemaVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || removeEntries.isNotEmpty() || requestedCapabilities.isNotEmpty() || minAsaApiVersion >= 2) 2 else 1,
         supportedAbis: List<String> = listOf("arm64-v8a"),
         publisherPrivateKey: PrivateKey,
         publisherPublicKeyDer: ByteArray
@@ -133,6 +194,7 @@ object AfmodBuilder {
         require(maxAsaApiVersion >= minAsaApiVersion) { "maxAsaApiVersion must be >= minAsaApiVersion" }
         require(schemaVersion in 1..2) { "schemaVersion must be 1 or 2" }
         ScopePolicy.validateDeclaredScopes(modificationScopes)
+        val validatedRemovals = AfmodRemoveEntryPolicy.validateAll(removeEntries)
 
         val payloadEntries = mutableListOf<AfmodPayloadEntry>()
         val zipPayloads = linkedMapOf<String, ByteArray>()
@@ -223,6 +285,7 @@ object AfmodBuilder {
             nativeLibBaseNames = libNames,
             requestedCapabilities = requestedCapabilities,
             modificationScopes = modificationScopes,
+            removeEntries = validatedRemovals,
             dependencies = dependencies,
             payloads = payloadEntries
         )
@@ -275,6 +338,7 @@ object AfmodBuilder {
         nativeLibBaseNames: List<String>,
         requestedCapabilities: List<String>,
         modificationScopes: List<String>,
+        removeEntries: List<String>,
         dependencies: List<ModuleDependency>,
         payloads: List<AfmodPayloadEntry>
     ): String {
@@ -288,6 +352,10 @@ object AfmodBuilder {
         val scopesLine = if (modificationScopes.isNotEmpty()) {
             val scopesArr = modificationScopes.joinToString(",") { "\"${esc(it)}\"" }
             """  "modificationScopes": [$scopesArr],""" + "\n"
+        } else ""
+        val removeLine = if (removeEntries.isNotEmpty()) {
+            val remArr = removeEntries.joinToString(",") { "\"${esc(it)}\"" }
+            """  "removeEntries": [$remArr],""" + "\n"
         } else ""
         val depsArr = dependencies.joinToString(",\n") { d ->
             """    {"moduleId":"${esc(d.moduleId)}","minVersionCode":${d.minVersionCode},"optional":${d.optional}}"""
@@ -312,7 +380,7 @@ object AfmodBuilder {
     "compatibleVersionCodes": [$compatArr]
   },
   "supportedAbis": [$abisArr],
-${capsLine}${scopesLine}  "entrypoint": {
+${capsLine}${scopesLine}${removeLine}  "entrypoint": {
     "moduleClass": "${esc(entryClass)}",
     "nativeLibraries": [$libsArr]
   },
@@ -505,6 +573,7 @@ object AfmodParser {
             defaultConfigJson = defaultConfig,
             luaScripts = luaScripts,
             moduleAssets = moduleAssets,
+            removeEntries = manifest.removeEntries,
             requestedCapabilities = manifest.requestedCapabilities,
             modificationScopes = manifest.modificationScopes,
             dependencies = manifest.dependencies,
@@ -569,6 +638,18 @@ object AfmodParser {
             ?: emptyList()
         ScopePolicy.validateDeclaredScopes(scopes)
 
+        val rawRemovals = root["removeEntries"]
+        val removeEntries = if (rawRemovals == null) {
+            emptyList()
+        } else {
+            val list = rawRemovals as? List<*>
+                ?: throw AfmodFormatException("'removeEntries' in manifest.json must be an array of strings.")
+            val strs = list.map { item ->
+                item as? String ?: throw AfmodFormatException("All elements in 'removeEntries' must be strings.")
+            }
+            AfmodRemoveEntryPolicy.validateAll(strs)
+        }
+
         val deps = (root["dependencies"] as? List<*>)?.map { item ->
             val dm = item as? Map<String, Any?> ?: throw AfmodFormatException("Invalid dependency object.")
             ModuleDependency(
@@ -608,6 +689,7 @@ object AfmodParser {
             nativeLibraries = nativeLibs,
             requestedCapabilities = caps,
             modificationScopes = scopes,
+            removeEntries = removeEntries,
             dependencies = deps,
             payloads = payloads
         )

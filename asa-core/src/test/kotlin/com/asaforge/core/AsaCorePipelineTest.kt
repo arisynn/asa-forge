@@ -24,6 +24,8 @@ import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.policy.TargetStatus
 import com.asaforge.module.model.AsaModulePayload
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
@@ -549,5 +551,90 @@ class AsaCorePipelineTest {
         out.putShort(3); out.putShort(8); out.putInt(total)
         out.put(spBuf.array()); out.put(rmBuf.array()); out.put(eManifest); out.put(eApp)
         return out.array()
+    }
+
+    @Test
+    fun removesDeclaredSafeAssetAndRawEntriesAcrossBaseAndSplitApksAndRecordsInPatchManifest() {
+        val workDir = tempFolder.newFolder("remove_entries_test")
+        val baseApk = File(workDir, "base.apk")
+        val splitApk = File(workDir, "split_config.arm64_v8a.apk")
+
+        val baseAxml = buildSyntheticAxml(
+            "com.asaforge.sandbox.split",
+            "1.0.0",
+            1,
+            "com.asaforge.sandbox.split.SandboxSplitComponentFactory"
+        )
+        AlignedApkZipWriter(baseApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", baseAxml, storeUncompressed = false)
+            w.writeEntry("classes.dex", "dex\n035\u0000HOST".toByteArray(), storeUncompressed = true)
+            w.writeEntry("assets/obsolete_banner.txt", "remove-me".toByteArray(), storeUncompressed = false)
+            w.writeEntry("assets/keep_me.txt", "keep-me".toByteArray(), storeUncompressed = false)
+        }
+        val splitAxml = buildSyntheticAxml("com.asaforge.sandbox.split", "1.0.0", 1, "unused")
+        AlignedApkZipWriter(splitApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", splitAxml, storeUncompressed = false)
+            w.writeEntry("lib/arm64-v8a/libsandbox_split.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
+            w.writeEntry("res/raw/unused_clip.bin", byteArrayOf(1, 2, 3, 4), storeUncompressed = true)
+        }
+
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(baseApk, splitApk))
+        val signer = SigningManager(File(workDir, "ks.p12"))
+
+        val cleanerMod = AsaModulePayload(
+            moduleId = "com.asaforge.mod.cleaner",
+            name = "Asset Cleaner",
+            version = "1.0.0",
+            versionCode = 100,
+            targetPackage = "com.asaforge.sandbox.split",
+            compatibleVersionCodes = listOf(1L),
+            supportedAbis = listOf("arm64-v8a"),
+            entryClassName = "com.example.CleanerMod",
+            dexBytes = "dex\n035\u0000MOD".toByteArray(),
+            removeEntries = listOf("assets/obsolete_banner.txt", "res/raw/unused_clip.bin")
+        )
+
+        val result = MultiModulePackager.patchAndSignMultiModule(
+            cleanBaselineSplitSet = splitSet,
+            bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+            modules = listOf(cleanerMod),
+            outputDir = File(workDir, "out_clean"),
+            signingManager = signer,
+            enforcePublisherTrust = false
+        )
+
+        assertTrue(result.verifiedByApkVerifier)
+        assertTrue(result.removedEntries.contains("assets/obsolete_banner.txt"))
+        assertTrue(result.removedEntries.contains("split_config.arm64_v8a.apk:res/raw/unused_clip.bin"))
+
+        java.util.zip.ZipFile(result.signedSplitSet.baseApk).use { z ->
+            assertNull("Removed base asset must be absent", z.getEntry("assets/obsolete_banner.txt"))
+            assertNotNull("Non-removed base asset must be preserved", z.getEntry("assets/keep_me.txt"))
+        }
+        java.util.zip.ZipFile(result.signedSplitSet.splitApks.single()).use { z ->
+            assertNull("Removed split raw entry must be absent", z.getEntry("res/raw/unused_clip.bin"))
+            assertNotNull("Host split native lib must remain untouched", z.getEntry("lib/arm64-v8a/libsandbox_split.so"))
+        }
+
+        val pm = ApkInspector.readPatchManifest(result.signedSplitSet.baseApk)
+        assertNotNull(pm)
+        assertEquals(2, pm!!.removedEntries.size)
+        assertTrue(ApkInspector.verifyPatchedPayloadHashes(result.signedSplitSet.baseApk).allMatched)
+
+        // Defense-in-depth: PrePackagingValidator MUST block forbidden removeEntries even if constructed directly
+        val badMod = cleanerMod.copy(removeEntries = listOf("lib/arm64-v8a/libsandbox_split.so"))
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(badMod),
+                outputDir = File(workDir, "out_bad"),
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected AfmodFormatException when attempting to remove native library")
+        } catch (expected: com.asaforge.module.format.AfmodFormatException) {
+            assertTrue(expected.message!!.contains("Forbidden removeEntries path"))
+        }
     }
 }

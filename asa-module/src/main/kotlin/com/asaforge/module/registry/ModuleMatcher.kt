@@ -35,7 +35,8 @@ data class MatchedModuleEntry(
     val maxAsaApiVersion: Int? = null,
     val supportedAbis: List<String> = listOf("arm64-v8a"),
     val requestedCapabilities: List<String> = emptyList(),
-    val modificationScopes: List<String> = emptyList()
+    val modificationScopes: List<String> = emptyList(),
+    val removeEntries: List<String> = emptyList()
 )
 
 data class TargetModuleMatchSummary(
@@ -222,7 +223,8 @@ object ModuleMatcher {
             maxAsaApiVersion = payload.maxAsaApiVersion,
             supportedAbis = payload.supportedAbis,
             requestedCapabilities = payload.requestedCapabilities,
-            modificationScopes = payload.modificationScopes
+            modificationScopes = payload.modificationScopes,
+            removeEntries = payload.removeEntries
         )
     }
 }

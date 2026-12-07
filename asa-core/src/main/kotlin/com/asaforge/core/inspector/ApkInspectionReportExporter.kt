@@ -344,6 +344,12 @@ object ApkInspectionReportExporter {
                     appendLine("  - `${ms.moduleId}` v${ms.version} (vc${ms.versionCode}) — `${ms.publisherTrustLevel}` (`${ms.publisherKeySha256.take(23)}...`)")
                 }
             }
+            if (pm.removedEntries.isNotEmpty()) {
+                appendLine("- **File Dihapus oleh `.afmod` (${pm.removedEntries.size}):**")
+                for (rem in pm.removedEntries) {
+                    appendLine("  - `$rem`")
+                }
+            }
             report.payloadHashVerification?.let { hv ->
                 val statusStr = if (hv.allMatched) "INTEGRITY_OK" else "INTEGRITY_MISMATCH"
                 appendLine("- **Pemeriksaan Integritas Hash (SHA-256):** `$statusStr` (${hv.matchedCount}/${hv.totalChecked} file cocok)")
@@ -589,6 +595,9 @@ object ApkInspectionReportExporter {
             appendLine("  Tanda Tangan Base   : verified=${pm.baselineSignatureVerified} (${pm.baselineSignerSha256 ?: "n/a"})")
             for (ms in pm.moduleSignatures) {
                 appendLine("  Tanda Tangan Modul  : ${ms.moduleId} v${ms.version} (vc${ms.versionCode}) [${ms.publisherTrustLevel}]")
+            }
+            if (pm.removedEntries.isNotEmpty()) {
+                appendLine("  File Dihapus (.afmod): ${pm.removedEntries.joinToString(", ")}")
             }
             report.payloadHashVerification?.let { hv ->
                 val statusStr = if (hv.allMatched) "INTEGRITY_OK" else "INTEGRITY_MISMATCH"

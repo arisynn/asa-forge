@@ -229,6 +229,7 @@ fun main(args: Array<String>) {
 
         "build-afmod-v2" -> {
             var scopes = emptyList<String>()
+            var removeEntries = emptyList<String>()
             var compatVersions: List<Long> = listOf(1L, 2L)
             var maxApi = 3
             val positional = mutableListOf<String>()
@@ -238,6 +239,10 @@ fun main(args: Array<String>) {
                     "--scopes" -> {
                         require(idx + 1 < args.size) { "--scopes requires CSV value" }
                         scopes = args[++idx].split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    }
+                    "--remove-entries" -> {
+                        require(idx + 1 < args.size) { "--remove-entries requires CSV of APK asset/raw paths" }
+                        removeEntries = args[++idx].split(',').map { it.trim() }.filter { it.isNotEmpty() }
                     }
                     "--compat-versions" -> {
                         require(idx + 1 < args.size) { "--compat-versions requires CSV or 'any'" }
@@ -294,6 +299,7 @@ fun main(args: Array<String>) {
                 defaultConfigJson = cfgJson,
                 luaScripts = luaScripts,
                 moduleAssets = assets,
+                removeEntries = removeEntries,
                 requestedCapabilities = caps,
                 modificationScopes = scopes,
                 minAsaApiVersion = 2,
@@ -304,7 +310,7 @@ fun main(args: Array<String>) {
             )
             outAfmod.parentFile?.mkdirs()
             outAfmod.writeBytes(afmodBytes)
-            println("AFMOD_V2_BUILT_OK file=${outAfmod.name} lua=${luaScripts.size} assets=${assets.size} scopes=$scopes bytes=${afmodBytes.size} sha256=${ApkInspector.sha256Hex(outAfmod)}")
+            println("AFMOD_V2_BUILT_OK file=${outAfmod.name} lua=${luaScripts.size} assets=${assets.size} removeEntries=${removeEntries.size} scopes=$scopes bytes=${afmodBytes.size} sha256=${ApkInspector.sha256Hex(outAfmod)}")
         }
 
         "verify-afmod" -> {
@@ -324,10 +330,13 @@ fun main(args: Array<String>) {
                     "Untrusted publisher ${parsed.signatureReport.publisherKeySha256}. Pass --allow-unpinned-test-key for ephemeral dev keys."
                 )
             }
+            val remPart = if (parsed.manifest.removeEntries.isNotEmpty()) {
+                " removeEntries=${parsed.manifest.removeEntries}"
+            } else ""
             println(
                 "AFMOD_VERIFIED_OK id=${parsed.manifest.moduleId} v=${parsed.manifest.version} " +
                     "schema=${parsed.manifest.schemaVersion} negotiatedApi=v${parsed.negotiatedApiVersion} " +
-                    "scopes=${parsed.manifest.modificationScopes} trust=${parsed.signatureReport.trustLevel} pub=${parsed.signatureReport.publisherKeySha256}"
+                    "scopes=${parsed.manifest.modificationScopes}$remPart trust=${parsed.signatureReport.trustLevel} pub=${parsed.signatureReport.publisherKeySha256}"
             )
         }
 
@@ -399,6 +408,9 @@ fun main(args: Array<String>) {
                 println("AFMOD_PATCH_SUCCESS package=${result.packageName}")
                 println("BridgeDex: ${result.bridgeDexName} | ModuleDexes: ${result.moduleDexById}")
                 println("NativeLibs: ${result.injectedNativeLibs}")
+                if (result.removedEntries.isNotEmpty()) {
+                    println("RemovedEntries: ${result.removedEntries}")
+                }
                 println("ApkVerifierOK: ${result.verifiedByApkVerifier}")
                 require(result.verifiedByApkVerifier) { "Signed APK failed ApkVerifier!" }
             } finally {

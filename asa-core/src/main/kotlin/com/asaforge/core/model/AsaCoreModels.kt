@@ -125,7 +125,8 @@ data class PatchManifestSummary(
     val baselineSignerSha256: String?,
     val moduleSignatures: List<ModuleSignatureRecord>,
     val payloadHashes: Map<String, String>,
-    val hasDiagnosticsConfig: Boolean = false
+    val hasDiagnosticsConfig: Boolean = false,
+    val removedEntries: List<String> = emptyList()
 )
 
 data class PayloadHashVerificationResult(
@@ -244,5 +245,6 @@ data class MultiModulePatchResult(
     val signedSplitSet: SplitSet,
     val outputSha256ByName: Map<String, String>,
     val signerCertSha256: String,
-    val verifiedByApkVerifier: Boolean
+    val verifiedByApkVerifier: Boolean,
+    val removedEntries: List<String> = emptyList()
 )

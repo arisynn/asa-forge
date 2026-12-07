@@ -248,4 +248,83 @@ class AfmodFormatAndRegistryTest {
             assertTrue(expected.message!!.contains("schemaVersion 2"))
         }
     }
+
+    @Test
+    fun removeEntriesSupportsSafeAssetPathsAndRejectsProtectedOrCodePaths() {
+        val kp = PublisherTrustStore.generateEd25519KeyPair()
+        val pubDer = kp.public.encoded
+        val fp = PublisherTrustStore.fingerprintOfPublicKeyDer(pubDer)
+
+        // 1. Valid asset/raw removals build, sign, and verify cleanly
+        val validRemovals = listOf("assets/banners/promo.png", "res/raw/intro_video.mp4")
+        val afmodBytes = AfmodBuilder.buildSignedAfmod(
+            moduleId = "com.asaforge.mod.asset_cleaner",
+            name = "Asset Cleaner",
+            version = "1.0.0",
+            versionCode = 100,
+            author = "Tester",
+            publisherId = "pub-test",
+            description = "Removes obsolete banner assets",
+            targetPackage = "com.asaforge.sandbox.basic",
+            compatibleVersionCodes = listOf(1L),
+            entryClass = "com.example.CleanMod",
+            dexBytes = validDex(),
+            removeEntries = validRemovals,
+            minAsaApiVersion = 2,
+            maxAsaApiVersion = 3,
+            schemaVersion = 2,
+            publisherPrivateKey = kp.private,
+            publisherPublicKeyDer = pubDer
+        )
+        val parsed = AfmodParser.parseAndVerify(
+            afmodBytes = afmodBytes,
+            builtinTrustedFingerprints = setOf(fp),
+            requireValidSignature = true
+        )
+        assertEquals(validRemovals, parsed.manifest.removeEntries)
+        assertEquals(validRemovals, parsed.modulePayload.removeEntries)
+
+        // 2. Forbidden paths (native .so, DEX, Manifest, META-INF, resources.arsc, AsaForge runtime, traversal, wildcards) MUST fail!
+        val forbiddenPaths = listOf(
+            "lib/arm64-v8a/libgame.so",
+            "classes.dex",
+            "classes2.dex",
+            "AndroidManifest.xml",
+            "resources.arsc",
+            "META-INF/CERT.RSA",
+            "assets/asaforge/runtime-config.json",
+            "assets/asaforge/patch-manifest.json",
+            "assets/dexopt/baseline.prof",
+            "assets/../lib/arm64-v8a/libfoo.so",
+            "assets/*.json",
+            "/assets/leading_slash.txt",
+            "assets/dir/"
+        )
+        for (bad in forbiddenPaths) {
+            try {
+                AfmodBuilder.buildSignedAfmod(
+                    moduleId = "com.asaforge.mod.bad_remove",
+                    name = "Bad Remove",
+                    version = "1.0.0",
+                    versionCode = 1,
+                    author = "Tester",
+                    publisherId = "pub-test",
+                    description = "Should fail",
+                    targetPackage = "com.asaforge.sandbox.basic",
+                    compatibleVersionCodes = listOf(1L),
+                    entryClass = "com.example.BadMod",
+                    dexBytes = validDex(),
+                    removeEntries = listOf(bad),
+                    minAsaApiVersion = 2,
+                    maxAsaApiVersion = 3,
+                    schemaVersion = 2,
+                    publisherPrivateKey = kp.private,
+                    publisherPublicKeyDer = pubDer
+                )
+                fail("Expected AfmodFormatException for forbidden removeEntries path '$bad'")
+            } catch (_: AfmodFormatException) {
+                // Expected!
+            }
+        }
+    }
 }

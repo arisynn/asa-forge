@@ -38,6 +38,7 @@ data class AsaModulePayload(
     val defaultConfigJson: String? = null,
     val luaScripts: Map<String, ByteArray> = emptyMap(),
     val moduleAssets: Map<String, ByteArray> = emptyMap(),
+    val removeEntries: List<String> = emptyList(),
     val requestedCapabilities: List<String> = emptyList(),
     val modificationScopes: List<String> = emptyList(),
     val dependencies: List<ModuleDependency> = emptyList(),

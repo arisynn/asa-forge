@@ -16,6 +16,7 @@ import com.asaforge.guard.security.Elf16KbValidator
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.format.AfmodApiNegotiator
+import com.asaforge.module.format.AfmodRemoveEntryPolicy
 import com.asaforge.module.model.AsaModulePayload
 
 class HostNativeLibraryCollisionException(message: String) : IllegalStateException(message)
@@ -176,8 +177,9 @@ object PrePackagingValidator {
                 }
             }
 
-            // 6. Negotiated API version validation
+            // 6. Negotiated API version validation & removeEntries safety policy
             AfmodApiNegotiator.negotiate(mod.minAsaApiVersion, mod.maxAsaApiVersion)
+            AfmodRemoveEntryPolicy.validateAll(mod.removeEntries)
 
             // 7 & 8. Native library 16 KB ELF + host collision check (across base & ALL splits!)
             for ((libName, elfBytes) in mod.nativeLibsArm64) {

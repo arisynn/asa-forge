@@ -188,6 +188,20 @@ Verify output contains:
 - `AFMOD_VERIFIED_OK`
 - `AFMOD_PATCH_SUCCESS` and `ApkVerifierOK: true`
 
+### Optional: Removing Obsolete Asset/Raw Files via `removeEntries`
+
+To remove obsolete non-code asset or raw files inside the target APK (base or splits) during patching, pass `--remove-entries <csv>` to `build-afmod-v2`:
+
+```bash
+AsaForgeCli build-afmod-v2 \
+  --remove-entries assets/banners/old_promo.png,res/raw/unused_clip.ogg \
+  ...
+```
+
+- Only exact paths under `assets/` (excluding `assets/asaforge/` and `assets/dexopt/`) and `res/raw/` are permitted (max 100 entries, no wildcards or path traversal).
+- Code, native libraries (`lib/`), `classes*.dex`, `AndroidManifest.xml`, `resources.arsc`, and `META-INF/` are strictly protected and cannot be removed.
+- Removed files are signed into `manifest.json`, shown on the module card in Asa Launcher before patching, and logged in `assets/asaforge/patch-manifest.json`.
+
 ---
 
 ## 3. Anti-Bug Checklist

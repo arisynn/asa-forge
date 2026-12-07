@@ -13,6 +13,7 @@ import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.deps.DependencyResolver
+import com.asaforge.module.format.AfmodRemoveEntryPolicy
 import com.asaforge.module.model.AsaModulePayload
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -87,6 +88,18 @@ object MultiModulePackager {
         val unsignedDir = File(outputDir, "unsigned").apply { mkdirs() }
         val signedDir = File(outputDir, "signed").apply { mkdirs() }
 
+        val removeEntriesSet = orderedModules
+            .flatMap { AfmodRemoveEntryPolicy.validateAll(it.removeEntries) }
+            .toSet()
+
+        val splitRemovedEntries = mutableListOf<String>()
+        val unsignedSplits = cleanBaselineSplitSet.splitApks.map { split ->
+            val dst = File(unsignedDir, split.name)
+            val removedInSplit = repackSplitStreaming(split, dst, removeEntriesSet)
+            removedInSplit.forEach { splitRemovedEntries += "${split.name}:$it" }
+            dst
+        }
+
         val unsignedBase = File(unsignedDir, "base.apk")
         val repackMeta = repackBaseWithModules(
             inputBaseApk = cleanBaselineSplitSet.baseApk,
@@ -94,14 +107,10 @@ object MultiModulePackager {
             bridgeRuntimeDexBytes = bridgeRuntimeDexBytes,
             bridgeNativeLibsArm64 = bridgeNativeLibsArm64,
             orderedModules = orderedModules,
-            baselineInspection = baselineInspection
+            baselineInspection = baselineInspection,
+            removeEntriesSet = removeEntriesSet,
+            extraRemovedEntries = splitRemovedEntries
         )
-
-        val unsignedSplits = cleanBaselineSplitSet.splitApks.map { split ->
-            val dst = File(unsignedDir, split.name)
-            repackSplitStreaming(split, dst)
-            dst
-        }
 
         val signedBase = File(signedDir, "base.apk")
         val signerSha256 = signingManager.signApk(unsignedBase, signedBase)
@@ -133,7 +142,8 @@ object MultiModulePackager {
             signedSplitSet = signedSplitSet,
             outputSha256ByName = shaMap,
             signerCertSha256 = signerSha256,
-            verifiedByApkVerifier = allVerified
+            verifiedByApkVerifier = allVerified,
+            removedEntries = repackMeta.removedEntries
         )
     }
 
@@ -141,7 +151,8 @@ object MultiModulePackager {
         val previousFactory: String?,
         val bridgeDexName: String,
         val moduleDexById: Map<String, String>,
-        val injectedNativeLibs: List<String>
+        val injectedNativeLibs: List<String>,
+        val removedEntries: List<String>
     )
 
     private fun repackBaseWithModules(
@@ -150,11 +161,14 @@ object MultiModulePackager {
         bridgeRuntimeDexBytes: ByteArray,
         bridgeNativeLibsArm64: Map<String, ByteArray>,
         orderedModules: List<AsaModulePayload>,
-        baselineInspection: ApkInspectionReport
+        baselineInspection: ApkInspectionReport,
+        removeEntriesSet: Set<String> = emptySet(),
+        extraRemovedEntries: List<String> = emptyList()
     ): BaseRepackMeta {
         val packageName = baselineInspection.manifest.packageName
         var editResult: AxmlManifestEditor.EditResult? = null
         var maxDexIndex = 1
+        val removedEntries = mutableListOf<String>()
 
         ZipFile(inputBaseApk).use { zip ->
             val e1 = zip.entries()
@@ -191,6 +205,12 @@ object MultiModulePackager {
                         name == ApkInspector.PATCH_MANIFEST_ASSET ||
                         name == ApkInspector.DIAGNOSTICS_CONFIG_ASSET
                     ) continue
+
+                    // Remove non-code asset/raw entries explicitly declared in verified .afmod removeEntries
+                    if (name in removeEntriesSet) {
+                        removedEntries += name
+                        continue
+                    }
 
                     // Never silently overwrite host native libraries; PrePackagingValidator already blocks collisions
                     if (name in injectedLibPaths) {
@@ -286,11 +306,13 @@ object MultiModulePackager {
                 payloadHashes[ApkInspector.DIAGNOSTICS_CONFIG_ASSET] = Sha256Util.hex(diagnosticsConfigBytes)
 
                 // 5. Inject canonical assets/asaforge/patch-manifest.json (Android config, validation, signatures & SHA-256 hashes)
+                val allRemoved = (removedEntries + extraRemovedEntries).sorted()
                 val patchManifestBytes = buildPatchManifestJson(
                     baselineInspection = baselineInspection,
                     previousFactory = prevFactory,
                     orderedModules = orderedModules,
-                    payloadHashes = payloadHashes
+                    payloadHashes = payloadHashes,
+                    removedEntries = allRemoved
                 ).toByteArray(StandardCharsets.UTF_8)
                 writer.writeEntry(
                     ApkInspector.PATCH_MANIFEST_ASSET,
@@ -304,12 +326,18 @@ object MultiModulePackager {
                 previousFactory = finalEdit.previousFactory,
                 bridgeDexName = bridgeDexName,
                 moduleDexById = moduleDexById,
-                injectedNativeLibs = injectedLibPaths.sorted()
+                injectedNativeLibs = injectedLibPaths.sorted(),
+                removedEntries = (removedEntries + extraRemovedEntries).sorted()
             )
         }
     }
 
-    private fun repackSplitStreaming(inputSplit: File, outputUnsignedSplit: File) {
+    private fun repackSplitStreaming(
+        inputSplit: File,
+        outputUnsignedSplit: File,
+        removeEntriesSet: Set<String> = emptySet()
+    ): List<String> {
+        val removed = mutableListOf<String>()
         ZipFile(inputSplit).use { zip ->
             AlignedApkZipWriter(outputUnsignedSplit.outputStream().buffered()).use { writer ->
                 val entries = zip.entries()
@@ -317,10 +345,15 @@ object MultiModulePackager {
                     val entry = entries.nextElement()
                     if (entry.isDirectory) continue
                     if (SIGNATURE_META_REGEX.matches(entry.name)) continue
+                    if (entry.name in removeEntriesSet) {
+                        removed += entry.name
+                        continue
+                    }
                     writer.copyEntryStreaming(zip, entry)
                 }
             }
         }
+        return removed
     }
 
     private fun buildDiagnosticsConfigJson(packageName: String): String {
@@ -342,12 +375,14 @@ object MultiModulePackager {
         baselineInspection: ApkInspectionReport,
         previousFactory: String,
         orderedModules: List<AsaModulePayload>,
-        payloadHashes: Map<String, String>
+        payloadHashes: Map<String, String>,
+        removedEntries: List<String> = emptyList()
     ): String {
         fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
         val m = baselineInspection.manifest
         val s = baselineInspection.signing
         val abisJson = baselineInspection.allAbis.sorted().joinToString(",") { "\"${esc(it)}\"" }
+        val removedJson = removedEntries.joinToString(",") { "\"${esc(it)}\"" }
         val modSigsJson = orderedModules.joinToString(",\n") { mod ->
             """      {
         "moduleId": "${esc(mod.moduleId)}",
@@ -380,8 +415,10 @@ object MultiModulePackager {
     "dexAligned4B": true,
     "manifestFactoryDelegated": true,
     "hostCollisionChecked": true,
-    "moduleCount": ${orderedModules.size}
+    "moduleCount": ${orderedModules.size},
+    "removedEntryCount": ${removedEntries.size}
   },
+  "removedEntries": [$removedJson],
   "signatureVerification": {
     "baseline": {
       "verified": ${s.verified},

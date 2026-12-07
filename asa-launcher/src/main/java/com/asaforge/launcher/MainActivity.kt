@@ -74,8 +74,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.2.0"
-        private const val APP_VERSION_CODE = 218
+        private const val APP_VERSION = "2.2.1"
+        private const val APP_VERSION_CODE = 219
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -1371,6 +1371,12 @@ class MainActivity : Activity() {
                                     appendLine("• ${ms.moduleId} v${ms.version} (vc${ms.versionCode}) [${ms.publisherTrustLevel}]")
                                 }
                             }
+                            if (manifest.removedEntries.isNotEmpty()) {
+                                appendLine("\nFile Dihapus oleh .afmod (${manifest.removedEntries.size}):")
+                                for (rem in manifest.removedEntries) {
+                                    appendLine("• $rem")
+                                }
+                            }
                             if (hv.missingEntries.isNotEmpty()) {
                                 appendLine("\nFile Hilang: ${hv.missingEntries.joinToString(", ")}")
                             }
@@ -1776,6 +1782,24 @@ class MainActivity : Activity() {
                         setPadding(0, dp(3), 0, 0)
                     })
                 }
+                if (pm.removedEntries.isNotEmpty()) {
+                    addView(infoRow("File Dihapus (.afmod)", "${pm.removedEntries.size} file"))
+                    for (rem in pm.removedEntries.take(8)) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = "  − $rem"
+                            textSize = 10.5f
+                            setTextColor(palette.amberFg)
+                            setPadding(0, dp(1), 0, 0)
+                        })
+                    }
+                    if (pm.removedEntries.size > 8) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = "  ... dan ${pm.removedEntries.size - 8} lainnya (lihat ekspor .md/.txt)"
+                            textSize = 10.5f
+                            setTextColor(palette.textMuted)
+                        })
+                    }
+                }
             })
         }
 
@@ -1922,6 +1946,16 @@ class MainActivity : Activity() {
                         textSize = 11f
                         setTextColor(palette.textMuted)
                     })
+                    if (m.removeEntries.isNotEmpty()) {
+                        val preview = m.removeEntries.take(2).joinToString(", ")
+                        val extra = if (m.removeEntries.size > 2) " +${m.removeEntries.size - 2}" else ""
+                        addView(TextView(this@MainActivity).apply {
+                            text = "Hapus file APK (${m.removeEntries.size}): $preview$extra"
+                            textSize = 10.5f
+                            setTextColor(palette.amberFg)
+                            setPadding(0, dp(2), 0, 0)
+                        })
+                    }
                 })
 
                 val canToggle = m.state == ModuleMatchState.ACTIVE ||

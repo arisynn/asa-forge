@@ -173,6 +173,9 @@ object ApkInspector {
                 for ((k, v) in hashesRaw) {
                     if (v is String) payloadHashes[k] = v
                 }
+                val removedEntries = (root["removedEntries"] as? List<*>)
+                    ?.mapNotNull { it as? String }
+                    ?: emptyList()
                 PatchManifestSummary(
                     schemaVersion = (root["schemaVersion"] as? Number)?.toInt() ?: 1,
                     patchedAtUtc = root["patchedAtUtc"] as? String ?: "",
@@ -189,7 +192,8 @@ object ApkInspector {
                     baselineSignerSha256 = (baselineSig["signerCertSha256"] as? String)?.ifBlank { null },
                     moduleSignatures = modSigs,
                     payloadHashes = payloadHashes,
-                    hasDiagnosticsConfig = zip.getEntry(DIAGNOSTICS_CONFIG_ASSET) != null
+                    hasDiagnosticsConfig = zip.getEntry(DIAGNOSTICS_CONFIG_ASSET) != null,
+                    removedEntries = removedEntries
                 )
             }
         }.getOrNull()
