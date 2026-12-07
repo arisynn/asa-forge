@@ -194,6 +194,41 @@ int main() {
     assert(asa_bridge_drain_frame(0.016, 4) == 1);
     assert(plugin_hits.load() == 1 && "Non-Lua NativePluginHostAdapter MUST dispatch command");
     asa_bridge_host_detach();
+
+    // 8. Regression tests (v2.2.4 audit): null args, missing .so cleanup, and re-entrant load_script (no deadlock!)
+    assert(asa_bridge_load_native_module(nullptr, "libmissing.so", "{}") == ASA_ERR_INVALID_ARG);
+    assert(asa_bridge_load_native_module("mod.null", nullptr, "{}") == ASA_ERR_INVALID_ARG);
+    assert(asa_bridge_load_native_module("mod.missing", "libasa_nonexistent_test_999.so", "{}") == ASA_ERR_NOT_FOUND);
+    assert(asa_bridge_load_lua_module_script(nullptr, "a.lua", "return 1") == ASA_ERR_INVALID_ARG);
+    assert(asa_bridge_load_lua_module_script("mod.x", "", "return 1") == ASA_ERR_INVALID_ARG);
+
+    struct ReentrantCtx {
+        int calls = 0;
+        int32_t cap_rc = -1;
+    } rctx{};
+    AsaLuaHostExecutor reentrant_exec{};
+    reentrant_exec.struct_size = sizeof(reentrant_exec);
+    reentrant_exec.abi_version = ASA_NATIVE_ABI_VERSION;
+    reentrant_exec.lua_version_num = 504;
+    reentrant_exec.capability_flags = ASA_CAP_LUA_54;
+    reentrant_exec.host_user_data = &rctx;
+    reentrant_exec.exec_command = [](void*, const char*, const char*, const char*, char*, size_t, size_t*) -> int32_t {
+        return ASA_OK;
+    };
+    reentrant_exec.load_script = [](void* ud, const char*, const char*, const char*) -> int32_t {
+        auto* c = static_cast<ReentrantCtx*>(ud);
+        c->calls++;
+        AsaHostCapabilities caps{};
+        caps.struct_size = sizeof(caps);
+        // Would deadlock if asa_bridge_load_lua_module_script held state().mu during load_script!
+        c->cap_rc = asa_bridge_get_capabilities(&caps);
+        return ASA_OK;
+    };
+    assert(asa_bridge_host_attach(&reentrant_exec) == ASA_OK);
+    assert(asa_bridge_load_lua_module_script("mod.reentrant", "boot.lua", "return 1") == ASA_OK);
+    assert(rctx.calls == 1 && rctx.cap_rc == ASA_OK && "Re-entrant load_script must not deadlock");
+    asa_bridge_host_detach();
+
     asa_bridge_shutdown_all();
     return 0;
 }

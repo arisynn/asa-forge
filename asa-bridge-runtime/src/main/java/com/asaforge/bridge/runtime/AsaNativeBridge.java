@@ -8,30 +8,67 @@ import android.util.Log;
 
 /**
  * Target-process JNI bridge to libasa_bridge_native.so (never loaded in AsaLauncher!).
- * Gracefully degrades to unavailable=false on API v1 targets without native bridge injection.
+ * Captures explicit error diagnostics if loading fails (e.g. UnsatisfiedLinkError, missing DT_NEEDED,
+ * or 16 KB alignment failure) instead of swallowing errors silently.
  */
 public final class AsaNativeBridge {
     private static final String TAG = "AsaBridge_Native";
     private static volatile boolean loaded = false;
+    private static volatile boolean loadAttempted = false;
+    private static volatile String lastLoadError = "";
+    private static volatile Throwable lastLoadThrowable = null;
 
     private AsaNativeBridge() {}
 
     public static synchronized boolean ensureLoaded() {
         if (loaded) return true;
+        loadAttempted = true;
         try {
             System.loadLibrary("asa_bridge_native");
             nativeBindCoordinator(AsaRuntimeCoordinator.class);
             loaded = true;
-            Log.i(TAG, "libasa_bridge_native.so loaded and bound cleanly.");
+            lastLoadError = "";
+            lastLoadThrowable = null;
+            safeLogInfo("libasa_bridge_native.so loaded and bound cleanly.");
             return true;
         } catch (Throwable t) {
-            Log.i(TAG, "libasa_bridge_native.so not present in this target (" + t.getMessage() + ")");
+            loaded = false;
+            lastLoadThrowable = t;
+            lastLoadError = t.getClass().getSimpleName() + ": " + t.getMessage();
+            safeLogError("Failed to load libasa_bridge_native.so: " + lastLoadError, t);
             return false;
         }
     }
 
     public static boolean isAvailable() {
         return loaded;
+    }
+
+    public static boolean wasLoadAttempted() {
+        return loadAttempted;
+    }
+
+    public static String getLastLoadError() {
+        return lastLoadError;
+    }
+
+    public static Throwable getLastLoadThrowable() {
+        return lastLoadThrowable;
+    }
+
+    public static synchronized void resetForTesting() {
+        loaded = false;
+        loadAttempted = false;
+        lastLoadError = "";
+        lastLoadThrowable = null;
+    }
+
+    private static void safeLogInfo(String msg) {
+        try { Log.i(TAG, msg); } catch (Throwable ignored) {}
+    }
+
+    private static void safeLogError(String msg, Throwable t) {
+        try { Log.e(TAG, msg, t); } catch (Throwable ignored) {}
     }
 
     public static native void nativeBindCoordinator(Class<?> coordinatorClass);

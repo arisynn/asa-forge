@@ -69,7 +69,7 @@ class MainActivityRobolectricTest {
         assertTrue("Expected Modules nav tab", initialText.contains("Modules"))
         assertTrue("Expected History nav tab", initialText.contains("History"))
         assertTrue("Expected Settings nav tab", initialText.contains("Settings"))
-        assertTrue("Expected v2.2.3 version label", initialText.contains("v2.2.3"))
+        assertTrue("Expected v2.2.4 version label", initialText.contains("v2.2.4"))
         assertFalse("Built-in sandboxes must be hidden by default when Developer Mode is OFF", initialText.contains("Asa Sandbox Basic"))
 
         // Verify status banner appears and auto-dismisses after its timer expires

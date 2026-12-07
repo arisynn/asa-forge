@@ -108,8 +108,29 @@ object PrePackagingValidator {
                 hostLibToApk[libPath] = split.fileName
             }
         }
+        val availableSoFileNames = HashSet<String>()
+        hostLibToApk.keys.forEach { availableSoFileNames += it.substringAfterLast('/') }
+        extraBridgeNativeLibs.keys.forEach { availableSoFileNames += it }
+        orderedModules.forEach { mod ->
+            mod.nativeLibsArm64.keys.forEach { availableSoFileNames += it }
+            (mod.addEntries + mod.replaceEntries)
+                .filter { it.destinationPath.endsWith(".so", ignoreCase = true) }
+                .forEach { availableSoFileNames += it.destinationPath.substringAfterLast('/') }
+        }
 
-        // Validate bridge native libraries (if injected) against host libs + 16 KB ELF
+        fun validateElfDtNeeded(label: String, elfBytes: ByteArray) {
+            val needed = Elf16KbValidator.extractDtNeeded(elfBytes)
+            for (dep in needed) {
+                if (dep == "libc++_shared.so" && dep !in availableSoFileNames) {
+                    throw PackagingCompatibilityException(
+                        "Native library '$label' depends on unbundled '$dep' (DT_NEEDED); " +
+                            "build with static STL (-DANDROID_STL=c++_static) or ensure target bundles '$dep'."
+                    )
+                }
+            }
+        }
+
+        // Validate bridge native libraries (if injected) against host libs + 16 KB ELF + DT_NEEDED
         for ((libName, elfBytes) in extraBridgeNativeLibs) {
             val elf = Elf16KbValidator.validate(elfBytes)
             if (!elf.validArm64 || !elf.aligned16Kb) {
@@ -117,6 +138,7 @@ object PrePackagingValidator {
                     "Bridge native library '$libName' failed Android 16 ARM64/16KB check: ${elf.error}"
                 )
             }
+            validateElfDtNeeded("bridge:$libName", elfBytes)
             val fullPath = "lib/arm64-v8a/$libName"
             val hostOwner = hostLibToApk[fullPath]
             if (hostOwner != null) {
@@ -295,6 +317,9 @@ object PrePackagingValidator {
                             "entry already exists in target APK (use replaceEntries instead)."
                     )
                 }
+                if (add.destinationPath.endsWith(".so", ignoreCase = true)) {
+                    validateElfDtNeeded("${mod.moduleId}:${add.destinationPath}", add.payloadBytes)
+                }
             }
 
             for (rep in mod.replaceEntries) {
@@ -306,6 +331,9 @@ object PrePackagingValidator {
                         "Module '${mod.moduleId}' cannot replace '${rep.destinationPath}' in '${targetSplit.fileName}': " +
                             "entry does not exist in target APK (use addEntries instead)."
                     )
+                }
+                if (rep.destinationPath.endsWith(".so", ignoreCase = true)) {
+                    validateElfDtNeeded("${mod.moduleId}:${rep.destinationPath}", rep.payloadBytes)
                 }
                 if (rep.destinationPath.equals("AndroidManifest.xml", ignoreCase = true)) {
                     val parsedManifest = try {
@@ -324,7 +352,7 @@ object PrePackagingValidator {
                 }
             }
 
-            // 7 & 8. Native library 16 KB ELF + host collision check (across base & ALL splits!)
+            // 7 & 8. Native library 16 KB ELF + DT_NEEDED + host collision check (across base & ALL splits!)
             for ((libName, elfBytes) in mod.nativeLibsArm64) {
                 val elf = Elf16KbValidator.validate(elfBytes)
                 if (!elf.validArm64 || !elf.aligned16Kb) {
@@ -332,6 +360,7 @@ object PrePackagingValidator {
                         "Native lib '$libName' in module '${mod.moduleId}' failed Android 16 ARM64/16KB check: ${elf.error}"
                     )
                 }
+                validateElfDtNeeded("${mod.moduleId}:$libName", elfBytes)
                 val fullPath = "lib/arm64-v8a/$libName"
                 claimCrossModule(baseSummary.fileName, fullPath, mod.moduleId, "NATIVE_LIB")
                 val hostOwner = hostLibToApk[fullPath]
@@ -348,5 +377,111 @@ object PrePackagingValidator {
                 }
             }
         }
+
+        // 9. Validate contiguous classes*.dex multidex numbering on base.apk after add/remove mutations
+        val baseDexNames = baseSummary.dexEntries.toMutableSet()
+        for (mod in orderedModules) {
+            for (rem in mod.effectiveRemovals()) {
+                val appliesToBase = rem.targetApk == null ||
+                    resolveTargetSplit(rem.targetApk).fileName == baseSummary.fileName
+                if (appliesToBase) baseDexNames.remove(rem.destinationPath)
+            }
+            for (add in mod.addEntries) {
+                if (resolveTargetSplit(add.targetApk).fileName == baseSummary.fileName &&
+                    add.destinationPath.matches(Regex("^classes\\d*\\.dex$"))
+                ) {
+                    baseDexNames.add(add.destinationPath)
+                }
+            }
+        }
+        val dexIndices = baseDexNames.mapNotNull { name ->
+            when {
+                name == "classes.dex" -> 1
+                else -> Regex("^classes(\\d+)\\.dex$").matchEntire(name)?.groupValues?.get(1)?.toIntOrNull()
+            }
+        }.sorted()
+        if (dexIndices.isNotEmpty()) {
+            for (expectedIdx in 1..dexIndices.last()) {
+                if (expectedIdx !in dexIndices) {
+                    val missingName = if (expectedIdx == 1) "classes.dex" else "classes$expectedIdx.dex"
+                    throw ApkEntryMutationException(
+                        "Non-contiguous multidex numbering in base.apk: '$missingName' is missing while " +
+                            "higher DEX files exist ($baseDexNames). Android ART stops loading at the first DEX gap."
+                    )
+                }
+            }
+        }
+
+        // 10. Detect duplicate class definitions across module DEXes and added classes*.dex payloads
+        val seenDexClasses = HashMap<String, String>()
+        fun inspectDexClassesForDuplicates(ownerLabel: String, dexBytes: ByteArray) {
+            if (dexBytes.size < 112) return // Skip synthetic tiny test stubs
+            val classNames = extractDexClassDescriptors(dexBytes)
+            for (cls in classNames) {
+                val prevOwner = seenDexClasses.put(cls, ownerLabel)
+                if (prevOwner != null && prevOwner != ownerLabel) {
+                    throw PackagingCompatibilityException(
+                        "Duplicate DEX class definition '$cls' detected across '$prevOwner' and '$ownerLabel'."
+                    )
+                }
+            }
+        }
+        for (mod in orderedModules) {
+            inspectDexClassesForDuplicates("module:${mod.moduleId}", mod.dexBytes)
+            for (add in mod.addEntries) {
+                if (add.destinationPath.endsWith(".dex", ignoreCase = true)) {
+                    inspectDexClassesForDuplicates("addEntry:${mod.moduleId}:${add.destinationPath}", add.payloadBytes)
+                }
+            }
+        }
+    }
+
+    /**
+     * Lightweight DEX class_defs descriptor extractor for duplicate class detection across injected DEXes.
+     */
+    private fun extractDexClassDescriptors(dexBytes: ByteArray): List<String> {
+        if (dexBytes.size < 112) return emptyList()
+        if (dexBytes[0] != 'd'.code.toByte() || dexBytes[1] != 'e'.code.toByte() ||
+            dexBytes[2] != 'x'.code.toByte() || dexBytes[3] != '\n'.code.toByte()
+        ) return emptyList()
+        val buf = java.nio.ByteBuffer.wrap(dexBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val stringIdsSize = buf.getInt(56)
+        val stringIdsOff = buf.getInt(60)
+        val typeIdsSize = buf.getInt(64)
+        val typeIdsOff = buf.getInt(68)
+        val classDefsSize = buf.getInt(96)
+        val classDefsOff = buf.getInt(100)
+        if (stringIdsSize <= 0 || typeIdsSize <= 0 || classDefsSize <= 0) return emptyList()
+        if (stringIdsOff < 112 || typeIdsOff < 112 || classDefsOff < 112) return emptyList()
+        if (stringIdsOff.toLong() + stringIdsSize.toLong() * 4L > dexBytes.size) return emptyList()
+        if (typeIdsOff.toLong() + typeIdsSize.toLong() * 4L > dexBytes.size) return emptyList()
+        if (classDefsOff.toLong() + classDefsSize.toLong() * 32L > dexBytes.size) return emptyList()
+
+        fun readDexString(strIdx: Int): String? {
+            if (strIdx !in 0 until stringIdsSize) return null
+            val dataOff = buf.getInt(stringIdsOff + strIdx * 4)
+            if (dataOff <= 0 || dataOff >= dexBytes.size) return null
+            var p = dataOff
+            // Skip ULEB128 utf16_size
+            var shift = 0
+            while (p < dexBytes.size && shift < 35) {
+                val b = dexBytes[p++].toInt() and 0xFF
+                if ((b and 0x80) == 0) break
+                shift += 7
+            }
+            val start = p
+            while (p < dexBytes.size && dexBytes[p] != 0.toByte()) p++
+            return String(dexBytes, start, p - start, java.nio.charset.StandardCharsets.UTF_8)
+        }
+
+        val out = ArrayList<String>(minOf(classDefsSize, 4096))
+        for (i in 0 until classDefsSize) {
+            val classTypeIdx = buf.getInt(classDefsOff + i * 32)
+            if (classTypeIdx !in 0 until typeIdsSize) continue
+            val descStrIdx = buf.getInt(typeIdsOff + classTypeIdx * 4)
+            val desc = readDexString(descStrIdx)
+            if (!desc.isNullOrBlank()) out += desc
+        }
+        return out
     }
 }

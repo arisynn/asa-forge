@@ -25,6 +25,7 @@ namespace {
 
 struct LoadedNativeModule {
     std::string module_id;
+    std::string so_name;
     std::string config_json;
     void* dl_handle = nullptr;
     const AsaNativeModuleDescriptor* desc = nullptr;
@@ -63,58 +64,105 @@ BridgeRuntimeState& state() {
 
 #ifdef __ANDROID__
 void notify_java_command_result(uint64_t req_id, int32_t status, const std::string& json) {
-    auto& st = state();
-    JavaVM* vm = st.jvm;
-    jclass cls = st.coordinator_cls;
-    jmethodID mid = st.on_cmd_result_mid;
-    if (!vm || !cls || !mid) return;
+    JavaVM* vm = nullptr;
+    jmethodID mid = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        vm = state().jvm;
+        mid = state().on_cmd_result_mid;
+        if (!vm || !state().coordinator_cls || !mid) return;
+    }
 
     JNIEnv* env = nullptr;
     bool attached = false;
     if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
         attached = true;
     }
-    jstring jres = env->NewStringUTF(json.c_str());
-    env->CallStaticVoidMethod(cls, mid, static_cast<jlong>(req_id), static_cast<jint>(status), jres);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    env->DeleteLocalRef(jres);
+
+    jclass local_cls = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        if (state().coordinator_cls && state().on_cmd_result_mid) {
+            local_cls = static_cast<jclass>(env->NewLocalRef(state().coordinator_cls));
+            mid = state().on_cmd_result_mid;
+        }
+    }
+    if (local_cls && mid) {
+        jstring jres = env->NewStringUTF(json.c_str());
+        if (jres) {
+            env->CallStaticVoidMethod(local_cls, mid, static_cast<jlong>(req_id), static_cast<jint>(status), jres);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            env->DeleteLocalRef(jres);
+        }
+        env->DeleteLocalRef(local_cls);
+    }
     if (attached) vm->DetachCurrentThread();
 }
 
 void notify_java_host_ready(uint32_t lua_ver, uint64_t caps) {
-    auto& st = state();
-    JavaVM* vm = st.jvm;
-    jclass cls = st.coordinator_cls;
-    jmethodID mid = st.on_host_ready_mid;
-    if (!vm || !cls || !mid) return;
+    JavaVM* vm = nullptr;
+    jmethodID mid = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        vm = state().jvm;
+        mid = state().on_host_ready_mid;
+        if (!vm || !state().coordinator_cls || !mid) return;
+    }
 
     JNIEnv* env = nullptr;
     bool attached = false;
     if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
         attached = true;
     }
-    env->CallStaticVoidMethod(cls, mid, static_cast<jint>(2), static_cast<jint>(lua_ver), static_cast<jlong>(caps));
-    if (env->ExceptionCheck()) env->ExceptionClear();
+
+    jclass local_cls = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        if (state().coordinator_cls && state().on_host_ready_mid) {
+            local_cls = static_cast<jclass>(env->NewLocalRef(state().coordinator_cls));
+            mid = state().on_host_ready_mid;
+        }
+    }
+    if (local_cls && mid) {
+        env->CallStaticVoidMethod(local_cls, mid, static_cast<jint>(2), static_cast<jint>(lua_ver), static_cast<jlong>(caps));
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(local_cls);
+    }
     if (attached) vm->DetachCurrentThread();
 }
 
 void notify_java_host_detached() {
-    auto& st = state();
-    JavaVM* vm = st.jvm;
-    jclass cls = st.coordinator_cls;
-    jmethodID mid = st.on_host_detached_mid;
-    if (!vm || !cls || !mid) return;
+    JavaVM* vm = nullptr;
+    jmethodID mid = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        vm = state().jvm;
+        mid = state().on_host_detached_mid;
+        if (!vm || !state().coordinator_cls || !mid) return;
+    }
 
     JNIEnv* env = nullptr;
     bool attached = false;
     if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
         attached = true;
     }
-    env->CallStaticVoidMethod(cls, mid);
-    if (env->ExceptionCheck()) env->ExceptionClear();
+
+    jclass local_cls = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        if (state().coordinator_cls && state().on_host_detached_mid) {
+            local_cls = static_cast<jclass>(env->NewLocalRef(state().coordinator_cls));
+            mid = state().on_host_detached_mid;
+        }
+    }
+    if (local_cls && mid) {
+        env->CallStaticVoidMethod(local_cls, mid);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(local_cls);
+    }
     if (attached) vm->DetachCurrentThread();
 }
 #endif
@@ -302,10 +350,20 @@ ASA_EXPORT int32_t asa_bridge_register_module_caps(const char* module_id, uint64
 }
 
 ASA_EXPORT int32_t asa_bridge_load_native_module(const char* module_id, const char* so_name, const char* config_json) {
-    if (!module_id || !so_name) return ASA_ERR_INVALID_ARG;
+    if (!module_id || module_id[0] == '\0' || !so_name || so_name[0] == '\0') return ASA_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        for (const auto& existing : state().native_modules) {
+            if (existing.module_id == module_id && existing.so_name == so_name) {
+                host_api_report_error(nullptr, module_id, ASA_ERR_INVALID_ARG, "Duplicate native module load rejected");
+                return ASA_ERR_INVALID_ARG;
+            }
+        }
+    }
     void* handle = dlopen(so_name, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
-        host_api_report_error(nullptr, module_id, ASA_ERR_NOT_FOUND, dlerror());
+        const char* dlerr = dlerror();
+        host_api_report_error(nullptr, module_id, ASA_ERR_NOT_FOUND, dlerr ? dlerr : "dlopen failed");
         return ASA_ERR_NOT_FOUND;
     }
     auto entry_fn = reinterpret_cast<AsaNativeModuleEntryFn>(dlsym(handle, "asa_native_module_entry"));
@@ -318,6 +376,7 @@ ASA_EXPORT int32_t asa_bridge_load_native_module(const char* module_id, const ch
     if (!desc || desc->struct_size < sizeof(AsaNativeModuleDescriptor) ||
         desc->abi_version != ASA_NATIVE_ABI_VERSION || !desc->on_init) {
         dlclose(handle);
+        host_api_report_error(nullptr, module_id, ASA_ERR_INVALID_ARG, "Invalid AsaNativeModuleDescriptor or ABI mismatch");
         return ASA_ERR_INVALID_ARG;
     }
 
@@ -326,7 +385,7 @@ ASA_EXPORT int32_t asa_bridge_load_native_module(const char* module_id, const ch
     AsaHostCapabilities caps{};
     {
         std::lock_guard<std::mutex> lock(state().mu);
-        state().native_modules.push_back(LoadedNativeModule{module_id, cfg, handle, desc});
+        state().native_modules.push_back(LoadedNativeModule{module_id, so_name, cfg, handle, desc});
         host_already_ready = state().host_attached;
         if (host_already_ready) {
             caps.struct_size = sizeof(AsaHostCapabilities);
@@ -340,7 +399,19 @@ ASA_EXPORT int32_t asa_bridge_load_native_module(const char* module_id, const ch
 
     const int32_t rc = desc->on_init(&get_host_api_table(), module_id, cfg.c_str());
     if (rc != ASA_OK) {
-        host_api_report_error(nullptr, module_id, rc, "Native module on_init returned non-zero");
+        // Roll back registration and close handle so failed modules never receive ticks or leak resources
+        {
+            std::lock_guard<std::mutex> lock(state().mu);
+            auto& mods = state().native_modules;
+            for (auto it = mods.begin(); it != mods.end(); ++it) {
+                if (it->dl_handle == handle && it->module_id == module_id) {
+                    mods.erase(it);
+                    break;
+                }
+            }
+        }
+        dlclose(handle);
+        host_api_report_error(nullptr, module_id, rc, "Native module on_init returned non-zero (unloaded)");
         return rc;
     }
     if (host_already_ready && desc->on_host_ready) {
@@ -350,12 +421,21 @@ ASA_EXPORT int32_t asa_bridge_load_native_module(const char* module_id, const ch
 }
 
 ASA_EXPORT int32_t asa_bridge_load_lua_module_script(const char* module_id, const char* script_name, const char* source_utf8) {
-    if (!module_id || !script_name || !source_utf8) return ASA_ERR_INVALID_ARG;
-    std::lock_guard<std::mutex> lock(state().mu);
-    state().pending_lua_scripts.push_back(PendingLuaScript{module_id, script_name, source_utf8});
-    if (state().host_attached && state().executor.load_script) {
-        return state().executor.load_script(
-            state().executor.host_user_data,
+    if (!module_id || module_id[0] == '\0' || !script_name || script_name[0] == '\0' || !source_utf8) {
+        return ASA_ERR_INVALID_ARG;
+    }
+    AsaLuaHostExecutor exec_copy{};
+    bool attached = false;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        state().pending_lua_scripts.push_back(PendingLuaScript{module_id, script_name, source_utf8});
+        attached = state().host_attached;
+        if (attached) exec_copy = state().executor;
+    }
+    // Invoke load_script OUTSIDE state().mu to avoid deadlock if script calls back into bridge API
+    if (attached && exec_copy.load_script) {
+        return exec_copy.load_script(
+            exec_copy.host_user_data,
             module_id,
             script_name,
             source_utf8
@@ -506,23 +586,51 @@ ASA_EXPORT void asa_bridge_shutdown_all(void) {
 
 #ifdef __ANDROID__
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+    if (!vm) return JNI_ERR;
+    std::lock_guard<std::mutex> lock(state().mu);
     state().jvm = vm;
     return JNI_VERSION_1_6;
 }
 
 JNIEXPORT void JNICALL
 Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeBindCoordinator(JNIEnv* env, jclass, jclass coordCls) {
+    if (!env || !coordCls) return;
+    jmethodID cmd_mid = env->GetStaticMethodID(coordCls, "onNativeCommandResult", "(JILjava/lang/String;)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ASA_ALOG(ANDROID_LOG_ERROR, "AsaBridge_Native", "Missing AsaRuntimeCoordinator.onNativeCommandResult");
+        cmd_mid = nullptr;
+    }
+    jmethodID ready_mid = env->GetStaticMethodID(coordCls, "onNativeHostReady", "(IIJ)V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ASA_ALOG(ANDROID_LOG_ERROR, "AsaBridge_Native", "Missing AsaRuntimeCoordinator.onNativeHostReady");
+        ready_mid = nullptr;
+    }
+    jmethodID detach_mid = env->GetStaticMethodID(coordCls, "onNativeHostDetached", "()V");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ASA_ALOG(ANDROID_LOG_ERROR, "AsaBridge_Native", "Missing AsaRuntimeCoordinator.onNativeHostDetached");
+        detach_mid = nullptr;
+    }
+    jclass global_ref = static_cast<jclass>(env->NewGlobalRef(coordCls));
+    if (!global_ref) {
+        ASA_ALOG(ANDROID_LOG_ERROR, "AsaBridge_Native", "NewGlobalRef failed for coordinator class");
+        return;
+    }
     std::lock_guard<std::mutex> lock(state().mu);
     if (state().coordinator_cls) env->DeleteGlobalRef(state().coordinator_cls);
-    state().coordinator_cls = static_cast<jclass>(env->NewGlobalRef(coordCls));
-    state().on_cmd_result_mid = env->GetStaticMethodID(coordCls, "onNativeCommandResult", "(JILjava/lang/String;)V");
-    state().on_host_ready_mid = env->GetStaticMethodID(coordCls, "onNativeHostReady", "(IIJ)V");
-    state().on_host_detached_mid = env->GetStaticMethodID(coordCls, "onNativeHostDetached", "()V");
+    state().coordinator_cls = global_ref;
+    state().on_cmd_result_mid = cmd_mid;
+    state().on_host_ready_mid = ready_mid;
+    state().on_host_detached_mid = detach_mid;
 }
 
 JNIEXPORT jint JNICALL
 Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeRegisterModuleCaps(JNIEnv* env, jclass, jstring jMod, jlong caps) {
+    if (!env || !jMod) return ASA_ERR_INVALID_ARG;
     const char* mod = env->GetStringUTFChars(jMod, nullptr);
+    if (!mod) return ASA_ERR_INVALID_ARG;
     int32_t rc = asa_bridge_register_module_caps(mod, static_cast<uint64_t>(caps));
     env->ReleaseStringUTFChars(jMod, mod);
     return rc;
@@ -530,9 +638,20 @@ Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeRegisterModuleCaps(JNIEnv
 
 JNIEXPORT jint JNICALL
 Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeLoadModuleSo(JNIEnv* env, jclass, jstring jMod, jstring jSo, jstring jCfg) {
+    if (!env || !jMod || !jSo) return ASA_ERR_INVALID_ARG;
     const char* mod = env->GetStringUTFChars(jMod, nullptr);
+    if (!mod) return ASA_ERR_INVALID_ARG;
     const char* so = env->GetStringUTFChars(jSo, nullptr);
+    if (!so) {
+        env->ReleaseStringUTFChars(jMod, mod);
+        return ASA_ERR_INVALID_ARG;
+    }
     const char* cfg = jCfg ? env->GetStringUTFChars(jCfg, nullptr) : "{}";
+    if (!cfg) {
+        env->ReleaseStringUTFChars(jMod, mod);
+        env->ReleaseStringUTFChars(jSo, so);
+        return ASA_ERR_INVALID_ARG;
+    }
     int32_t rc = asa_bridge_load_native_module(mod, so, cfg);
     env->ReleaseStringUTFChars(jMod, mod);
     env->ReleaseStringUTFChars(jSo, so);
@@ -542,9 +661,20 @@ Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeLoadModuleSo(JNIEnv* env,
 
 JNIEXPORT jint JNICALL
 Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeLoadLuaScript(JNIEnv* env, jclass, jstring jMod, jstring jName, jstring jSrc) {
+    if (!env || !jMod || !jName || !jSrc) return ASA_ERR_INVALID_ARG;
     const char* mod = env->GetStringUTFChars(jMod, nullptr);
+    if (!mod) return ASA_ERR_INVALID_ARG;
     const char* name = env->GetStringUTFChars(jName, nullptr);
+    if (!name) {
+        env->ReleaseStringUTFChars(jMod, mod);
+        return ASA_ERR_INVALID_ARG;
+    }
     const char* src = env->GetStringUTFChars(jSrc, nullptr);
+    if (!src) {
+        env->ReleaseStringUTFChars(jMod, mod);
+        env->ReleaseStringUTFChars(jName, name);
+        return ASA_ERR_INVALID_ARG;
+    }
     int32_t rc = asa_bridge_load_lua_module_script(mod, name, src);
     env->ReleaseStringUTFChars(jMod, mod);
     env->ReleaseStringUTFChars(jName, name);
@@ -554,9 +684,20 @@ Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeLoadLuaScript(JNIEnv* env
 
 JNIEXPORT jlong JNICALL
 Java_com_asaforge_bridge_runtime_AsaNativeBridge_nativeEnqueueCommand(JNIEnv* env, jclass, jstring jMod, jstring jCmd, jstring jPayload, jint timeoutMs) {
+    if (!env || !jMod || !jCmd) return static_cast<jlong>(ASA_ERR_INVALID_ARG);
     const char* mod = env->GetStringUTFChars(jMod, nullptr);
+    if (!mod) return static_cast<jlong>(ASA_ERR_INVALID_ARG);
     const char* cmd = env->GetStringUTFChars(jCmd, nullptr);
+    if (!cmd) {
+        env->ReleaseStringUTFChars(jMod, mod);
+        return static_cast<jlong>(ASA_ERR_INVALID_ARG);
+    }
     const char* payload = jPayload ? env->GetStringUTFChars(jPayload, nullptr) : "{}";
+    if (!payload) {
+        env->ReleaseStringUTFChars(jMod, mod);
+        env->ReleaseStringUTFChars(jCmd, cmd);
+        return static_cast<jlong>(ASA_ERR_INVALID_ARG);
+    }
     uint64_t req_id = 0;
     int32_t rc = asa_bridge_enqueue_command(mod, cmd, payload, static_cast<uint32_t>(timeoutMs), &req_id);
     env->ReleaseStringUTFChars(jMod, mod);

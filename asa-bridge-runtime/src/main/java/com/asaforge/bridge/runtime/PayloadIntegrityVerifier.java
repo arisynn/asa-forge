@@ -80,19 +80,46 @@ public final class PayloadIntegrityVerifier {
             );
         }
 
-        ZipFile apkZip = null;
+        ZipFile baseZip = null;
+        final java.util.Map<String, ZipFile> splitZips = new java.util.HashMap<>();
         try {
-            String srcDir = app.getApplicationInfo() != null ? app.getApplicationInfo().sourceDir : null;
+            android.content.pm.ApplicationInfo ai = app.getApplicationInfo();
+            String srcDir = ai != null ? ai.sourceDir : null;
             if (srcDir != null && !srcDir.isEmpty()) {
                 File f = new File(srcDir);
                 if (f.isFile() && f.canRead()) {
-                    apkZip = new ZipFile(f);
+                    baseZip = new ZipFile(f);
                 }
             }
-            final ZipFile finalZip = apkZip;
+            if (ai != null && ai.splitSourceDirs != null) {
+                for (String splitPath : ai.splitSourceDirs) {
+                    if (splitPath == null || splitPath.isEmpty()) continue;
+                    File sf = new File(splitPath);
+                    if (sf.isFile() && sf.canRead()) {
+                        ZipFile sz = new ZipFile(sf);
+                        splitZips.put(sf.getName().toLowerCase(Locale.US), sz);
+                    }
+                }
+            }
+            final ZipFile finalBaseZip = baseZip;
             return verifyManifestJson(manifestJson, new EntryStreamProvider() {
                 @Override
                 public InputStream openEntry(String apkEntryPath) throws Exception {
+                    int colonIdx = apkEntryPath.indexOf(':');
+                    if (colonIdx > 0) {
+                        String splitName = apkEntryPath.substring(0, colonIdx).toLowerCase(Locale.US);
+                        String innerPath = apkEntryPath.substring(colonIdx + 1);
+                        ZipFile targetZip = ("base.apk".equals(splitName))
+                            ? finalBaseZip
+                            : splitZips.get(splitName);
+                        if (targetZip != null) {
+                            ZipEntry ze = targetZip.getEntry(innerPath);
+                            if (ze != null) {
+                                return targetZip.getInputStream(ze);
+                            }
+                        }
+                        return null;
+                    }
                     if (apkEntryPath.startsWith("assets/")) {
                         String rel = apkEntryPath.substring("assets/".length());
                         try {
@@ -101,10 +128,10 @@ public final class PayloadIntegrityVerifier {
                             // Fall through to ZipFile if available
                         }
                     }
-                    if (finalZip != null) {
-                        ZipEntry ze = finalZip.getEntry(apkEntryPath);
+                    if (finalBaseZip != null) {
+                        ZipEntry ze = finalBaseZip.getEntry(apkEntryPath);
                         if (ze != null) {
-                            return finalZip.getInputStream(ze);
+                            return finalBaseZip.getInputStream(ze);
                         }
                     }
                     return null;
@@ -114,11 +141,14 @@ public final class PayloadIntegrityVerifier {
             return new IntegrityCheckResult(
                 "ERROR", 0, 0,
                 Collections.<String>emptyList(), Collections.<String>emptyList(),
-                "Gagal verifikasi: " + t.getClass().getSimpleName()
+                "Gagal verifikasi: " + t.getClass().getSimpleName() + ": " + t.getMessage()
             );
         } finally {
-            if (apkZip != null) {
-                try { apkZip.close(); } catch (Throwable ignored) {}
+            if (baseZip != null) {
+                try { baseZip.close(); } catch (Throwable ignored) {}
+            }
+            for (ZipFile sz : splitZips.values()) {
+                try { sz.close(); } catch (Throwable ignored) {}
             }
         }
     }

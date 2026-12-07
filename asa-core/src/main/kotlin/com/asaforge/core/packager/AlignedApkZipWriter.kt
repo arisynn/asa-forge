@@ -22,6 +22,7 @@ import java.util.zip.ZipOutputStream
 class AlignedApkZipWriter(rawOut: OutputStream) : AutoCloseable {
     private val countingOut = CountingOutputStream(rawOut)
     private val zos = ZipOutputStream(countingOut)
+    private val writtenEntries = HashSet<String>()
 
     companion object {
         const val ALIGN_4B = 4
@@ -40,6 +41,9 @@ class AlignedApkZipWriter(rawOut: OutputStream) : AutoCloseable {
     }
 
     fun writeEntry(name: String, data: ByteArray, storeUncompressed: Boolean) {
+        if (!writtenEntries.add(name)) {
+            throw IllegalStateException("Duplicate APK ZIP entry prevented: '$name'")
+        }
         val entry = ZipEntry(name)
         entry.time = 0L
 
@@ -65,6 +69,10 @@ class AlignedApkZipWriter(rawOut: OutputStream) : AutoCloseable {
      */
     fun copyEntryStreaming(zip: ZipFile, srcEntry: ZipEntry) {
         val name = srcEntry.name
+        if (!writtenEntries.add(name)) {
+            // Defensively skip duplicate entry in malformed source APK rather than failing mid-stream
+            return
+        }
         val store = shouldStoreUncompressed(name, srcEntry.method)
         val outEntry = ZipEntry(name)
         outEntry.time = 0L

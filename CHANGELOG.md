@@ -2,6 +2,38 @@
 
 All notable changes to Asa Forge are documented in this file.
 
+## [2.2.4] — 2026-12-07 (`versionCode = 222`)
+
+### Security, Runtime Compatibility & Bug Fixes (Full Pipeline Audit)
+- **Deterministic Fail-Closed `AppComponentFactory` (`AsaBridgeComponentFactory`, `DelegateFactoryResolver`)**:
+  - Removed hardcoded `LEGACY_FALLBACK_DELEGATES` guessing and silent `catch (Throwable ignored)` swallowing.
+  - Added API 29–36 `instantiateClassLoader(ClassLoader, ApplicationInfo)` override to capture `ApplicationInfo.sourceDir` early and delegate custom ClassLoader creation cleanly.
+  - Replaced regex JSON parsing with `org.json.JSONObject` validation and deterministic two-step lookup (`CONFIG_CLASSPATH_RESOURCE` → `CONFIG_APK_ZIP`).
+  - Enforced fail-closed errors (`IllegalStateException` + full stack trace logging) on malformed `runtime-config.json`, self/indirect recursion, or missing/invalid declared `delegateFactory`.
+- **9-Stage Structured Startup Diagnostics (`RuntimeStartupDiagnostics`, `AsaRuntimeCoordinator`, `RuntimeDiagnosticsStore`)**:
+  - Emits ordered startup telemetry: `BOOTSTRAP_START` → `CONFIG_VALIDATED` → `FACTORY_RESOLVED` → `APPLICATION_CREATED` → `CONTEXT_READY` → `NATIVE_BRIDGE_LOADED` → `MODULE_INITIALIZED` → `ACTIVITY_CREATED` → `STARTUP_COMPLETE`.
+  - Records last completed stage, failure stage, exception type, message, and stack trace into logcat (`AsaBridge_Startup`) and `runtime-diagnostics.json` (always persisted even on fatal config errors).
+  - Fixed `dispatchActivityDestroyed()` prematurely clearing Safe-Mode crash counters on early crash-destroy.
+  - Made `AsaRuntimeCoordinator` main `Handler` lazy-safe and added explicit error capture in `AsaNativeBridge`.
+- **Split APK Runtime Integrity Fix (`PayloadIntegrityVerifier`)**:
+  - Fixed `PayloadIntegrityVerifier.verifyApplication(Application)` to open `ApplicationInfo.splitSourceDirs` in addition to `sourceDir`, resolving `INTEGRITY_MISMATCH` false positives on multi-split APKs with split-targeted payload hashes.
+- **Native C++17 / JNI Hardening (`asa_bridge_core.cpp`)**:
+  - Added null-pointer & OOM guards across all JNI entrypoints (`nativeBindCoordinator`, `nativeRegisterModuleCaps`, `nativeLoadModuleSo`, `nativeLoadLuaScript`, `nativeEnqueueCommand`) plus `ExceptionCheck()` hygiene in `nativeBindCoordinator`.
+  - Fixed thread-safety race in `notify_java_*` by taking `NewLocalRef` under mutex.
+  - Fixed resource & registry leak when a native module's `on_init()` returns non-zero (now unregisters and calls `dlclose`).
+  - Fixed mutex deadlock when `asa_bridge_load_lua_module_script()` invokes a re-entrant `load_script` callback.
+  - Rejected duplicate `(module_id, so_name)` native module loads.
+- **AXML, Multidex, ELF `DT_NEEDED`, ZIP & Launcher Hardening**:
+  - Normalized shorthand relative `android:appComponentFactory` (e.g. `.MyFactory`) against `packageName` in `AxmlManifestEditor` & `MultiModulePackager`, and fixed `TYPE_STRING` check before indexing `pool.strings`.
+  - Added `Elf16KbValidator.extractDtNeeded()` in `asa-guard` and unbundled `libc++_shared.so` rejection in `PrePackagingValidator`.
+  - Added contiguous `classes*.dex` multidex gap validation and duplicate DEX class definition detection in `PrePackagingValidator`.
+  - Added duplicate ZIP entry protection in `AlignedApkZipWriter` and uniform signer certificate consistency + post-repack manifest verification in `MultiModulePackager`.
+  - Fixed `MainActivity` to inject `libasa_bridge_native.so` only when Lua/Native C-ABI is actually required (avoiding unnecessary `.so` injection into pure-JVM apps).
+- **CI, Tests & Audit Report**:
+  - Added `AsaBridgeComponentFactoryRobolectricTest`, expanded C++ ASan/UBSan tests, ELF `DT_NEEDED` tests, and `AsaCorePipelineTest` regressions.
+  - Added ELF 16 KB + `DT_NEEDED` audit, runtime DEX + native bridge artifact upload, and 9-stage startup logcat verification in `.github/workflows/build-asa-forge.yml`.
+  - Published [docs/V2.2.4_RUNTIME_AUDIT_AND_ROOT_CAUSE_REPORT.md](docs/V2.2.4_RUNTIME_AUDIT_AND_ROOT_CAUSE_REPORT.md).
+
 ## [2.2.3] — 2026-12-07 (`versionCode = 221`)
 
 ### Added

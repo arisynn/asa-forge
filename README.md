@@ -2,12 +2,16 @@
   <img src="assets/branding/asa_forge_readme_banner.svg" alt="Asa Forge — Beyond the original." width="100%" />
 </p>
 
-# Asa Forge (`v2.2.3`)
+# Asa Forge (`v2.2.4`)
 
 > **Beyond the original.**  
 > Modular Android 16 ARM64 (`.afmod` / `.aftarget`) application platform — non-root, local-first, zero launcher rebuild.
 
 ---
+
+## What's New in v2.2.4
+
+- **Full Runtime Compatibility, Bootstrap & Native Bridge Hardening**: Deterministic fail-closed `AppComponentFactory` (`instantiateClassLoader` API 29–36 + `CONFIG_APK_ZIP` fallback, zero silent guessing), 9-stage startup diagnostics (`BOOTSTRAP_START` → `STARTUP_COMPLETE`), multi-split `PayloadIntegrityVerifier`, JNI null-safety & deadlock fixes, shorthand relative factory normalization, contiguous multidex & duplicate DEX class validation, and ELF `DT_NEEDED` audits. See [V2.2.4 Runtime Audit & Root Cause Report](docs/V2.2.4_RUNTIME_AUDIT_AND_ROOT_CAUSE_REPORT.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## What's New in v2.2.3
 
@@ -93,6 +97,7 @@ See [NOTICE](NOTICE) for third-party dependency notices and [SECURITY.md](SECURI
 ## Documentation
 
 - [Changelog](CHANGELOG.md)
+- [v2.2.4 Runtime Audit & Root Cause Report](docs/V2.2.4_RUNTIME_AUDIT_AND_ROOT_CAUSE_REPORT.md)
 - [Guide: Authoring `.aftarget` & `.afmod`](docs/AFMOD_AFTARGET_AUTHORING_GUIDE.md)
 - [AI Agent Skill: `asa-forge-mod-author`](skills/asa-forge-mod-author/SKILL.md)
 - [v2.0.0 Test & Benchmark Report](docs/V2_TEST_AND_BENCHMARK_REPORT.md)

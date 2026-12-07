@@ -873,4 +873,134 @@ class AsaCorePipelineTest {
         }
         assertEquals(goodBaseShaBeforeFailure, ApkInspector.sha256Hex(File(outDir, "signed/base.apk")))
     }
+
+    @Test
+    fun normalizesRelativeFactoryRejectsDexGapDuplicateDexClassAndDuplicateZipEntry() {
+        val workDir = tempFolder.newFolder("v224_regressions")
+        val baseApk = File(workDir, "base.apk")
+        // 1. Host declares shorthand relative android:appComponentFactory=".RelativeHostFactory"
+        val relAxml = buildSyntheticAxml(
+            packageName = "com.asaforge.sandbox.basic",
+            versionName = "1.0.0",
+            versionCode = 1,
+            factoryName = ".RelativeHostFactory"
+        )
+        AlignedApkZipWriter(baseApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", relAxml, storeUncompressed = false)
+            w.writeEntry("classes.dex", "dex\n035\u0000HOST".toByteArray(), storeUncompressed = true)
+            w.writeEntry("resources.arsc", ByteArray(64) { 0x11 }, storeUncompressed = true)
+            // Duplicate writeEntry MUST be rejected cleanly by AlignedApkZipWriter
+            try {
+                w.writeEntry("classes.dex", "dex\n035\u0000DUP".toByteArray(), storeUncompressed = true)
+                fail("Expected IllegalStateException on duplicate ZIP entry")
+            } catch (expected: IllegalStateException) {
+                assertTrue(expected.message!!.contains("Duplicate APK ZIP entry"))
+            }
+        }
+
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(baseApk))
+        val signer = SigningManager(File(workDir, "ks.p12"))
+
+        val normalMod = AsaModulePayload(
+            moduleId = "com.asaforge.mod.rel_test",
+            name = "Relative Factory Test",
+            version = "1.0.0",
+            versionCode = 100,
+            targetPackage = "com.asaforge.sandbox.basic",
+            compatibleVersionCodes = listOf(1L),
+            supportedAbis = listOf("arm64-v8a"),
+            entryClassName = "com.example.RelMod",
+            dexBytes = "dex\n035\u0000MOD_REL".toByteArray()
+        )
+        val okRes = MultiModulePackager.patchAndSignMultiModule(
+            cleanBaselineSplitSet = splitSet,
+            bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+            modules = listOf(normalMod),
+            outputDir = File(workDir, "out_rel"),
+            signingManager = signer,
+            enforcePublisherTrust = false
+        )
+        assertEquals("com.asaforge.sandbox.basic.RelativeHostFactory", okRes.originalFactory)
+        java.util.zip.ZipFile(okRes.signedSplitSet.baseApk).use { z ->
+            val rtJson = z.getInputStream(z.getEntry(ApkInspector.RUNTIME_CONFIG_ASSET)).use {
+                String(it.readBytes(), StandardCharsets.UTF_8)
+            }
+            assertTrue(
+                "runtime-config.json must store fully-qualified delegateFactory",
+                rtJson.contains("\"delegateFactory\": \"com.asaforge.sandbox.basic.RelativeHostFactory\"")
+            )
+        }
+
+        // 2. Non-contiguous multidex gap (classes3.dex added while classes2.dex missing) MUST fail!
+        val gapMod = normalMod.copy(
+            addEntries = listOf(
+                ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", "classes3.dex", "dex\n035\u0000GAP".toByteArray())
+            )
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(gapMod),
+                outputDir = File(workDir, "out_gap"),
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected ApkEntryMutationException on non-contiguous classes*.dex numbering")
+        } catch (expected: ApkEntryMutationException) {
+            assertTrue(expected.message!!.contains("Non-contiguous multidex"))
+        }
+
+        // 3. Duplicate class descriptor across two real-header DEX payloads MUST fail!
+        val dexWithDupClass = buildMinimalRealDexWithSingleClass("Lcom/example/DuplicateClass;")
+        val modA = normalMod.copy(moduleId = "com.asaforge.mod.dup_a", dexBytes = dexWithDupClass)
+        val modB = normalMod.copy(moduleId = "com.asaforge.mod.dup_b", dexBytes = dexWithDupClass)
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(modA, modB),
+                outputDir = File(workDir, "out_dup_cls"),
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected PackagingCompatibilityException on duplicate DEX class across modules")
+        } catch (expected: PackagingCompatibilityException) {
+            assertTrue(expected.message!!.contains("Duplicate DEX class definition"))
+        }
+    }
+
+    private fun buildMinimalRealDexWithSingleClass(descriptor: String): ByteArray {
+        val descUtf8 = descriptor.toByteArray(StandardCharsets.UTF_8)
+        val totalSize = 256
+        val bytes = ByteArray(totalSize)
+        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        // Header magic: "dex\n035\0"
+        System.arraycopy("dex\n035\u0000".toByteArray(StandardCharsets.US_ASCII), 0, bytes, 0, 8)
+        b.putInt(32, totalSize) // file_size
+        b.putInt(36, 112)       // header_size
+        b.putInt(40, 0x12345678) // endian_tag
+        // string_ids: 1 entry at offset 112
+        b.putInt(56, 1)
+        b.putInt(60, 112)
+        // type_ids: 1 entry at offset 120
+        b.putInt(64, 1)
+        b.putInt(68, 120)
+        // class_defs: 1 entry (32 bytes) at offset 128
+        b.putInt(96, 1)
+        b.putInt(100, 128)
+
+        // string_id[0] -> string_data at offset 192
+        b.putInt(112, 192)
+        // type_id[0] -> string_id 0
+        b.putInt(120, 0)
+        // class_def[0].class_idx = type_id 0
+        b.putInt(128, 0)
+
+        // string_data at 192: ULEB128 utf16_size (<128) + UTF-8 bytes + NUL
+        bytes[192] = descUtf8.size.toByte()
+        System.arraycopy(descUtf8, 0, bytes, 193, descUtf8.size)
+        bytes[193 + descUtf8.size] = 0
+        return bytes
+    }
 }

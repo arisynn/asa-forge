@@ -24,6 +24,22 @@ object AxmlManifestEditor {
         val newFactory: String
     )
 
+    /**
+     * Resolves Android manifest shorthand class names (e.g. ".MyFactory" or "MyFactory")
+     * against the application's manifest packageName into fully qualified class names.
+     */
+    fun normalizeComponentClassName(rawClassName: String?, packageName: String): String {
+        val trimmed = rawClassName?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith(".")) {
+            return if (packageName.isNotBlank()) packageName + trimmed else trimmed
+        }
+        if (!trimmed.contains('.')) {
+            return if (packageName.isNotBlank()) "$packageName.$trimmed" else trimmed
+        }
+        return trimmed
+    }
+
     fun replaceAppComponentFactory(axmlBytes: ByteArray, newFactoryClassName: String): EditResult {
         require(newFactoryClassName.isNotBlank()) { "newFactoryClassName must not be blank." }
 
@@ -92,10 +108,16 @@ object AxmlManifestEditor {
                                     attrName == "appComponentFactory"
                                 ) {
                                     targetAttrFileOffset = attrOff
+                                    val dataType = axmlBytes[attrOff + 15].toInt() and 0xFF
                                     val dataVal = AxmlManifestParser.readI32(axmlBytes, attrOff + 16)
                                     val rawVal = AxmlManifestParser.readI32(axmlBytes, attrOff + 8)
-                                    previousFactory = pool.strings.getOrNull(dataVal)
-                                        ?: pool.strings.getOrNull(rawVal)
+                                    previousFactory = when {
+                                        dataType == AxmlManifestParser.TYPE_STRING && dataVal in pool.strings.indices ->
+                                            pool.strings[dataVal]
+                                        rawVal in pool.strings.indices ->
+                                            pool.strings[rawVal]
+                                        else -> null
+                                    }
                                     break
                                 }
                             }
@@ -157,8 +179,20 @@ object AxmlManifestEditor {
         }
 
         val updatedStrings = pool.strings.toMutableList()
-        val attrNameIdx = updatedStrings.size
-        updatedStrings.add("appComponentFactory")
+        val existingAttrIdx = resIds.indexOfFirst { it == AxmlManifestParser.ATTR_APP_COMPONENT_FACTORY }
+        val attrNameIdx: Int
+        val newResMapChunk: ByteArray
+        if (existingAttrIdx >= 0 && existingAttrIdx in updatedStrings.indices) {
+            attrNameIdx = existingAttrIdx
+            newResMapChunk = buildResourceMapChunk(resIds)
+        } else {
+            attrNameIdx = updatedStrings.size
+            updatedStrings.add("appComponentFactory")
+            val expandedResIds = IntArray(attrNameIdx + 1)
+            System.arraycopy(resIds, 0, expandedResIds, 0, minOf(resIds.size, expandedResIds.size))
+            expandedResIds[attrNameIdx] = AxmlManifestParser.ATTR_APP_COMPONENT_FACTORY
+            newResMapChunk = buildResourceMapChunk(expandedResIds)
+        }
         val newValueIdx = updatedStrings.size
         updatedStrings.add(newFactoryClassName)
 
@@ -170,13 +204,6 @@ object AxmlManifestEditor {
             styleOffsets = pool.styleOffsets,
             stylesRawBytes = pool.stylesRawBytes
         )
-
-        // Extend RES_XML_RESOURCE_MAP_TYPE to bind attrNameIdx -> ATTR_APP_COMPONENT_FACTORY (0x0101057a)
-        // Zero-entries between old resIds.size and attrNameIdx signify non-resource strings per AOSP ResXMLTree.
-        val expandedResIds = IntArray(attrNameIdx + 1)
-        System.arraycopy(resIds, 0, expandedResIds, 0, minOf(resIds.size, expandedResIds.size))
-        expandedResIds[attrNameIdx] = AxmlManifestParser.ATTR_APP_COMPONENT_FACTORY
-        val newResMapChunk = buildResourceMapChunk(expandedResIds)
 
         // Expand <application> start-element chunk by inserting a 20-byte ResXMLTree_attribute in resId order
         val attrStart = AxmlManifestParser.readU16(axmlBytes, appElemPos + 24)

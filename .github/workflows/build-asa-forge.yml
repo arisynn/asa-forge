@@ -438,7 +438,17 @@ jobs:
           print("V223_REAL_SANDBOX_ENTRY_OPS_E2E=PASS")
           PY
 
-          # Security Audit on Asa Forge Launcher
+          # Security Audit on Asa Forge Launcher & Native Bridge ELF DT_NEEDED / 16KB Audit
+          echo "=== Native Bridge ELF 16 KB & DT_NEEDED Dependency Audit ==="
+          readelf -l -d "${ROOT}/build/ci_afmod/raw/libasa_bridge_native.so" | tee "${ROOT}/build/ci_reports/native_bridge_elf_audit.txt"
+          if readelf -d "${ROOT}/build/ci_afmod/raw/libasa_bridge_native.so" | grep -q "libc++_shared.so"; then
+            echo "ERROR: libasa_bridge_native.so must link static STL (found libc++_shared.so in DT_NEEDED)!"
+            exit 1
+          fi
+          if ! readelf -l "${ROOT}/build/ci_afmod/raw/libasa_bridge_native.so" | grep -qE "0x4000|0x10000"; then
+            echo "ERROR: libasa_bridge_native.so PT_LOAD missing 16 KB alignment!"
+            exit 1
+          fi
           if "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump permissions "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | grep -qE "android.permission.INTERNET|android.permission.QUERY_ALL_PACKAGES"; then
             echo "ERROR: Prohibited INTERNET or QUERY_ALL_PACKAGES permission detected!"
             exit 1
@@ -482,6 +492,8 @@ jobs:
           name: asa-forge-v2.0.0-artifacts
           path: |
             asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
+            build/ci_afmod/raw/bridge.dex
+            build/ci_afmod/raw/libasa_bridge_native.so
             targets/sandbox-basic/build/outputs/apk/debug/sandbox-basic-debug.apk
             targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk
             external-demo/offline-notes/build/outputs/apk/debug/offline-notes-debug.apk
@@ -491,9 +503,11 @@ jobs:
             build/ci_split/sandbox-split-unpatched.apks
             build/ci_afmod/out_lua/signed/base.apk
             build/ci_afmod/out_external/signed/base.apk
+            build/ci_afmod/out_v223_ops/signed/base.apk
             build/ci_afmod/dist/*.afmod
             build/ci_afmod/dist/*.aftarget
             build/ci_reports/V2_CI_REPORT.md
+            build/ci_reports/native_bridge_elf_audit.txt
             asa-guard/build/test-results/test/*.xml
             asa-module/build/test-results/test/*.xml
             asa-core/build/test-results/test/*.xml
@@ -577,13 +591,23 @@ jobs:
           grep -q "Accessible Mode" notes_ui.xml
           grep -q "AF" notes_ui.xml
 
+          echo "=== Verifying 9-Stage AsaBridge Startup Diagnostics in Emulator Logcat (x86_64 API 34) ==="
+          adb logcat -d -s AsaBridge_Startup:I AsaBridge_Startup:E AsaBridge_Factory:I AsaBridge_Factory:E AsaBridge_Runtime:I AsaBridge_Runtime:E | tee startup_diagnostics_logcat.txt
+          grep -q "BOOTSTRAP_START" startup_diagnostics_logcat.txt
+          grep -q "FACTORY_RESOLVED" startup_diagnostics_logcat.txt
+          grep -q "APPLICATION_CREATED" startup_diagnostics_logcat.txt
+          grep -q "CONTEXT_READY" startup_diagnostics_logcat.txt
+          grep -q "MODULE_INITIALIZED" startup_diagnostics_logcat.txt
+          grep -q "ACTIVITY_CREATED" startup_diagnostics_logcat.txt
+          grep -q "STARTUP_COMPLETE" startup_diagnostics_logcat.txt
+
           if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
             echo "ERROR: Fatal crash detected in emulator logcat!"
             adb logcat -d -s AndroidRuntime:E
             exit 1
           fi
 
-          echo "EMULATOR_UI_VERIFY_OK api=34 production_library=PASS import_apk_btn=PASS hidden_sandboxes=PASS nav_tabs_4=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
+          echo "EMULATOR_UI_VERIFY_OK arch=x86_64_emulator_not_arm64_hw api=34 production_library=PASS import_apk_btn=PASS hidden_sandboxes=PASS nav_tabs_4=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS startup_stages_9=PASS crashes=0" | tee emulator_verify_report.txt
           EOF
           chmod +x run_emulator_verify.sh
 
@@ -608,5 +632,6 @@ jobs:
           name: asa-forge-v2.0.0-emulator-report
           path: |
             emulator_verify_report.txt
+            startup_diagnostics_logcat.txt
             launcher_ui.xml
             notes_ui.xml

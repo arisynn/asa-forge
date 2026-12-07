@@ -75,8 +75,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.2.3"
-        private const val APP_VERSION_CODE = 221
+        private const val APP_VERSION = "2.2.4"
+        private const val APP_VERSION_CODE = 222
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -3058,7 +3058,11 @@ class MainActivity : Activity() {
                 }
 
                 val meta = targetMetaFor(pkg)
-                val needsNativeBridge = meta.supportsLuaHost || payloads.any { it.negotiatedApiVersion >= 2 }
+                val nativeBridgeCaps = setOf("LUA_54", "NATIVE_CABI", "NATIVE_BRIDGE")
+                val needsNativeBridge = meta.supportsLuaHost || payloads.any { mod ->
+                    mod.luaScripts.isNotEmpty() ||
+                        mod.requestedCapabilities.any { cap -> cap.uppercase() in nativeBridgeCaps }
+                }
                 val bridgeNativeLibs = if (needsNativeBridge) {
                     val bytes = assets.open("asaforge/libasa_bridge_native.so").use { it.readBytes() }
                     mapOf("libasa_bridge_native.so" to bytes)
