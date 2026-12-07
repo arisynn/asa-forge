@@ -2,30 +2,36 @@
   <img src="assets/branding/asa_forge_readme_banner.svg" alt="Asa Forge — Beyond the original." width="100%" />
 </p>
 
-# Asa Forge (`v1.0.0`)
+# Asa Forge (`v2.0.0`)
 
 > **Beyond the original.**  
-> Independent, offline-first, non-root modular Android 16 ARM64 (`.afmod`) application platform.
+> Modular Android 16 ARM64 (`.afmod` / `.aftarget`) application platform — non-root, local-first, zero launcher rebuild.
 
 ---
 
-## Highlights
+## What's New in v2.0.0
 
-- **100% Offline-First & Zero Backend**: Zero `INTERNET` permission in `com.asaforge.launcher`, zero cloud dependency, zero telemetry.
-- **Zero-Rebuild `.afmod` Modules**: Import cryptographically signed `.afmod` archives offline via Android Storage Access Framework (SAF) without ever rebuilding the launcher APK.
-- **Android 16 ARM64 Non-Root Native**:
-  - 16 KB ELF page alignment (`zipalign -P 16 4`, `max-page-size=16384`).
-  - Full **Base APK & True Multi-Split APK** support (verified with Google `bundletool` multi-split `.aab` bundles via atomic `PackageInstaller.Session`).
-  - Strict APK Signing Scheme **v2 + v3** via official Google `apksig`.
-- **Fail-Closed 4-Pillar Architecture**:
-  - **`asa-core`**: Streaming APK/split inspector, clean-baseline multi-module packager, 16 KB aligned ZIP writer, APK v2/v3 signer.
-  - **`asa-module`**: `.afmod` ZIP format parser/builder, Ed25519 signature verification, dependency resolver, offline multi-version registry, install history & same-signer APK rollback vault.
-  - **`asa-bridge-sdk` / `asa-bridge-runtime`**: Context-ready `AppComponentFactory` delegation & lifecycle coordinator for authorized sandbox targets.
-  - **`asa-guard`**: Strict duplicate-key-rejecting JSON parser, ZIP-bomb/path-traversal guards, 16 KB ELF validator, Ed25519 `PublisherTrustStore`, and orthogonal fail-closed `TargetAuthorizationPolicy`.
-- **Target Authorization Policy**:
-  - Publisher trust is strictly separated from target authorization.
-  - Self-owned authorized sandboxes (`com.asaforge.sandbox.basic`, `com.asaforge.sandbox.split`) are enabled for full patching.
-  - Unregistered third-party targets remain permanently **`READ_ONLY_INSPECT`** (fail-closed).
+- **Production Application Library**: Discovers installed apps and games with authentic app icons, live search, filter/sort, and direct import of uninstalled `.apk`, `.apks`, `.xapk`, and multi-split APK bundles.
+- **Built-In Generic APK Inspector (`.md` / `.txt` Export)**: Read-only analysis of Manifest, Engine/Stack, Split APK integrity, APK v1/v2/v3 signatures, native `.so` 16 KB ELF alignment, DEX readability (obfuscation check), app-owned classes (`Fields` & `Methods`), and `assets/` config/script breakdown — exportable to Markdown or Plain Text.
+- **Dynamic Target Registry (`.aftarget` / `.target.json`)**: Zero hardcoded third-party apps or games in core source code. Add new authorized targets dynamically with zero launcher rebuild.
+- **Dynamic AFMOD Matching & Verification**: Automatic module matching (`Active`, `Compatible`, `Update Available`, `Incompatible`, `Blocked`) with Ed25519 signature verification and API v1–v3 backward compatibility.
+- **AsaGuard 4-Axis Evaluator**: Clearly separates Policy, Authorization, Technical Compatibility, and non-blocking Static Indications.
+- **Safe Mode Recovery**: Crash-loop detection with per-module quarantine and interactive recovery (`Re-enable` / `Re-enable All`) while preserving app data and preferences.
+- **Automatic Day/Night Theme**: Follows Android system Light and Dark mode seamlessly across launcher UI, branding, splash animation, loading overlays, and system dialogs.
+- **Developer Mode**: Built-in test sandboxes, raw console logs, and diagnostics export stay hidden by default under `Settings -> Developer Mode`.
+
+---
+
+## Authoring `.aftarget` & `.afmod` (Humans & AI Agents)
+
+Want to add support for a new open-source or authorized Android app/game without rebuilding Asa Forge?
+
+- **Step-by-step Authoring Guide (Indonesian & Templates):** [docs/AFMOD_AFTARGET_AUTHORING_GUIDE.md](docs/AFMOD_AFTARGET_AUTHORING_GUIDE.md)
+- **AI Coding Agent Skill:** [skills/asa-forge-mod-author/SKILL.md](skills/asa-forge-mod-author/SKILL.md)
+- **Live Reference Examples:**
+  - Open-source 3-split game (libGDX): [`external-demo/shattered-pixel-dungeon.target.json`](external-demo/shattered-pixel-dungeon.target.json) + [`external-demo/mod-spd-toolkit/`](external-demo/mod-spd-toolkit/)
+  - Single-APK pure-JVM app: [`external-demo/offline-notes.target.json`](external-demo/offline-notes.target.json) + [`external-demo/mod-notes-accessibility/`](external-demo/mod-notes-accessibility/)
+  - Lua & Native C-ABI modules: [`sample-modules/`](sample-modules/)
 
 ---
 
@@ -33,16 +39,19 @@
 
 ```text
 asa-forge/
-├── asa-guard/              # Integrity, Ed25519 trust store, ELF 16 KB & target auth policy (MPL-2.0)
-├── asa-module/             # .afmod parser/builder, registry, deps, history & APK rollback vault (MPL-2.0)
-├── asa-core/               # APK/split inspector, clean-baseline packager, apksig v2/v3 signer, CLI (MPL-2.0)
-├── asa-bridge-sdk/         # Public AsaModuleEntry / AsaBridgeContext contract (Apache-2.0)
-├── asa-bridge-runtime/     # Context-ready AppComponentFactory runtime bridge (MPL-2.0)
-├── asa-launcher/           # Android 16 Obsidian + Electric Purple launcher UI (MPL-2.0)
-├── targets/                # Authorized self-owned sandbox test targets (Single & Multi-Split)
-├── sample-modules/         # External .afmod reference modules (native, overlay, zero-rebuild, split-probe)
+├── asa-guard/              # 4-axis AsaGuard evaluator, Ed25519 trust store, ELF 16 KB & ZIP guards (MPL-2.0)
+├── asa-module/             # .afmod v1/v2 parser/builder, dynamic matcher, registry, history & rollback vault (MPL-2.0)
+├── asa-core/               # Generic APK/split inspector (.md/.txt), clean-baseline packager, apksig v2/v3, CLI (MPL-2.0)
+├── asa-bridge-sdk/         # Public AsaModuleEntry / AsaBridgeContext contract API v1–v3 (Apache-2.0)
+├── asa-bridge-runtime/     # Context-ready AppComponentFactory runtime bridge & Safe Mode Recovery (MPL-2.0)
+├── asa-bridge-native/      # C++17 C-ABI & embedded Lua 5.4.7 host runtime (MPL-2.0)
+├── asa-launcher/           # Android 16 Material Day/Night Production Launcher (MPL-2.0)
+├── skills/                 # AI Agent skills (asa-forge-mod-author)
+├── external-demo/          # Zero-rebuild external .aftarget & .afmod reference implementations
+├── targets/                # Self-owned sandbox test targets (Single, Multi-Split, Lua/C++)
+├── sample-modules/         # Reference .afmod modules (native, overlay, Lua, zero-rebuild, split-probe)
 ├── assets/branding/        # Official Asa Forge vector branding assets (Separate Brand Rights)
-└── docs/                   # Architecture blueprint & hardware verification log
+└── docs/                   # Authoring guide, architecture specs & verification reports
 ```
 
 ---
@@ -58,15 +67,9 @@ asa-forge/
 
 ## Licensing
 
-Asa Forge uses a dual-tier open-source licensing model designed to protect core platform improvements while giving external module developers full freedom:
-
 | Component | License | Details |
 |---|---|---|
-| **AsaLauncher** (`asa-launcher/`) | **MPL-2.0** | [LICENSE](LICENSE) — file-level copyleft |
-| **AsaCore** (`asa-core/`) | **MPL-2.0** | [LICENSE](LICENSE) — file-level copyleft |
-| **AsaGuard** (`asa-guard/`) | **MPL-2.0** | [LICENSE](LICENSE) — file-level copyleft |
-| **AsaModule** (`asa-module/`) | **MPL-2.0** | [LICENSE](LICENSE) — file-level copyleft |
-| **AsaBridge Runtime** (`asa-bridge-runtime/`) | **MPL-2.0** | [LICENSE](LICENSE) — file-level copyleft |
+| **AsaLauncher / AsaCore / AsaGuard / AsaModule / AsaBridge Runtime & Native** | **MPL-2.0** | [LICENSE](LICENSE) — file-level copyleft |
 | **AsaBridge SDK** (`asa-bridge-sdk/`) | **Apache-2.0** | [asa-bridge-sdk/LICENSE](asa-bridge-sdk/LICENSE) — permissive with explicit patent grant |
 | **Independent `.afmod` Modules** | **Author's Choice** | Independent modules built against `asa-bridge-sdk` may use any open-source or proprietary license |
 | **Asa Forge Name & Logo** | **Separate Rights** | Reserved by Karisyono — see [TRADEMARKS.md](TRADEMARKS.md) |
@@ -77,12 +80,13 @@ See [NOTICE](NOTICE) for third-party dependency notices and [SECURITY.md](SECURI
 
 ## Author & Maintainer
 
-- **Developer**: Karisyono
-- **Email**: `arisyn@outlook.co.id`
+- **Developer**: Karisyono (`arisyn@outlook.co.id`)
 
 ## Documentation
 
-- [Architecture & Specification (`docs/ASA_FORGE_PLAN.md`)](docs/ASA_FORGE_PLAN.md)
-- [Hardware Verification Log (`docs/ASA_FORGE_PROGRESS.md`)](docs/ASA_FORGE_PROGRESS.md)
-- [Trademark & Brand Policy (`TRADEMARKS.md`)](TRADEMARKS.md)
-- [Security Policy (`SECURITY.md`)](SECURITY.md)
+- [Guide: Authoring `.aftarget` & `.afmod`](docs/AFMOD_AFTARGET_AUTHORING_GUIDE.md)
+- [AI Agent Skill: `asa-forge-mod-author`](skills/asa-forge-mod-author/SKILL.md)
+- [v2.0.0 Test & Benchmark Report](docs/V2_TEST_AND_BENCHMARK_REPORT.md)
+- [Architecture & Specification](docs/ASA_FORGE_PLAN.md)
+- [Trademark & Brand Policy](TRADEMARKS.md)
+- [Security Policy](SECURITY.md)
