@@ -23,18 +23,23 @@ data class TargetProfile(
 
 class TargetAuthorizationException(
     message: String,
-    val status: TargetStatus = TargetStatus.AUTHORIZATION_REQUIRED
+    val status: TargetStatus = TargetStatus.AUTHORIZATION_REQUIRED,
+    val policyDecision: PolicyDecision = PolicyDecision.DENY_AUTHORIZATION
 ) : SecurityException(message)
 
 /**
  * Backward-compatible Policy Facade over the general-purpose Dynamic Target Registry
  * (TargetRegistryStore + TargetEligibilityEvaluator).
  *
+ * Strictly zero hardcoded third-party package rules: every non-built-in application is
+ * evaluated uniformly via TargetRegistryStore + TargetEligibilityEvaluator.
  * Strictly orthogonal to Publisher Trust: even a TRUSTED_BUILTIN Ed25519 key cannot bypass
- * target authorization, verified integrity barriers, or prohibited modification scopes.
+ * target authorization, verified technical barriers, or prohibited modification scopes.
  */
 object TargetAuthorizationPolicy {
+    @Deprecated("Reference constant only; no hardcoded policy rules apply to this package.")
     const val WILD_DARKNESS_PACKAGE = "com.ctugames.km2"
+
     const val SANDBOX_BASIC_PACKAGE = "com.asaforge.sandbox.basic"
     const val SANDBOX_SPLIT_PACKAGE = "com.asaforge.sandbox.split"
     const val SANDBOX_LUA_PACKAGE = "com.asaforge.sandbox.lua"
@@ -42,32 +47,17 @@ object TargetAuthorizationPolicy {
 
     private val defaultRegistry = TargetRegistryStore(storeDir = null, includeBuiltins = true)
 
-    val BUILTIN_PROFILES: List<TargetProfile> = buildList {
-        for (d in TargetRegistryStore.BUILTIN_DESCRIPTORS) {
-            add(descriptorToProfile(d))
-        }
-        add(
-            TargetProfile(
-                packageName = WILD_DARKNESS_PACKAGE,
-                displayName = "The Wild Darkness",
-                shortName = "The Wild Darkness",
-                kindLabel = "Read-Only",
-                isMultiSplit = true,
-                supportsLuaHost = false,
-                showInLauncherSwitcher = false,
-                mode = PolicyMode.READ_ONLY_INSPECT,
-                description = "Third-party title with verified runtime integrity barriers and no explicit host contract (read-only inspection)."
-            )
-        )
-    }
+    val BUILTIN_PROFILES: List<TargetProfile> =
+        TargetRegistryStore.BUILTIN_DESCRIPTORS.map { descriptorToProfile(it) }
 
     private val profileByPackage: Map<String, TargetProfile> =
         BUILTIN_PROFILES.associateBy { it.packageName }
 
     fun descriptorToProfile(d: TargetDescriptor): TargetProfile {
-        val authorized = d.authorizationBasis != AuthorizationBasis.UNVERIFIED_THIRD_PARTY &&
-            d.verifiedBarriers.none { it.confidence == SignalConfidence.VERIFIED_BARRIER } &&
-            d.hostContract != HostContractType.NONE
+        val eval = TargetEligibilityEvaluator.evaluate(
+            packageName = d.packageName,
+            descriptor = d
+        )
         return TargetProfile(
             packageName = d.packageName,
             displayName = d.displayName,
@@ -76,7 +66,7 @@ object TargetAuthorizationPolicy {
             isMultiSplit = d.isMultiSplit,
             supportsLuaHost = d.supportsLuaHost,
             showInLauncherSwitcher = d.showInLauncherSwitcher,
-            mode = if (authorized) PolicyMode.AUTHORIZED_SANDBOX else PolicyMode.READ_ONLY_INSPECT,
+            mode = if (eval.canPatch) PolicyMode.AUTHORIZED_SANDBOX else PolicyMode.READ_ONLY_INSPECT,
             description = d.description
         )
     }
@@ -115,14 +105,10 @@ object TargetAuthorizationPolicy {
             descriptor = registry.findDescriptor(packageName)
         )
         if (!report.canPatch) {
-            val extra = if (packageName == WILD_DARKNESS_PACKAGE) {
-                " Restricted to READ-ONLY inspection (verified integrity barrier / no explicit host contract / authorization required)."
-            } else {
-                ""
-            }
             throw TargetAuthorizationException(
-                "Target '${packageName}' cannot be patched [status=${report.status.name}]: ${report.primaryReason}$extra",
-                status = report.status
+                "Target '${packageName}' cannot be patched [status=${report.status.name}, policy=${report.policy.decision.name}]: ${report.primaryReason}",
+                status = report.status,
+                policyDecision = report.policy.decision
             )
         }
     }

@@ -1,8 +1,10 @@
 package com.asaforge.guard
 
+import com.asaforge.guard.policy.PolicyDecision
 import com.asaforge.guard.policy.PolicyMode
 import com.asaforge.guard.policy.TargetAuthorizationException
 import com.asaforge.guard.policy.TargetAuthorizationPolicy
+import com.asaforge.guard.policy.TargetStatus
 import com.asaforge.guard.security.Elf16KbValidator
 import com.asaforge.guard.security.SafeZipGuard
 import com.asaforge.guard.security.Sha256Util
@@ -44,10 +46,15 @@ class AsaGuardSecurityTest {
 
         try {
             TargetAuthorizationPolicy.assertPatchAuthorized("com.ctugames.km2")
-            fail("Expected TargetAuthorizationException for com.ctugames.km2")
+            fail("Expected TargetAuthorizationException for unregistered package com.ctugames.km2")
         } catch (e: TargetAuthorizationException) {
-            assertTrue(e.message!!.contains("READ-ONLY"))
+            assertEquals(TargetStatus.UNSUPPORTED, e.status)
+            assertEquals(PolicyDecision.DENY_UNREGISTERED, e.policyDecision)
+            assertTrue(e.message!!.contains("No TargetDescriptor registered"))
         }
+
+        // Verify zero hardcoded third-party package in BUILTIN_PROFILES
+        assertFalse(TargetAuthorizationPolicy.BUILTIN_PROFILES.any { it.packageName == "com.ctugames.km2" })
     }
 
     @Test

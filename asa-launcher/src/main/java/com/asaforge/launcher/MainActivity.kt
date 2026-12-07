@@ -817,6 +817,7 @@ class MainActivity : Activity() {
                     TargetStatus.INCOMPATIBLE -> AMBER_WARN to AMBER_BG
                     TargetStatus.AUTHORIZATION_REQUIRED -> AMBER_WARN to AMBER_BG
                     TargetStatus.TECHNICALLY_BLOCKED -> ROSE_DANGER to ROSE_BG
+                    TargetStatus.POLICY_DENIED -> ROSE_DANGER to ROSE_BG
                 }
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -849,9 +850,16 @@ class MainActivity : Activity() {
                         textSize = 11.5f
                         setTextColor(TEXT_SECONDARY)
                     })
-                    if (evalRep.indications.isNotEmpty()) {
+                    addView(TextView(this@MainActivity).apply {
+                        val rtLabel = if (evalRep.runtimeTested) "Runtime diuji" else "Runtime belum diuji"
+                        text = "Kebijakan: ${evalRep.policy.decision.name} • Otorisasi: ${evalRep.authorization.status.name} • Teknis: ${evalRep.technical.status.name} ($rtLabel)"
+                        textSize = 10.5f
+                        setTextColor(TEXT_MUTED)
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                    if (evalRep.protectionIndications.isNotEmpty()) {
                         addView(TextView(this@MainActivity).apply {
-                            text = "Indikasi Teknis (Non-Blokir): " + evalRep.indications.joinToString(", ") { it.code }
+                            text = "Indikasi Proteksi (Non-Blokir): " + evalRep.protectionIndications.joinToString(", ") { it.code }
                             textSize = 10.5f
                             setTextColor(CYAN_INFO)
                             setPadding(0, dp(5), 0, 0)
@@ -859,7 +867,7 @@ class MainActivity : Activity() {
                     }
                     if (evalRep.verifiedBarriers.isNotEmpty()) {
                         addView(TextView(this@MainActivity).apply {
-                            text = "Penghalang Terverifikasi: " + evalRep.verifiedBarriers.joinToString(", ") { it.code }
+                            text = "Penghalang Terverifikasi: " + evalRep.verifiedBarriers.joinToString(", ") { "${it.code} (${it.stage.name})" }
                             textSize = 10.5f
                             setTextColor(ROSE_DANGER)
                             setPadding(0, dp(4), 0, 0)

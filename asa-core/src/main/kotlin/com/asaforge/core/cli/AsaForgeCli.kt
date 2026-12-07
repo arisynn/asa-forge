@@ -80,9 +80,13 @@ fun main(args: Array<String>) {
                 println("AppComponentFactory: ${report.manifest.appComponentFactory}")
                 println("DeployedModules: ${report.deployedModuleIds}")
                 println("SignedVerified: ${report.signing.verified} (v3=${report.signing.v3Scheme})")
-                println("TargetStatus: ${eval.status.name} | CanPatch: ${eval.canPatch}")
+                println("TargetStatus: ${eval.status.name} | CanPatch: ${eval.canPatch} | RuntimeTested: ${eval.runtimeTested}")
+                println("PolicyDecision: ${eval.policy.decision.name}")
+                println("AuthorizationStatus: ${eval.authorization.status.name} (basis=${eval.authorization.basis?.name ?: "NONE"})")
+                println("TechnicalStatus: ${eval.technical.status.name} (runtimeTested=${eval.technical.runtimeTested})")
                 println("PrimaryReason: ${eval.primaryReason}")
-                println("Indications: ${eval.indications.map { it.code }} | VerifiedBarriers: ${eval.verifiedBarriers.map { it.code }}")
+                println("ProtectionIndications: ${eval.protectionIndications.map { "${it.code}[${it.stage.name}]" }}")
+                println("VerifiedBarriers: ${eval.verifiedBarriers.map { "${it.code}[${it.stage.name}]" }}")
             } finally {
                 tmpExtract.deleteRecursively()
             }

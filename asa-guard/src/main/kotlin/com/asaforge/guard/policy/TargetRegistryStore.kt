@@ -167,10 +167,13 @@ class TargetRegistryStore(
             rawBarriers?.forEach { item ->
                 when (item) {
                     is String -> if (item.isNotBlank()) {
+                        // Plain string without concrete evidence is treated conservatively as STATIC_HEURISTIC indication
                         barriers += IntegritySignal(
                             code = item.trim(),
-                            confidence = SignalConfidence.VERIFIED_BARRIER,
-                            summary = "Declared verified barrier: ${item.trim()}"
+                            confidence = SignalConfidence.INDICATION,
+                            summary = "Declared protection hint (unverified string entry): ${item.trim()}",
+                            evidence = "",
+                            stage = EvidenceStage.STATIC_HEURISTIC
                         )
                     }
                     is Map<*, *> -> {
@@ -178,10 +181,31 @@ class TargetRegistryStore(
                         val code = (bm["code"] as? String)?.trim().orEmpty()
                         val summary = (bm["summary"] as? String)?.trim().orEmpty().ifEmpty { code }
                         val evidence = (bm["evidence"] as? String)?.trim().orEmpty()
-                        val confStr = (bm["confidence"] as? String)?.trim()?.uppercase() ?: "VERIFIED_BARRIER"
-                        val conf = runCatching { SignalConfidence.valueOf(confStr) }.getOrDefault(SignalConfidence.VERIFIED_BARRIER)
+                        val confStr = (bm["confidence"] as? String)?.trim()?.uppercase() ?: "INDICATION"
+                        val requestedConf = runCatching { SignalConfidence.valueOf(confStr) }.getOrDefault(SignalConfidence.INDICATION)
+                        val stageStr = (bm["stage"] as? String)?.trim()?.uppercase()
+                        val parsedStage = stageStr?.let { s -> runCatching { EvidenceStage.valueOf(s) }.getOrNull() }
+                            ?: if (requestedConf == SignalConfidence.VERIFIED_BARRIER && evidence.isNotBlank()) {
+                                EvidenceStage.STATIC_STRUCTURAL_PROOF
+                            } else {
+                                EvidenceStage.STATIC_HEURISTIC
+                            }
+                        // Require concrete evidence + non-heuristic stage for VERIFIED_BARRIER
+                        val effectiveConf = if (requestedConf == SignalConfidence.VERIFIED_BARRIER &&
+                            parsedStage != EvidenceStage.STATIC_HEURISTIC &&
+                            evidence.isNotBlank()
+                        ) {
+                            SignalConfidence.VERIFIED_BARRIER
+                        } else {
+                            SignalConfidence.INDICATION
+                        }
+                        val effectiveStage = if (effectiveConf == SignalConfidence.INDICATION) {
+                            EvidenceStage.STATIC_HEURISTIC
+                        } else {
+                            parsedStage
+                        }
                         if (code.isNotEmpty()) {
-                            barriers += IntegritySignal(code, conf, summary, evidence)
+                            barriers += IntegritySignal(code, effectiveConf, summary, evidence, effectiveStage)
                         }
                     }
                 }
@@ -221,7 +245,7 @@ class TargetRegistryStore(
             val abisArr = d.requiredAbis.joinToString(",") { "\"${esc(it)}\"" }
             val scopesArr = d.allowedScopes.sortedBy { it.name }.joinToString(",") { "\"${it.name}\"" }
             val barriersArr = d.verifiedBarriers.joinToString(",") { b ->
-                """{"code":"${esc(b.code)}","confidence":"${b.confidence.name}","summary":"${esc(b.summary)}","evidence":"${esc(b.evidence)}"}"""
+                """{"code":"${esc(b.code)}","confidence":"${b.confidence.name}","stage":"${b.stage.name}","summary":"${esc(b.summary)}","evidence":"${esc(b.evidence)}"}"""
             }
             return buildString {
                 append("{\n")

@@ -2,6 +2,7 @@ package com.asaforge.core
 
 import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.inspector.AxmlManifestParser
+import com.asaforge.core.inspector.IntegritySignalScanner
 import com.asaforge.core.packager.AlignedApkZipWriter
 import com.asaforge.core.packager.HostNativeLibraryCollisionException
 import com.asaforge.core.packager.MultiModulePackager
@@ -9,7 +10,18 @@ import com.asaforge.core.packager.PackagingCompatibilityException
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
 import com.asaforge.core.split.SplitApkManager
+import com.asaforge.guard.policy.AuthorizationBasis
+import com.asaforge.guard.policy.AuthorizationStatus
+import com.asaforge.guard.policy.EvidenceStage
+import com.asaforge.guard.policy.HostContractType
+import com.asaforge.guard.policy.PolicyDecision
+import com.asaforge.guard.policy.ScopePolicyViolationException
+import com.asaforge.guard.policy.SignalConfidence
 import com.asaforge.guard.policy.TargetAuthorizationException
+import com.asaforge.guard.policy.TargetDescriptor
+import com.asaforge.guard.policy.TargetEligibilityEvaluator
+import com.asaforge.guard.policy.TargetRegistryStore
+import com.asaforge.guard.policy.TargetStatus
 import com.asaforge.module.model.AsaModulePayload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -116,25 +128,168 @@ class AsaCorePipelineTest {
     }
 
     @Test
-    fun blocksWildDarknessPatchEvenWithValidBridgeAndModules() {
-        val workDir = tempFolder.newFolder("blocked_km2")
+    fun unregisteredThirdPartyAppFailsOnAuthorizationNotHardcodedTechnicalBarrier() {
+        val workDir = tempFolder.newFolder("unregistered_third_party")
         val mockKm2 = File(workDir, "km2.apk")
         val axml = buildSyntheticAxml("com.ctugames.km2", "1.4.31", 1431, "androidx.core.app.CoreComponentFactory")
         AlignedApkZipWriter(mockKm2.outputStream().buffered()).use { w ->
             w.writeEntry("AndroidManifest.xml", axml, storeUncompressed = false)
             w.writeEntry("classes.dex", ByteArray(32), storeUncompressed = true)
+            w.writeEntry("lib/arm64-v8a/libgame.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
+            w.writeEntry("lib/arm64-v8a/libpairipcore.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
+            w.writeEntry("assets/bpk.png", ByteArray(16), storeUncompressed = true)
         }
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(mockKm2))
+        val inspection = ApkInspector.inspectSplitSet(splitSet)
+
+        // 1. Static scanner MUST emit ONLY STATIC_HEURISTIC indications — zero VERIFIED_BARRIER from filenames/package!
+        val signals = IntegritySignalScanner.scan(inspection)
+        assertTrue(signals.all { it.confidence == SignalConfidence.INDICATION && it.stage == EvidenceStage.STATIC_HEURISTIC })
+        assertTrue(signals.any { it.code == "PROTECTION_WRAPPER_LIB_HINT" && it.evidence == "libpairipcore.so" })
+        assertTrue(signals.any { it.code == "PACKED_ASSET_ARCHIVE_HINT" && it.evidence == "assets/bpk.png" })
+
+        val eval = TargetEligibilityEvaluator.evaluate(
+            packageName = inspection.manifest.packageName,
+            targetVersionCode = inspection.manifest.versionCode,
+            targetAbis = inspection.allAbis,
+            descriptor = null,
+            detectedSignals = signals,
+            runtimeTested = false
+        )
+        assertEquals(TargetStatus.UNSUPPORTED, eval.status)
+        assertEquals(PolicyDecision.DENY_UNREGISTERED, eval.policy.decision)
+        assertEquals(AuthorizationStatus.UNREGISTERED, eval.authorization.status)
+        assertTrue(eval.verifiedBarriers.isEmpty())
+        assertTrue(!eval.runtimeTested)
+
+        // 2. Packager rejects unregistered third-party app with TargetAuthorizationException (UNSUPPORTED / DENY_UNREGISTERED)
         try {
             MultiModulePackager.patchAndSignMultiModule(
-                cleanBaselineSplitSet = SplitApkManager.resolveFromFiles(listOf(mockKm2)),
+                cleanBaselineSplitSet = splitSet,
                 bridgeRuntimeDexBytes = ByteArray(16),
                 modules = emptyList(),
                 outputDir = File(workDir, "out"),
                 signingManager = SigningManager(File(workDir, "ks.p12"))
             )
-            fail("Expected TargetAuthorizationException for com.ctugames.km2")
+            fail("Expected TargetAuthorizationException for unregistered com.ctugames.km2")
         } catch (expected: TargetAuthorizationException) {
-            assertTrue(expected.message!!.contains("READ-ONLY"))
+            assertEquals(TargetStatus.UNSUPPORTED, expected.status)
+            assertEquals(PolicyDecision.DENY_UNREGISTERED, expected.policyDecision)
+        }
+
+        // 3. Even when registered as UNVERIFIED_THIRD_PARTY, authorization blocks it independently (AUTHORIZATION_REQUIRED)
+        val regDir = tempFolder.newFolder("reg_unauth")
+        val reg = TargetRegistryStore(regDir, includeBuiltins = true)
+        reg.registerDescriptor(
+            TargetDescriptor(
+                packageName = "com.ctugames.km2",
+                displayName = "The Wild Darkness",
+                hostContract = HostContractType.JVM_APP_COMPONENT_FACTORY,
+                authorizationBasis = AuthorizationBasis.UNVERIFIED_THIRD_PARTY
+            )
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = ByteArray(16),
+                modules = emptyList(),
+                outputDir = File(workDir, "out_unauth"),
+                signingManager = SigningManager(File(workDir, "ks.p12")),
+                targetRegistry = reg
+            )
+            fail("Expected TargetAuthorizationException for UNVERIFIED_THIRD_PARTY")
+        } catch (expected: TargetAuthorizationException) {
+            assertEquals(TargetStatus.AUTHORIZATION_REQUIRED, expected.status)
+            assertEquals(PolicyDecision.DENY_AUTHORIZATION, expected.policyDecision)
+        }
+    }
+
+    @Test
+    fun noarchAbiAllowedOnlyForPureDexModulesWithoutNativeDependenciesAndProhibitedScopeThrowsPolicyException() {
+        val workDir = tempFolder.newFolder("noarch_and_policy")
+        val baseApk = File(workDir, "base.apk")
+        val axml = buildSyntheticAxml("com.asaforge.sandbox.basic", "1.0.0", 1, "com.asaforge.sandbox.basic.SandboxBasicComponentFactory")
+        AlignedApkZipWriter(baseApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", axml, storeUncompressed = false)
+            w.writeEntry("classes.dex", "dex\n035\u0000HOST".toByteArray(), storeUncompressed = true)
+        }
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(baseApk))
+        val signer = SigningManager(File(workDir, "ks.p12"))
+
+        // 1. Pure-DEX module declaring supportedAbis = ["noarch"] MUST succeed
+        val pureDexNoarch = AsaModulePayload(
+            moduleId = "com.asaforge.mod.pure_dex_noarch",
+            name = "Pure DEX Noarch",
+            version = "1.0.0",
+            versionCode = 1,
+            targetPackage = "com.asaforge.sandbox.basic",
+            compatibleVersionCodes = listOf(1L),
+            supportedAbis = listOf("noarch"),
+            entryClassName = "com.example.PureDex",
+            dexBytes = "dex\n035\u0000MOD".toByteArray()
+        )
+        val okOut = MultiModulePackager.patchAndSignMultiModule(
+            cleanBaselineSplitSet = splitSet,
+            bridgeRuntimeDexBytes = "dex\n035\u0000BR".toByteArray(),
+            modules = listOf(pureDexNoarch),
+            outputDir = File(workDir, "out_pure"),
+            signingManager = signer,
+            enforcePublisherTrust = false
+        )
+        assertTrue(okOut.verifiedByApkVerifier)
+
+        // 2. Module with native .so claiming "noarch" MUST be rejected!
+        val nativeClaimingNoarch = pureDexNoarch.copy(
+            moduleId = "com.asaforge.mod.native_noarch",
+            nativeLibsArm64 = mapOf("libfake.so" to buildSyntheticElf64Arm64(0x4000L))
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                splitSet, "dex\n035\u0000BR".toByteArray(),
+                listOf(nativeClaimingNoarch),
+                File(workDir, "out_nat_noarch"), signer, enforcePublisherTrust = false
+            )
+            fail("Expected PackagingCompatibilityException when native module declares noarch")
+        } catch (expected: PackagingCompatibilityException) {
+            assertTrue(expected.message!!.contains("arm64-v8a"))
+        }
+
+        // 3. Module with LUA_54 native capability claiming "noarch" MUST be rejected!
+        val luaClaimingNoarch = pureDexNoarch.copy(
+            moduleId = "com.asaforge.mod.lua_noarch",
+            requestedCapabilities = listOf("LUA_54")
+        )
+        val luaSplitSet = SplitApkManager.resolveFromFiles(listOf(File(workDir, "lua_base.apk").also { f ->
+            AlignedApkZipWriter(f.outputStream().buffered()).use { w ->
+                w.writeEntry("AndroidManifest.xml", buildSyntheticAxml("com.asaforge.sandbox.lua", "1.0.0", 1, "com.asaforge.sandbox.lua.LuaFactory"), storeUncompressed = false)
+                w.writeEntry("classes.dex", "dex\n035\u0000HOST".toByteArray(), storeUncompressed = true)
+            }
+        }))
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                luaSplitSet, "dex\n035\u0000BR".toByteArray(),
+                listOf(luaClaimingNoarch.copy(targetPackage = "com.asaforge.sandbox.lua")),
+                File(workDir, "out_lua_noarch"), signer, enforcePublisherTrust = false
+            )
+            fail("Expected PackagingCompatibilityException when LUA_54 module declares noarch")
+        } catch (expected: PackagingCompatibilityException) {
+            assertTrue(expected.message!!.contains("arm64-v8a"))
+        }
+
+        // 4. Prohibited scope MUST throw ScopePolicyViolationException (POLICY_DENIED, not TargetAuthorizationException!)
+        val prohibitedMod = pureDexNoarch.copy(
+            moduleId = "com.asaforge.mod.bad_scope",
+            modificationScopes = listOf("MONETIZATION_BILLING")
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                splitSet, "dex\n035\u0000BR".toByteArray(),
+                listOf(prohibitedMod),
+                File(workDir, "out_prohibited"), signer, enforcePublisherTrust = false
+            )
+            fail("Expected ScopePolicyViolationException for prohibited scope")
+        } catch (expected: ScopePolicyViolationException) {
+            assertTrue(expected.message!!.contains("POLICY_DENIED"))
         }
     }
 

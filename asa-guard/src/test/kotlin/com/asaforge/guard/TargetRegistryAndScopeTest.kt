@@ -5,9 +5,12 @@
 package com.asaforge.guard
 
 import com.asaforge.guard.policy.AuthorizationBasis
+import com.asaforge.guard.policy.AuthorizationStatus
+import com.asaforge.guard.policy.EvidenceStage
 import com.asaforge.guard.policy.HostContractType
 import com.asaforge.guard.policy.IntegritySignal
 import com.asaforge.guard.policy.ModificationScope
+import com.asaforge.guard.policy.PolicyDecision
 import com.asaforge.guard.policy.ProhibitedScope
 import com.asaforge.guard.policy.ScopePolicy
 import com.asaforge.guard.policy.ScopePolicyViolationException
@@ -16,6 +19,7 @@ import com.asaforge.guard.policy.TargetDescriptor
 import com.asaforge.guard.policy.TargetEligibilityEvaluator
 import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.policy.TargetStatus
+import com.asaforge.guard.policy.TechnicalCompatibilityStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -94,23 +98,58 @@ class TargetRegistryAndScopeTest {
         assertEquals(TargetStatus.INCOMPATIBLE, incompatible.status)
         assertFalse(incompatible.canPatch)
 
-        // 5. TECHNICALLY_BLOCKED (ONLY when a VERIFIED_BARRIER is present)
+        // 5. TECHNICALLY_BLOCKED (ONLY when a VERIFIED_BARRIER with non-heuristic stage & concrete evidence is present)
         val blocked = TargetEligibilityEvaluator.evaluate(
             packageName = commercialAuthorized.packageName,
             targetVersionCode = 10L,
             targetAbis = setOf("arm64-v8a"),
             descriptor = commercialAuthorized,
             detectedSignals = listOf(
-                IntegritySignal("VERIFIED_ANTI_TAMPER_LIB", SignalConfidence.VERIFIED_BARRIER, "Verified Pairip anti-tamper", "libpairipcore.so")
-            )
+                IntegritySignal(
+                    code = "RUNTIME_INTEGRITY_CRASH",
+                    confidence = SignalConfidence.VERIFIED_BARRIER,
+                    summary = "Observed runtime crash during actual execution test",
+                    evidence = "logcat: SIGABRT in CheckSignatureIntegrity",
+                    stage = EvidenceStage.RUNTIME_OBSERVED
+                )
+            ),
+            runtimeTested = true
         )
         assertEquals(TargetStatus.TECHNICALLY_BLOCKED, blocked.status)
+        assertEquals(PolicyDecision.DENY_TECHNICAL_BARRIER, blocked.policy.decision)
+        assertEquals(AuthorizationStatus.AUTHORIZED, blocked.authorization.status)
+        assertEquals(TechnicalCompatibilityStatus.VERIFIED_BARRIER_PRESENT, blocked.technical.status)
+        assertTrue(blocked.runtimeTested)
         assertFalse(blocked.canPatch)
         assertEquals(1, blocked.verifiedBarriers.size)
+
+        // 6. Anti-false-positive guardrail: STATIC_HEURISTIC signal (even if mislabeled VERIFIED_BARRIER) MUST downgrade to indication!
+        val heuristicOnly = TargetEligibilityEvaluator.evaluate(
+            packageName = commercialAuthorized.packageName,
+            targetVersionCode = 10L,
+            targetAbis = setOf("arm64-v8a"),
+            descriptor = commercialAuthorized,
+            detectedSignals = listOf(
+                IntegritySignal(
+                    code = "PROTECTION_WRAPPER_LIB_HINT",
+                    confidence = SignalConfidence.VERIFIED_BARRIER,
+                    summary = "Filename heuristic only",
+                    evidence = "libpairipcore.so",
+                    stage = EvidenceStage.STATIC_HEURISTIC
+                )
+            ),
+            runtimeTested = false
+        )
+        assertEquals(TargetStatus.SUPPORTED, heuristicOnly.status)
+        assertTrue(heuristicOnly.canPatch)
+        assertFalse(heuristicOnly.runtimeTested)
+        assertTrue(heuristicOnly.verifiedBarriers.isEmpty())
+        assertEquals(1, heuristicOnly.protectionIndications.size)
+        assertEquals(SignalConfidence.INDICATION, heuristicOnly.protectionIndications.first().confidence)
     }
 
     @Test
-    fun unconditionallyBlocksAllProhibitedScopesRegardlessOfAuthorization() {
+    fun unconditionallyBlocksAllProhibitedScopesAsPolicyDeniedNotTechnicalBarrier() {
         val selfOwned = TargetRegistryStore.BUILTIN_DESCRIPTORS.first()
         for (prohibited in ProhibitedScope.values()) {
             val report = TargetEligibilityEvaluator.evaluate(
@@ -120,7 +159,11 @@ class TargetRegistryAndScopeTest {
                 descriptor = selfOwned,
                 requestedModuleScopes = listOf(prohibited.name)
             )
-            assertEquals("Must block ${prohibited.name}", TargetStatus.TECHNICALLY_BLOCKED, report.status)
+            assertEquals("Must deny ${prohibited.name} as POLICY_DENIED", TargetStatus.POLICY_DENIED, report.status)
+            assertEquals(PolicyDecision.DENY_PROHIBITED_SCOPE, report.policy.decision)
+            assertEquals(AuthorizationStatus.AUTHORIZED, report.authorization.status)
+            assertEquals(TechnicalCompatibilityStatus.STRUCTURALLY_COMPATIBLE, report.technical.status)
+            assertFalse(report.runtimeTested)
             assertFalse(report.canPatch)
 
             try {

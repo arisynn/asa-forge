@@ -5,15 +5,18 @@
 package com.asaforge.guard.policy
 
 /**
- * Deterministic 5-state Target Eligibility Evaluator.
+ * Deterministic 4-Axis Target Eligibility Evaluator.
  *
- * Design guarantees:
- * 1. Never treats commercial, closed-source, or Play Store distribution as a blocker or NO-GO.
- * 2. Distinguishes SignalConfidence.INDICATION (advisory ONLY, never blocks) from SignalConfidence.VERIFIED_BARRIER
- *    (confirmed unbypassable barrier -> TECHNICALLY_BLOCKED) to eliminate false-positive NO-GO.
- * 3. Treats modificationScopes strictly as declarative policy metadata, NOT as a code security guarantee;
- *    target identity, authorization basis, signer trust, compatibility, and integrity are validated independently.
- * 4. Differentiates SUPPORTED, UNSUPPORTED, INCOMPATIBLE, AUTHORIZATION_REQUIRED, and TECHNICALLY_BLOCKED cleanly.
+ * Strictly separates and computes all four orthogonal axes independently on EVERY evaluation:
+ * 1. Protection Indications (STATIC_HEURISTIC / INDICATION) — advisory ONLY, NEVER blocks patching
+ *    and NEVER claims runtime incompatibility.
+ * 2. Technical Evidence (STATIC_STRUCTURAL_PROOF / RUNTIME_OBSERVED) — concrete structural checks
+ *    and genuinely verified barriers with explicit evidence; tracks runtimeTested honestly.
+ * 3. Authorization Status (AUTHORIZED / AUTHORIZATION_REQUIRED / UNREGISTERED) — independent of
+ *    technical signals, commercial flag, or Play Store distribution.
+ * 4. Policy Decision (ALLOW_PATCH / DENY_PROHIBITED_SCOPE / DENY_TECHNICAL_BARRIER /
+ *    DENY_INCOMPATIBLE / DENY_AUTHORIZATION / DENY_UNREGISTERED) — enforces prohibited scopes as
+ *    POLICY_DENIED (never falsely labeled TECHNICALLY_BLOCKED).
  */
 object TargetEligibilityEvaluator {
 
@@ -25,201 +28,242 @@ object TargetEligibilityEvaluator {
         detectedSignals: List<IntegritySignal> = emptyList(),
         requestedModuleScopes: List<String> = emptyList(),
         requiresLuaHost: Boolean = false,
-        compatibilityErrors: List<String> = emptyList()
+        compatibilityErrors: List<String> = emptyList(),
+        runtimeTested: Boolean = false
     ): TargetEvaluationReport {
-        val allSignals = buildList {
+        val rawSignals = buildList {
             descriptor?.verifiedBarriers?.let { addAll(it) }
             addAll(detectedSignals)
         }
-        val indications = allSignals.filter { it.confidence == SignalConfidence.INDICATION }
-        val verifiedBarriers = allSignals.filter { it.confidence == SignalConfidence.VERIFIED_BARRIER }
 
-        // 1. Out-of-scope enforcement (unconditional, independent of target or publisher trust)
-        val prohibitedHits = requestedModuleScopes.mapNotNull { raw ->
-            ScopePolicy.matchProhibited(raw)?.let { raw to it }
-        }
-        if (prohibitedHits.isNotEmpty()) {
-            val reasons = prohibitedHits.map { (raw, p) ->
-                "Prohibited out-of-scope modification '$raw' (${p.displayLabel}) is unconditionally refused by Asa Forge."
+        // =========================================================================
+        // AXIS 1: PROTECTION INDICATIONS (Advisory ONLY — never blocks)
+        // Guardrail: Any STATIC_HEURISTIC signal or VERIFIED_BARRIER lacking concrete
+        // evidence is strictly downgraded into protectionIndications.
+        // =========================================================================
+        val protectionIndications = mutableListOf<IntegritySignal>()
+        val verifiedBarriers = mutableListOf<IntegritySignal>()
+
+        for (sig in rawSignals) {
+            val isVerifiedBarrier = sig.confidence == SignalConfidence.VERIFIED_BARRIER &&
+                sig.stage != EvidenceStage.STATIC_HEURISTIC &&
+                sig.evidence.isNotBlank()
+            if (isVerifiedBarrier) {
+                verifiedBarriers += sig
+            } else {
+                protectionIndications += if (sig.confidence != SignalConfidence.INDICATION || sig.stage != EvidenceStage.STATIC_HEURISTIC) {
+                    sig.copy(
+                        confidence = SignalConfidence.INDICATION,
+                        stage = EvidenceStage.STATIC_HEURISTIC
+                    )
+                } else {
+                    sig
+                }
             }
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.TECHNICALLY_BLOCKED,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = reasons.first(),
-                reasons = reasons,
-                indications = indications,
-                verifiedBarriers = verifiedBarriers,
-                descriptor = descriptor
-            )
         }
 
-        // 2. Verified unbypassable technical barriers ONLY (heuristic INDICATIONs NEVER trigger TECHNICALLY_BLOCKED!)
-        if (verifiedBarriers.isNotEmpty()) {
-            val reasons = verifiedBarriers.map { b ->
-                val ev = if (b.evidence.isNotBlank()) " [${b.evidence}]" else ""
-                "Verified barrier (${b.code}): ${b.summary}$ev"
-            }
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.TECHNICALLY_BLOCKED,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = reasons.first(),
-                reasons = reasons,
-                indications = indications,
-                verifiedBarriers = verifiedBarriers,
-                descriptor = descriptor
-            )
-        }
+        val effectiveRuntimeTested = runtimeTested || verifiedBarriers.any { it.stage == EvidenceStage.RUNTIME_OBSERVED }
 
-        // 3. Target Registry & Host Contract availability -> UNSUPPORTED
-        if (descriptor == null) {
-            val msg = "No TargetDescriptor registered for '$packageName'. Register a Target Descriptor (.target.json) to define compatibility and authorization."
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.UNSUPPORTED,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = msg,
-                reasons = listOf(msg),
-                indications = indications,
-                verifiedBarriers = emptyList(),
-                descriptor = null
-            )
-        }
-        if (descriptor.hostContract == HostContractType.NONE) {
-            val msg = "Target '${descriptor.displayName}' declares hostContract=NONE (no compatible runtime host adapter yet)."
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.UNSUPPORTED,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = msg,
-                reasons = listOf(msg),
-                indications = indications,
-                verifiedBarriers = emptyList(),
-                descriptor = descriptor
-            )
-        }
-        if (requiresLuaHost && !descriptor.supportsLuaHost && descriptor.hostContract != HostContractType.LUA_HOST_ADAPTER) {
-            val msg = "Selected modules require Lua 5.4 host contract, which is not supported by '${descriptor.displayName}' (${descriptor.hostContract.name})."
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.UNSUPPORTED,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = msg,
-                reasons = listOf(msg),
-                indications = indications,
-                verifiedBarriers = emptyList(),
-                descriptor = descriptor
-            )
-        }
-
-        // 4. Concrete technical compatibility checks -> INCOMPATIBLE
+        // =========================================================================
+        // AXIS 2: TECHNICAL EVIDENCE (Structural compatibility & verified barriers)
+        // Never claims runtime incompatibility if runtime has not been tested.
+        // =========================================================================
         val incompatReasons = mutableListOf<String>()
         incompatReasons += compatibilityErrors
 
-        if (targetVersionCode != null) {
-            val minVc = descriptor.minTargetVersionCode
-            val maxVc = descriptor.maxTargetVersionCode
-            if (minVc != null && targetVersionCode < minVc) {
-                incompatReasons += "Target versionCode=$targetVersionCode is older than descriptor minimum ($minVc)."
+        var hostContractUnsupportedReason: String? = null
+        if (descriptor == null) {
+            hostContractUnsupportedReason =
+                "No TargetDescriptor registered for '$packageName'; structural host contract not declared (runtime not tested)."
+        } else {
+            if (descriptor.hostContract == HostContractType.NONE) {
+                hostContractUnsupportedReason =
+                    "Target '${descriptor.displayName}' declares hostContract=NONE (no compatible runtime host adapter)."
+            } else if (requiresLuaHost && !descriptor.supportsLuaHost && descriptor.hostContract != HostContractType.LUA_HOST_ADAPTER) {
+                hostContractUnsupportedReason =
+                    "Selected modules require Lua 5.4 host contract, which is not supported by '${descriptor.displayName}' (${descriptor.hostContract.name})."
             }
-            if (maxVc != null && targetVersionCode > maxVc) {
-                incompatReasons += "Target versionCode=$targetVersionCode exceeds descriptor maximum ($maxVc)."
+
+            if (targetVersionCode != null) {
+                val minVc = descriptor.minTargetVersionCode
+                val maxVc = descriptor.maxTargetVersionCode
+                if (minVc != null && targetVersionCode < minVc) {
+                    incompatReasons += "Target versionCode=$targetVersionCode is older than descriptor minimum ($minVc)."
+                }
+                if (maxVc != null && targetVersionCode > maxVc) {
+                    incompatReasons += "Target versionCode=$targetVersionCode exceeds descriptor maximum ($maxVc)."
+                }
             }
-        }
-        if (targetAbis.isNotEmpty() && descriptor.requiredAbis.isNotEmpty()) {
-            val overlap = descriptor.requiredAbis.any { it in targetAbis }
-            if (!overlap) {
-                incompatReasons += "Target ABIs $targetAbis do not satisfy descriptor requiredAbis ${descriptor.requiredAbis}."
-            }
-        }
-        if (incompatReasons.isNotEmpty()) {
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.INCOMPATIBLE,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = incompatReasons.first(),
-                reasons = incompatReasons,
-                indications = indications,
-                verifiedBarriers = emptyList(),
-                descriptor = descriptor
-            )
-        }
-
-        // 5. Authorization basis & allowed scope coverage -> AUTHORIZATION_REQUIRED
-        // Note: commercial=true or distributionChannel="PLAY_STORE" NEVER blocks if authorizationBasis is valid!
-        if (descriptor.authorizationBasis == AuthorizationBasis.UNVERIFIED_THIRD_PARTY) {
-            val msg = "Target '${descriptor.displayName}' is technically inspectable with no verified barrier, " +
-                "but requires an explicit authorization basis (SELF_OWNED_SANDBOX, OPEN_SOURCE_PERMISSIVE, or EXPLICIT_OWNER_AUTHORIZATION) before patching."
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.AUTHORIZATION_REQUIRED,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = msg,
-                reasons = listOf(msg),
-                indications = indications,
-                verifiedBarriers = emptyList(),
-                descriptor = descriptor
-            )
-        }
-
-        val parsedScopes = try {
-            ScopePolicy.validateDeclaredScopes(requestedModuleScopes)
-        } catch (e: ScopePolicyViolationException) {
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.INCOMPATIBLE,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = e.message ?: "Invalid modification scope declaration.",
-                reasons = listOf(e.message ?: "Invalid modification scope declaration."),
-                indications = indications,
-                verifiedBarriers = emptyList(),
-                descriptor = descriptor
-            )
-        }
-
-        val disallowedByTarget = parsedScopes.filter { it !in descriptor.allowedScopes }
-        if (disallowedByTarget.isNotEmpty()) {
-            val msg = "Target '${descriptor.displayName}' does not authorize scope(s) ${disallowedByTarget.map { it.name }} " +
-                "(authorized scopes: ${descriptor.allowedScopes.map { it.name }})."
-            return TargetEvaluationReport(
-                packageName = packageName,
-                status = TargetStatus.AUTHORIZATION_REQUIRED,
-                canInspect = true,
-                canPatch = false,
-                primaryReason = msg,
-                reasons = listOf(msg),
-                indications = indications,
-                verifiedBarriers = emptyList(),
-                descriptor = descriptor
-            )
-        }
-
-        // 6. All independent checks passed -> SUPPORTED
-        val readyReason = buildString {
-            append("Supported (${descriptor.authorizationBasis.name}, contract=${descriptor.hostContract.name})")
-            if (indications.isNotEmpty()) {
-                append(" with ${indications.size} advisory indication(s)")
+            if (targetAbis.isNotEmpty() && descriptor.requiredAbis.isNotEmpty()) {
+                val overlap = descriptor.requiredAbis.any { it in targetAbis }
+                if (!overlap) {
+                    incompatReasons += "Target ABIs $targetAbis do not satisfy descriptor requiredAbis ${descriptor.requiredAbis}."
+                }
             }
         }
+
+        // Validate scope syntax (non-prohibited unrecognized scopes are compatibility errors)
+        val prohibitedHits = requestedModuleScopes.mapNotNull { raw ->
+            ScopePolicy.matchProhibited(raw)?.let { raw to it }
+        }
+        val parsedAllowedScopes = linkedSetOf<ModificationScope>()
+        for (raw in requestedModuleScopes) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            if (ScopePolicy.matchProhibited(trimmed) != null) continue
+            val parsed = ScopePolicy.parseAllowedOrNull(trimmed)
+            if (parsed == null) {
+                incompatReasons += "Unrecognized modificationScope '$trimmed'. Allowed scopes: ${ModificationScope.values().joinToString { it.name }}."
+            } else {
+                parsedAllowedScopes += parsed
+            }
+        }
+
+        val technicalStatus: TechnicalCompatibilityStatus
+        val technicalSummary: String
+        when {
+            verifiedBarriers.isNotEmpty() -> {
+                technicalStatus = TechnicalCompatibilityStatus.VERIFIED_BARRIER_PRESENT
+                val b = verifiedBarriers.first()
+                technicalSummary = "Verified technical barrier (${b.code}, stage=${b.stage.name}): ${b.summary} [${b.evidence}]"
+            }
+            incompatReasons.isNotEmpty() -> {
+                technicalStatus = TechnicalCompatibilityStatus.STRUCTURALLY_INCOMPATIBLE
+                technicalSummary = incompatReasons.first()
+            }
+            hostContractUnsupportedReason != null -> {
+                technicalStatus = TechnicalCompatibilityStatus.HOST_CONTRACT_UNSUPPORTED
+                technicalSummary = hostContractUnsupportedReason
+            }
+            else -> {
+                technicalStatus = TechnicalCompatibilityStatus.STRUCTURALLY_COMPATIBLE
+                technicalSummary = if (effectiveRuntimeTested) {
+                    "Structurally compatible and runtime-checked."
+                } else {
+                    "Structurally compatible at pre-packaging stage (runtime not yet tested)."
+                }
+            }
+        }
+        val technicalAssessment = TechnicalAssessment(
+            status = technicalStatus,
+            runtimeTested = effectiveRuntimeTested,
+            compatibilityErrors = incompatReasons.toList(),
+            verifiedBarriers = verifiedBarriers.toList(),
+            summary = technicalSummary
+        )
+
+        // =========================================================================
+        // AXIS 3: AUTHORIZATION STATUS (100% independent of technical signals)
+        // Commercial or Play Store distribution NEVER causes denial by itself.
+        // =========================================================================
+        val authorizationAssessment = when {
+            descriptor == null -> AuthorizationAssessment(
+                status = AuthorizationStatus.UNREGISTERED,
+                basis = null,
+                reference = "",
+                summary = "No TargetDescriptor registered for '$packageName'. Register a Target Descriptor (.aftarget / .target.json) to declare authorization and compatibility."
+            )
+            descriptor.authorizationBasis == AuthorizationBasis.UNVERIFIED_THIRD_PARTY -> AuthorizationAssessment(
+                status = AuthorizationStatus.AUTHORIZATION_REQUIRED,
+                basis = descriptor.authorizationBasis,
+                reference = descriptor.authorizationReference,
+                summary = "Target '${descriptor.displayName}' requires an explicit authorization basis (SELF_OWNED_SANDBOX, OPEN_SOURCE_PERMISSIVE, or EXPLICIT_OWNER_AUTHORIZATION) before patching."
+            )
+            else -> {
+                val disallowedByTarget = parsedAllowedScopes.filter { it !in descriptor.allowedScopes }
+                if (disallowedByTarget.isNotEmpty()) {
+                    AuthorizationAssessment(
+                        status = AuthorizationStatus.AUTHORIZATION_REQUIRED,
+                        basis = descriptor.authorizationBasis,
+                        reference = descriptor.authorizationReference,
+                        disallowedScopes = disallowedByTarget,
+                        summary = "Target '${descriptor.displayName}' does not authorize scope(s) ${disallowedByTarget.map { it.name }} (authorized: ${descriptor.allowedScopes.map { it.name }})."
+                    )
+                } else {
+                    AuthorizationAssessment(
+                        status = AuthorizationStatus.AUTHORIZED,
+                        basis = descriptor.authorizationBasis,
+                        reference = descriptor.authorizationReference,
+                        summary = "Authorized via ${descriptor.authorizationBasis.name}."
+                    )
+                }
+            }
+        }
+
+        // =========================================================================
+        // AXIS 4: POLICY DECISION (Unconditional prohibited scope guard + synthesis)
+        // Prohibited scopes -> POLICY_DENIED (NEVER TECHNICALLY_BLOCKED!).
+        // =========================================================================
+        val finalDecision: PolicyDecision
+        val finalStatus: TargetStatus
+        val reasons: List<String>
+
+        when {
+            prohibitedHits.isNotEmpty() -> {
+                finalDecision = PolicyDecision.DENY_PROHIBITED_SCOPE
+                finalStatus = TargetStatus.POLICY_DENIED
+                reasons = prohibitedHits.map { (raw, p) ->
+                    "Policy refusal: prohibited scope '$raw' (${p.displayLabel}) is unconditionally disallowed by Asa Forge."
+                }
+            }
+            verifiedBarriers.isNotEmpty() -> {
+                finalDecision = PolicyDecision.DENY_TECHNICAL_BARRIER
+                finalStatus = TargetStatus.TECHNICALLY_BLOCKED
+                reasons = verifiedBarriers.map { b ->
+                    "Verified barrier (${b.code}, stage=${b.stage.name}): ${b.summary} [${b.evidence}]"
+                }
+            }
+            incompatReasons.isNotEmpty() -> {
+                finalDecision = PolicyDecision.DENY_INCOMPATIBLE
+                finalStatus = TargetStatus.INCOMPATIBLE
+                reasons = incompatReasons.toList()
+            }
+            descriptor == null -> {
+                finalDecision = PolicyDecision.DENY_UNREGISTERED
+                finalStatus = TargetStatus.UNSUPPORTED
+                reasons = listOf(authorizationAssessment.summary)
+            }
+            hostContractUnsupportedReason != null -> {
+                finalDecision = PolicyDecision.DENY_UNREGISTERED
+                finalStatus = TargetStatus.UNSUPPORTED
+                reasons = listOf(hostContractUnsupportedReason)
+            }
+            authorizationAssessment.status != AuthorizationStatus.AUTHORIZED -> {
+                finalDecision = PolicyDecision.DENY_AUTHORIZATION
+                finalStatus = TargetStatus.AUTHORIZATION_REQUIRED
+                reasons = listOf(authorizationAssessment.summary)
+            }
+            else -> {
+                finalDecision = PolicyDecision.ALLOW_PATCH
+                finalStatus = TargetStatus.SUPPORTED
+                val runtimeNote = if (effectiveRuntimeTested) "" else " (pre-packaging check; runtime not yet tested)"
+                reasons = listOf(
+                    "Target '${descriptor.displayName}' is authorized (${descriptor.authorizationBasis.name}) and structurally compatible (${descriptor.hostContract.name})$runtimeNote."
+                )
+            }
+        }
+
+        val policyAssessment = PolicyAssessment(
+            decision = finalDecision,
+            prohibitedScopes = prohibitedHits.map { it.second }.distinct(),
+            summary = reasons.first()
+        )
+
         return TargetEvaluationReport(
             packageName = packageName,
-            status = TargetStatus.SUPPORTED,
+            status = finalStatus,
             canInspect = true,
-            canPatch = true,
-            primaryReason = readyReason,
-            reasons = listOf(readyReason),
-            indications = indications,
-            verifiedBarriers = emptyList(),
-            descriptor = descriptor
+            canPatch = (finalDecision == PolicyDecision.ALLOW_PATCH),
+            primaryReason = reasons.first(),
+            reasons = reasons,
+            indications = protectionIndications.toList(),
+            verifiedBarriers = verifiedBarriers.toList(),
+            descriptor = descriptor,
+            runtimeTested = effectiveRuntimeTested,
+            protectionIndications = protectionIndications.toList(),
+            technical = technicalAssessment,
+            authorization = authorizationAssessment,
+            policy = policyAssessment
         )
     }
 }
