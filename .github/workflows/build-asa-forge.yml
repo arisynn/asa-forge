@@ -403,12 +403,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Check KVM hardware acceleration availability
+      - name: Check & enable KVM hardware acceleration availability
         id: kvm
         run: |
           if [ -e /dev/kvm ]; then
-            echo "KVM available on runner"
-            echo "available=true" >> "$GITHUB_OUTPUT"
+            sudo chmod 666 /dev/kvm || true
+            ls -la /dev/kvm
+            if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+              echo "KVM read/write enabled on runner"
+              echo "available=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "KVM device not accessible — skipping emulator job honestly"
+              echo "available=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "KVM not available on runner — skipping emulator job honestly"
             echo "available=false" >> "$GITHUB_OUTPUT"
@@ -429,7 +436,9 @@ jobs:
           target: default
           arch: x86_64
           profile: pixel_6
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-linux-hw-accel: false
+          emulator-boot-timeout: 300
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
           disable-animations: true
           script: |
             set -e
