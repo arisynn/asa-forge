@@ -571,7 +571,7 @@ class AsaCorePipelineTest {
             w.writeEntry("assets/obsolete_banner.txt", "remove-me".toByteArray(), storeUncompressed = false)
             w.writeEntry("assets/keep_me.txt", "keep-me".toByteArray(), storeUncompressed = false)
         }
-        val splitAxml = buildSyntheticAxml("com.asaforge.sandbox.split", "1.0.0", 1, "unused")
+        val splitAxml = buildSyntheticSplitAxml("com.asaforge.sandbox.split", "config.arm64_v8a")
         AlignedApkZipWriter(splitApk.outputStream().buffered()).use { w ->
             w.writeEntry("AndroidManifest.xml", splitAxml, storeUncompressed = false)
             w.writeEntry("lib/arm64-v8a/libsandbox_split.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
