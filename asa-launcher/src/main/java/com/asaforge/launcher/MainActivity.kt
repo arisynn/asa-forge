@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -28,16 +29,13 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.asaforge.core.inspector.ApkInspector
-import com.asaforge.core.inspector.IntegritySignalScanner
-import com.asaforge.core.model.ApkInspectionReport
 import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
+import com.asaforge.core.split.OfflineLibraryStore
 import com.asaforge.core.split.SplitApkManager
 import com.asaforge.guard.policy.SignedTargetPack
 import com.asaforge.guard.policy.TargetAuthorizationPolicy
-import com.asaforge.guard.policy.TargetEligibilityEvaluator
-import com.asaforge.guard.policy.TargetEvaluationReport
 import com.asaforge.guard.policy.TargetProfile
 import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.policy.TargetStatus
@@ -47,7 +45,8 @@ import com.asaforge.launcher.security.KeystorePassphraseVault
 import com.asaforge.launcher.ui.AsaLoadingOverlay
 import com.asaforge.launcher.ui.AsaSplashOverlay
 import com.asaforge.module.format.AfmodParser
-import com.asaforge.module.model.ModuleLifecycleState
+import com.asaforge.module.registry.MatchedModuleEntry
+import com.asaforge.module.registry.ModuleMatchState
 import com.asaforge.module.registry.ModuleProfileStore
 import com.asaforge.module.registry.ModuleRegistryStore
 import com.asaforge.module.registry.RegisteredModuleRecord
@@ -62,18 +61,12 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
         private const val APP_VERSION = "2.0.0"
+        private const val APP_VERSION_CODE = 210
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
         private const val REQ_IMPORT_TARGET_DESC = 4004
-        private const val REQ_INSPECT_EXTERNAL_APK = 4005
-        private const val REQ_IMPORT_OFFLINE_BASELINE = 4006
-
-        private fun iconResForProfile(profile: TargetProfile): Int = when {
-            profile.supportsLuaHost -> R.drawable.ic_spark_forge
-            profile.isMultiSplit -> R.drawable.ic_layers
-            else -> R.drawable.ic_smartphone
-        }
+        private const val REQ_IMPORT_EXTERNAL_APK = 4005
 
         private val BG_OBSIDIAN = Color.parseColor("#06050D")
         private val SURFACE_CARD = Color.parseColor("#110E1D")
@@ -96,10 +89,10 @@ class MainActivity : Activity() {
     }
 
     private enum class NavTab(val label: String, val iconRes: Int) {
-        APPS("Aplikasi", R.drawable.ic_nav_apps),
-        MODULES("Modul", R.drawable.ic_nav_modules),
-        HISTORY("Riwayat", R.drawable.ic_nav_history),
-        DIAGNOSTICS("Info", R.drawable.ic_nav_diagnostics)
+        LIBRARY("Library", R.drawable.ic_nav_apps),
+        MODULES("Modules", R.drawable.ic_nav_modules),
+        HISTORY("History", R.drawable.ic_nav_history),
+        SETTINGS("Settings", R.drawable.ic_nav_diagnostics)
     }
 
     private data class NavTabViews(val container: LinearLayout, val icon: ImageView, val label: TextView)
@@ -112,6 +105,7 @@ class MainActivity : Activity() {
     private lateinit var profileStore: ModuleProfileStore
     private lateinit var historyStore: InstallHistoryStore
     private lateinit var rollbackManager: ApkRollbackManager
+    private lateinit var offlineLibraryStore: OfflineLibraryStore
     private lateinit var baselineVaultRoot: File
 
     private lateinit var rootFrame: FrameLayout
@@ -122,18 +116,21 @@ class MainActivity : Activity() {
     private lateinit var tabContentContainer: LinearLayout
     private lateinit var navTabViews: Map<NavTab, NavTabViews>
 
-    private var activeTab: NavTab = NavTab.APPS
-    private var selectedTargetPkg: String = TargetAuthorizationPolicy.SANDBOX_BASIC_PACKAGE
+    private var activeTab: NavTab = NavTab.LIBRARY
+    private var selectedLibraryPkg: String? = null
+    private var historyFocusPkg: String? = null
+    private var librarySearchQuery: String = ""
+    private var libraryFilter: LibraryFilter = LibraryFilter.ALL
+    private var librarySort: LibrarySort = LibrarySort.COMPATIBLE_FIRST
     private var moduleSearchQuery: String = ""
     private var moduleFilterKey: String = "ALL"
-    private var deployedVersionsByPkg: MutableMap<String, Map<String, Int>> = mutableMapOf()
-    private var lastInspectionByPkg: MutableMap<String, ApkInspectionReport?> = mutableMapOf()
-    private var lastEvaluatedTargetReport: TargetEvaluationReport? = null
-    private var lastEvaluatedTargetLabel: String? = null
+
+    @Volatile
+    private var libraryEntries: List<LibraryAppEntry> = emptyList()
     private var launcherApkSha: String = "..."
     private var localTargetSignerSha: String = "..."
     private var showRawConsoleLog: Boolean = false
-    private val diagBuffer = StringBuilder("Asa Forge v$APP_VERSION initialized (Offline • Official Release Key).\n")
+    private val diagBuffer = StringBuilder("Asa Forge v$APP_VERSION (code $APP_VERSION_CODE) initialized (Offline • Non-Root).\n")
 
     @Volatile
     private var pendingExportRecord: RegisteredModuleRecord? = null
@@ -148,6 +145,8 @@ class MainActivity : Activity() {
         profileStore = ModuleProfileStore(File(filesDir, "profiles/module_profiles.json"))
         historyStore = InstallHistoryStore(File(filesDir, "history/install_history.json"))
         rollbackManager = ApkRollbackManager(File(filesDir, "rollback"))
+        offlineLibraryStore = OfflineLibraryStore(File(filesDir, "offline_library"))
+        librarySort = DeveloperModePrefs.getLibrarySort(this)
 
         val vault = KeystorePassphraseVault.loadOrCreatePassphrase(
             File(filesDir, "keystore/passphrase.enc")
@@ -166,14 +165,18 @@ class MainActivity : Activity() {
                         loadingOverlay.dismiss()
                         showBanner("Aplikasi berhasil dipasang!", EMERALD_OK, R.drawable.ic_check_circle)
                         toast("Pemasangan berhasil!")
+                        val pkg = selectedLibraryPkg
                         executor.execute {
-                            savedOutputDirFor(selectedTargetPkg).deleteRecursively()
-                            historyStore.append(
-                                action = "INSTALL_SESSION",
-                                targetPackage = selectedTargetPkg,
-                                summary = "Pemasangan ${targetShortName(selectedTargetPkg)} selesai"
-                            )
-                            refreshAllInspections()
+                            if (pkg != null) {
+                                savedOutputDirFor(pkg).deleteRecursively()
+                                LibraryAppScanner.clearCacheFor(pkg)
+                                historyStore.append(
+                                    action = "INSTALL_SESSION",
+                                    targetPackage = pkg,
+                                    summary = "Pemasangan ${displayNameForPkg(pkg)} selesai"
+                                )
+                            }
+                            refreshLibrary(deepPkg = pkg)
                         }
                     }
                     msg.contains("Waiting for user confirmation") -> {
@@ -182,12 +185,13 @@ class MainActivity : Activity() {
                     }
                     msg.contains("INSTALL_FAILED") -> {
                         loadingOverlay.dismiss()
-                        val friendly = if (msg.contains("UPDATE_INCOMPATIBLE")) {
-                            "Tanda tangan berbeda — hapus versi lama dulu lalu pasang kembali."
-                        } else if (msg.contains("ABORTED")) {
-                            "Pemasangan dibatalkan oleh pengguna."
-                        } else {
-                            "Pemasangan gagal. Cek tab Info untuk detail."
+                        val friendly = when {
+                            msg.contains("UPDATE_INCOMPATIBLE") ->
+                                "Tanda tangan berbeda — hapus versi lama dulu secara manual lalu pasang kembali."
+                            msg.contains("ABORTED") ->
+                                "Pemasangan dibatalkan oleh pengguna."
+                            else ->
+                                "Pemasangan gagal. Aktifkan Developer Mode di Settings untuk detail log."
                         }
                         showBanner(friendly, ROSE_DANGER, R.drawable.ic_info)
                         toast(friendly)
@@ -208,7 +212,7 @@ class MainActivity : Activity() {
             )
         }
 
-        // Sleek Minimalist Top App Bar
+        // Minimalist Branded Top App Bar (Preserves Asa Forge SVG Logo & Tagline)
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -237,20 +241,20 @@ class MainActivity : Activity() {
         })
         headerRow.addView(wmCol)
 
-        // Subtle Refresh Icon Button in Header
         headerRow.addView(LinearLayout(this).apply {
             gravity = Gravity.CENTER
             background = roundedBox(SURFACE_CARD, STROKE_SUBTLE, 12)
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
             addView(tintedIcon(R.drawable.ic_refresh, LILAC_SOFT, 18))
             setOnClickListener {
-                refreshAllInspections()
-                toast("Status aplikasi diperbarui")
+                selectedLibraryPkg?.let { LibraryAppScanner.clearCacheFor(it) }
+                refreshLibrary(deepPkg = selectedLibraryPkg)
+                toast("Library diperbarui")
             }
         })
         mainShell.addView(headerRow)
 
-        // Live Dismissible Status Banner (visible across all tabs whenever an action runs)
+        // Live Dismissible Status Banner
         statusBannerIcon = tintedIcon(R.drawable.ic_check_circle, EMERALD_OK, 17).apply {
             layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(9) }
         }
@@ -294,7 +298,7 @@ class MainActivity : Activity() {
         }
         mainShell.addView(scroll)
 
-        // Sleek Modern Bottom Navigation Dock with Lucide-Style Icons
+        // Bottom Navigation Dock: Library | Modules | History | Settings
         val navDivider = View(this).apply {
             setBackgroundColor(STROKE_SUBTLE)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
@@ -326,6 +330,9 @@ class MainActivity : Activity() {
                 addView(iconIv)
                 addView(labelTv)
                 setOnClickListener {
+                    if (tab == NavTab.LIBRARY && activeTab == NavTab.LIBRARY) {
+                        selectedLibraryPkg = null
+                    }
                     activeTab = tab
                     renderActiveTab()
                 }
@@ -355,14 +362,25 @@ class MainActivity : Activity() {
                     ?.let { ApkInspector.inspectSplitSet(it) }
             }.getOrNull()
             launcherApkSha = selfReport?.splits?.firstOrNull()?.sha256 ?: "n/a"
-            refreshAllInspections()
+            refreshLibrary(deepPkg = selectedLibraryPkg)
         }
         renderActiveTab()
     }
 
     override fun onResume() {
         super.onResume()
-        refreshAllInspections()
+        refreshLibrary(deepPkg = selectedLibraryPkg)
+    }
+
+    @Deprecated("Standard Activity back handler")
+    override fun onBackPressed() {
+        if (activeTab == NavTab.LIBRARY && selectedLibraryPkg != null) {
+            selectedLibraryPkg = null
+            renderActiveTab()
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -373,29 +391,32 @@ class MainActivity : Activity() {
     }
 
     private fun savedOutputDirFor(pkg: String): File = File(filesDir, "patched_outputs/$pkg")
-    private fun authorizedProfiles(): List<TargetProfile> = TargetAuthorizationPolicy.getLauncherAuthorizedProfiles(targetRegistryStore)
     private fun targetMetaFor(pkg: String): TargetProfile = TargetAuthorizationPolicy.resolveProfile(pkg, targetRegistryStore)
-    private fun targetShortName(pkg: String): String = targetMetaFor(pkg).shortName
+    private fun displayNameForPkg(pkg: String): String =
+        libraryEntries.firstOrNull { it.packageName == pkg }?.displayName
+            ?: targetRegistryStore.findDescriptor(pkg)?.displayName
+            ?: pkg.substringAfterLast('.')
 
-    private fun refreshAllInspections() {
+    private fun refreshLibrary(deepPkg: String? = null) {
         executor.execute {
-            for (target in authorizedProfiles()) {
-                runCatching {
-                    val splitSet = InstalledPackageHelper.findInstalledSplitSet(this, target.packageName)
-                    if (splitSet != null) {
-                        val report = ApkInspector.inspectSplitSet(splitSet)
-                        lastInspectionByPkg[target.packageName] = report
-                        deployedVersionsByPkg[target.packageName] = report.deployedModuleVersions
-                    } else {
-                        lastInspectionByPkg[target.packageName] = null
-                        deployedVersionsByPkg[target.packageName] = emptyMap()
-                    }
-                }.onFailure { err ->
-                    logLine("Inspect warning (${target.packageName}): ${err.message}")
-                }
+            runCatching {
+                val devMode = DeveloperModePrefs.isDeveloperModeEnabled(this)
+                val scanned = LibraryAppScanner.scanLibrary(
+                    context = this,
+                    targetRegistry = targetRegistryStore,
+                    moduleRegistry = registryStore,
+                    trustStore = trustStore,
+                    offlineLibrary = offlineLibraryStore,
+                    baselineVaultRoot = baselineVaultRoot,
+                    localTargetSignerSha = localTargetSignerSha,
+                    includeSandboxes = devMode,
+                    deepInspectPackage = deepPkg
+                )
+                libraryEntries = scanned
+                runOnUiThread { renderActiveTab() }
+            }.onFailure { err ->
+                logLine("Library scan warning: ${err.message}")
             }
-
-            runOnUiThread { renderActiveTab() }
         }
     }
 
@@ -413,247 +434,493 @@ class MainActivity : Activity() {
 
         tabContentContainer.removeAllViews()
         when (activeTab) {
-            NavTab.APPS -> renderAppsTab()
+            NavTab.LIBRARY -> renderLibraryTab()
             NavTab.MODULES -> renderModulesTab()
             NavTab.HISTORY -> renderHistoryTab()
-            NavTab.DIAGNOSTICS -> renderDiagnosticsTab()
+            NavTab.SETTINGS -> renderSettingsTab()
         }
     }
 
-    // ==================== TAB 1: APLIKASI ====================
-    private fun renderAppsTab() {
-        tabContentContainer.addView(sectionHeader("PILIH APLIKASI TARGET"))
-
-        // High-Contrast Horizontally Scrollable Target Switcher Cards (scales dynamically with TargetRegistry!)
-        val selectorScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = marginBottom(14)
+    // ==================== TAB 1: PRODUCTION APPLICATION LIBRARY ====================
+    private fun renderLibraryTab() {
+        val detailPkg = selectedLibraryPkg
+        if (detailPkg != null) {
+            val entry = libraryEntries.firstOrNull { it.packageName == detailPkg }
+            if (entry != null) {
+                renderLibraryAppDetail(entry)
+                return
+            } else {
+                selectedLibraryPkg = null
+            }
         }
-        val selectorRow = LinearLayout(this).apply {
+
+        // Top Bar: Title + Import External APK/APKS/XAPK/Multi-Split
+        tabContentContainer.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-        }
-        val profiles = authorizedProfiles()
-        if (profiles.none { it.packageName == selectedTargetPkg } && profiles.isNotEmpty()) {
-            selectedTargetPkg = profiles.first().packageName
-        }
-        for ((idx, target) in profiles.withIndex()) {
-            val isSel = (target.packageName == selectedTargetPkg)
-            val rep = lastInspectionByPkg[target.packageName]
-            val depCount = deployedVersionsByPkg[target.packageName]?.size ?: 0
-            val miniStatus = when {
-                rep == null -> "Belum terpasang"
-                depCount > 0 -> "$depCount modul aktif"
-                else -> "${rep.splits.size} APK • Asli"
-            }
-            val dotColor = when {
-                rep == null -> TEXT_MUTED
-                depCount > 0 -> EMERALD_OK
-                else -> CYAN_INFO
-            }
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = marginBottom(10)
 
-            val pillCard = LinearLayout(this).apply {
+            addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(13), dp(12), dp(13), dp(12))
-                background = if (isSel) {
-                    GradientDrawable(
-                        GradientDrawable.Orientation.TL_BR,
-                        intArrayOf(Color.parseColor("#2B1854"), Color.parseColor("#1A1233"))
-                    ).apply {
-                        setStroke(dp(2), VIOLET_PRIMARY)
-                        cornerRadius = dp(16).toFloat()
-                    }
-                } else {
-                    roundedBox(SURFACE_CARD, STROKE_SUBTLE, 16)
-                }
-                layoutParams = LinearLayout.LayoutParams(dp(138), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    if (idx < profiles.lastIndex) marginEnd = dp(8)
-                }
-                setOnClickListener {
-                    selectedTargetPkg = target.packageName
-                    renderActiveTab()
-                }
-
-                // Top icon + kind chip
-                addView(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(tintedIcon(iconResForProfile(target), if (isSel) LILAC_SOFT else TEXT_MUTED, 18).apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
-                    })
-                    addView(TextView(this@MainActivity).apply {
-                        text = target.kindLabel
-                        textSize = 10f
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(if (isSel) LILAC_SOFT else TEXT_MUTED)
-                    })
-                })
-
-                // Target Name
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 addView(TextView(this@MainActivity).apply {
-                    text = target.shortName
-                    textSize = 14f
+                    text = "APPLICATION LIBRARY"
+                    textSize = 11f
+                    letterSpacing = 0.1f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(if (isSel) TEXT_PRIMARY else TEXT_SECONDARY)
-                    setPadding(0, dp(6), 0, dp(4))
+                    setTextColor(TEXT_MUTED)
                 })
+                addView(TextView(this@MainActivity).apply {
+                    val devBadge = if (DeveloperModePrefs.isDeveloperModeEnabled(this@MainActivity)) " • Dev Mode" else ""
+                    text = "${libraryEntries.size} aplikasi & paket$devBadge"
+                    textSize = 12f
+                    setTextColor(TEXT_SECONDARY)
+                })
+            })
 
-                // Status dot + short label
-                addView(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(View(this@MainActivity).apply {
-                        background = GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL
-                            setColor(dotColor)
-                        }
-                        layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { marginEnd = dp(6) }
-                    })
-                    addView(TextView(this@MainActivity).apply {
-                        text = miniStatus
-                        textSize = 11f
-                        setTextColor(if (isSel) TEXT_PRIMARY else TEXT_MUTED)
-                    })
+            addView(iconChip("Import APK", R.drawable.ic_plus_circle, LILAC_SOFT) {
+                launchExternalApkImportPicker()
+            }.apply {
+                (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+                background = roundedBox(SURFACE_ACTIVE, VIOLET_PRIMARY, 12)
+            })
+        })
+
+        // Search Bar
+        val searchBox = EditText(this).apply {
+            hint = "Cari aplikasi, game, atau package name..."
+            setHintTextColor(TEXT_MUTED)
+            setTextColor(TEXT_PRIMARY)
+            setText(librarySearchQuery)
+            textSize = 13f
+            isSingleLine = true
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = roundedBox(SURFACE_CARD, STROKE_SUBTLE, 13)
+            setOnEditorActionListener { v, _, _ ->
+                librarySearchQuery = v.text.toString().trim()
+                renderActiveTab()
+                true
+            }
+        }
+        tabContentContainer.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = marginBottom(8)
+            addView(searchBox.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6)
+                }
+            })
+            addView(iconChip(if (librarySearchQuery.isBlank()) "Cari" else "Reset", R.drawable.ic_refresh, LILAC_SOFT) {
+                librarySearchQuery = if (librarySearchQuery.isBlank()) searchBox.text.toString().trim() else ""
+                renderActiveTab()
+            }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
+        })
+
+        // Filter & Sort Chips
+        val filterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = marginBottom(10)
+        }
+        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        filterRow.addView(iconChip("Urut: ${librarySort.label}", R.drawable.ic_layers, CYAN_INFO) {
+            val allSorts = LibrarySort.values()
+            librarySort = allSorts[(librarySort.ordinal + 1) % allSorts.size]
+            DeveloperModePrefs.setLibrarySort(this, librarySort)
+            renderActiveTab()
+        })
+        for (flt in LibraryFilter.values()) {
+            val isSel = (libraryFilter == flt)
+            filterRow.addView(iconChip(flt.label, R.drawable.ic_nav_apps, if (isSel) VIOLET_GLOW else TEXT_SECONDARY) {
+                libraryFilter = flt
+                renderActiveTab()
+            }.apply {
+                if (isSel) background = roundedBox(SURFACE_ACTIVE, VIOLET_PRIMARY, 10)
+            })
+        }
+        filterScroll.addView(filterRow)
+        tabContentContainer.addView(filterScroll)
+
+        // Apply Search, Filter & Sort
+        val q = librarySearchQuery.lowercase()
+        val filtered = libraryEntries.filter { e ->
+            val matchFilter = when (libraryFilter) {
+                LibraryFilter.ALL -> true
+                LibraryFilter.COMPATIBLE -> e.evaluation.status == TargetStatus.SUPPORTED
+                LibraryFilter.GAMES -> e.isGame
+                LibraryFilter.HAS_MODULES -> e.matchSummary.totalCount > 0
+                LibraryFilter.PATCHED -> e.isPatchedByAsaForge
+                LibraryFilter.IMPORTED -> e.isImportedOffline
+            }
+            val matchSearch = q.isEmpty() ||
+                e.displayName.lowercase().contains(q) ||
+                e.packageName.lowercase().contains(q)
+            matchFilter && matchSearch
+        }
+
+        val sorted = when (librarySort) {
+            LibrarySort.COMPATIBLE_FIRST -> filtered.sortedWith(
+                compareBy<LibraryAppEntry>(
+                    { statusSortRank(it.evaluation.status) },
+                    { -(it.matchSummary.activeCount * 10 + it.matchSummary.totalCount) },
+                    { it.displayName.lowercase() }
+                )
+            )
+            LibrarySort.RECENTLY_PATCHED -> filtered.sortedWith(
+                compareBy<LibraryAppEntry>(
+                    { if (it.isPatchedByAsaForge) 0 else 1 },
+                    { -it.lastUpdatedMs },
+                    { it.displayName.lowercase() }
+                )
+            )
+            LibrarySort.NAME_AZ -> filtered.sortedBy { it.displayName.lowercase() }
+        }
+
+        if (sorted.isEmpty()) {
+            tabContentContainer.addView(makeCard().apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(20), dp(28), dp(20), dp(28))
+                addView(tintedIcon(R.drawable.ic_nav_apps, TEXT_MUTED, 32).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply { bottomMargin = dp(10) }
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = if (libraryEntries.isEmpty()) {
+                        "Belum ada aplikasi di Library"
+                    } else {
+                        "Tidak ada aplikasi yang cocok dengan filter"
+                    }
+                    textSize = 14.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(TEXT_PRIMARY)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = "Ketuk 'Import APK' untuk mengimpor file .apk, .apks, .xapk, atau multi-split APK tanpa harus memasang lebih dulu."
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(TEXT_MUTED)
+                    setPadding(0, dp(6), 0, dp(12))
+                })
+                addView(primaryActionButton("Import APK / APKS / XAPK", R.drawable.ic_plus_circle) {
+                    launchExternalApkImportPicker()
+                })
+            })
+            return
+        }
+
+        // Render Application Cards
+        for (entry in sorted) {
+            tabContentContainer.addView(buildLibraryAppCard(entry))
+        }
+    }
+
+    private fun buildLibraryAppCard(entry: LibraryAppEntry): LinearLayout = makeCard().apply {
+        setPadding(dp(14), dp(13), dp(14), dp(13))
+        val (stFg, stBg) = colorsForTargetStatus(entry.evaluation.status)
+
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+
+            // Authentic App Icon Frame
+            addView(FrameLayout(this@MainActivity).apply {
+                background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 13)
+                layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(12) }
+                val iv = ImageView(this@MainActivity).apply {
+                    if (entry.icon != null) {
+                        setImageDrawable(entry.icon)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        setPadding(dp(4), dp(4), dp(4), dp(4))
+                    } else {
+                        setImageResource(if (entry.splitCount > 1) R.drawable.ic_layers else R.drawable.ic_smartphone)
+                        setColorFilter(LILAC_SOFT)
+                        setPadding(dp(11), dp(11), dp(11), dp(11))
+                    }
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                }
+                addView(iv)
+            })
+
+            // App Name, Package, Version/ABI/Splits
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+                addView(TextView(this@MainActivity).apply {
+                    val tag = when {
+                        entry.isBuiltInSandbox -> "  [Sandbox]"
+                        !entry.isInstalled && entry.isImportedOffline -> "  [Imported]"
+                        entry.isGame -> "  [Game]"
+                        else -> ""
+                    }
+                    text = entry.displayName + tag
+                    textSize = 14.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(TEXT_PRIMARY)
+                    maxLines = 1
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = entry.packageName
+                    textSize = 11f
+                    setTextColor(TEXT_MUTED)
+                    maxLines = 1
+                })
+                val abiTxt = if (entry.abis.isEmpty()) "noarch" else entry.abis.sorted().joinToString("/")
+                val verTxt = if (entry.versionName.isNotBlank()) "v${entry.versionName}" else "v?"
+                val splitTxt = if (entry.splitCount > 1) "${entry.splitCount} splits" else "1 APK"
+                addView(TextView(this@MainActivity).apply {
+                    text = "$verTxt  •  $abiTxt  •  $splitTxt"
+                    textSize = 11f
+                    setTextColor(TEXT_SECONDARY)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            })
+        })
+
+        // Status & Dynamic AFMOD Match Pills Row
+        addView(LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, 0)
+
+            addView(statusPill(entry.evaluation.status.labelId, stFg, stBg).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+            })
+
+            val ms = entry.matchSummary
+            if (ms.activeCount > 0) {
+                addView(statusPill("${ms.activeCount} Active", EMERALD_OK, EMERALD_BG).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
                 })
             }
-            selectorRow.addView(pillCard)
+            if (ms.updateAvailableCount > 0) {
+                addView(statusPill("${ms.updateAvailableCount} Update", AMBER_WARN, AMBER_BG).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                })
+            } else if (ms.compatibleCount > 0) {
+                addView(statusPill("${ms.compatibleCount} Compatible", CYAN_INFO, SURFACE_ELEVATED).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                })
+            } else if (ms.totalCount > 0 && ms.activeCount == 0) {
+                val lbl = if (ms.incompatibleCount > 0) "${ms.incompatibleCount} Incompatible" else "${ms.blockedCount} Blocked"
+                addView(statusPill(lbl, ROSE_DANGER, ROSE_BG))
+            }
+        })
+
+        setOnClickListener {
+            selectedLibraryPkg = entry.packageName
+            historyFocusPkg = entry.packageName
+            renderActiveTab()
+            // Trigger deep ApkInspector + IntegritySignalScanner on selection
+            refreshLibrary(deepPkg = entry.packageName)
         }
-        selectorScroll.addView(selectorRow)
-        tabContentContainer.addView(selectorScroll)
+    }
 
-        // Hero Card for Selected Target
-        val targetMeta = targetMetaFor(selectedTargetPkg)
-        val report = lastInspectionByPkg[selectedTargetPkg]
-        val hasBaseline = CleanBaselineVault.hasBaseline(selectedTargetPkg, baselineVaultRoot)
-        val allTargetRecs = registryStore.listRecords().filter { it.targetPackage == selectedTargetPkg }
-        val enabledRecs = allTargetRecs.filter { it.enabled }
-        val enabledMap = enabledRecs.associate { it.moduleId to it.versionCode }
-        val deployedMap = deployedVersionsByPkg[selectedTargetPkg].orEmpty()
-        val hasPending = enabledMap != deployedMap
-        val savedSignedDir = File(savedOutputDirFor(selectedTargetPkg), "signed")
-        val savedApks = if (savedSignedDir.exists()) {
-            savedSignedDir.listFiles { f -> f.isFile && f.name.endsWith(".apk") }.orEmpty().toList()
-        } else emptyList()
-        val hasSavedBuild = savedApks.any { it.name == "base.apk" }
-        val isSameSigner = report != null &&
-            report.signing.signerCertSha256.equals(localTargetSignerSha, ignoreCase = true)
+    // ==================== LIBRARY APP DETAIL (PRODUCTION USER FLOW) ====================
+    private fun renderLibraryAppDetail(entry: LibraryAppEntry) {
+        val pkg = entry.packageName
+        val eval = entry.evaluation
+        val insp = entry.inspection
+        val (stFg, stBg) = colorsForTargetStatus(eval.status)
 
-        val heroCard = makeCard().apply {
-            // App Header Row
+        // Top Navigation Bar: Back to Library + Re-Inspect
+        tabContentContainer.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = marginBottom(10)
+            addView(iconChip("← Library", R.drawable.ic_nav_apps, LILAC_SOFT) {
+                selectedLibraryPkg = null
+                renderActiveTab()
+            })
+            addView(iconChip("Inspeksi Ulang", R.drawable.ic_refresh, CYAN_INFO) {
+                LibraryAppScanner.clearCacheFor(pkg)
+                refreshLibrary(deepPkg = pkg)
+                toast("Menginspeksi ulang ${entry.displayName}...")
+            })
+        })
+
+        // 1. App Identity & Technical Metadata Card
+        tabContentContainer.addView(makeCard().apply {
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = marginBottom(12)
 
-                addView(LinearLayout(this@MainActivity).apply {
-                    gravity = Gravity.CENTER
-                    background = roundedBox(SURFACE_ACTIVE, VIOLET_PRIMARY, 14)
-                    layoutParams = LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(12) }
-                    addView(tintedIcon(iconResForProfile(targetMeta), LILAC_SOFT, 22))
+                addView(FrameLayout(this@MainActivity).apply {
+                    background = roundedBox(SURFACE_ELEVATED, VIOLET_PRIMARY, 14)
+                    layoutParams = LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginEnd = dp(12) }
+                    addView(ImageView(this@MainActivity).apply {
+                        if (entry.icon != null) {
+                            setImageDrawable(entry.icon)
+                            setPadding(dp(4), dp(4), dp(4), dp(4))
+                        } else {
+                            setImageResource(if (entry.splitCount > 1) R.drawable.ic_layers else R.drawable.ic_smartphone)
+                            setColorFilter(LILAC_SOFT)
+                            setPadding(dp(12), dp(12), dp(12), dp(12))
+                        }
+                        layoutParams = FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT,
+                            FrameLayout.LayoutParams.MATCH_PARENT
+                        )
+                    })
                 })
 
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                     addView(TextView(this@MainActivity).apply {
-                        text = targetMeta.displayName
-                        textSize = 16.5f
+                        text = entry.displayName
+                        textSize = 17.5f
                         setTypeface(null, Typeface.BOLD)
                         setTextColor(TEXT_PRIMARY)
                     })
-                    val sub = if (report != null) {
-                        "v${report.manifest.versionName}  •  ${report.splits.size} paket APK" +
-                            if (hasBaseline) "  •  Backup Asli Tersimpan" else ""
-                    } else if (hasBaseline) {
-                        "Belum terpasang  •  Backup Asli Tersimpan"
-                    } else {
-                        "Belum terpasang di perangkat"
+                    addView(TextView(this@MainActivity).apply {
+                        text = pkg
+                        textSize = 11.5f
+                        setTextColor(TEXT_MUTED)
+                    })
+                    val origin = when {
+                        entry.isInstalled && entry.isImportedOffline -> "Terpasang + APK Offline"
+                        entry.isInstalled -> "Terpasang di Perangkat"
+                        else -> "Impor Offline (${entry.sourceFormat}) — Belum Terpasang"
                     }
                     addView(TextView(this@MainActivity).apply {
-                        text = sub
+                        text = origin
                         textSize = 11.5f
-                        setTextColor(TEXT_SECONDARY)
+                        setTextColor(CYAN_INFO)
                         setPadding(0, dp(2), 0, 0)
                     })
                 })
             })
 
-            // Friendly Status Pill
-            val (badgeLabel, badgeFg, badgeBg) = when {
-                report == null && !hasBaseline -> Triple("Pasang versi asli terlebih dulu", AMBER_WARN, AMBER_BG)
-                report == null && hasBaseline -> Triple("Backup Asli Siap Diproses", CYAN_INFO, SURFACE_ELEVATED)
-                hasPending && enabledRecs.isNotEmpty() -> Triple("${enabledRecs.size} modul siap diterapkan", AMBER_WARN, AMBER_BG)
-                deployedMap.isNotEmpty() -> Triple("${deployedMap.size} Modul Aktif & Berjalan", EMERALD_OK, EMERALD_BG)
-                else -> Triple("Aplikasi Asli (Belum ada modul)", TEXT_SECONDARY, SURFACE_ELEVATED)
-            }
-            addView(statusPill(badgeLabel, badgeFg, badgeBg).apply {
+            addView(statusPill("${eval.status.name} • ${eval.status.labelId}", stFg, stBg).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
+                ).apply { bottomMargin = dp(10) }
             })
 
-            // Friendly Active / Selected Modules List (no code dumps!)
-            if (enabledRecs.isNotEmpty()) {
-                val listBox = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 12)
-                    layoutParams = marginBottom(14)
-                }
-                listBox.addView(TextView(this@MainActivity).apply {
-                    text = "Modul Dipilih untuk ${targetMeta.shortName}"
-                    textSize = 11f
+            val verLabel = if (entry.versionName.isNotBlank()) "${entry.versionName} (code ${entry.versionCode})" else "N/A"
+            val abiLabel = if (entry.abis.isEmpty()) "noarch / belum terdeteksi" else entry.abis.sorted().joinToString(", ")
+            val splitComplete = insp?.splits?.any { it.isBase } ?: true
+            val signerShort = insp?.signing?.signerCertSha256?.take(23)?.plus("...") ?: "Menunggu inspeksi..."
+            addView(infoRow("Versi", verLabel))
+            addView(infoRow("Arsitektur (ABI)", abiLabel))
+            addView(infoRow("Kelengkapan Split", "${entry.splitCount} APK (${if (splitComplete) "Base lengkap" else "Tidak lengkap"})"))
+            addView(infoRow("Signer APK", signerShort))
+            addView(infoRow("Clean Baseline", if (entry.hasCleanBaseline) "Tersimpan" else "Belum ada"))
+
+            // 4-Axis AsaGuard Assessment Box
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+
+                addView(TextView(this@MainActivity).apply {
+                    text = "Evaluasi 4-Sumbu AsaGuard"
+                    textSize = 12f
                     setTypeface(null, Typeface.BOLD)
-                    setTextColor(TEXT_SECONDARY)
-                    setPadding(0, 0, 0, dp(6))
+                    setTextColor(LILAC_SOFT)
                 })
-                for (rec in enabledRecs) {
-                    val activeNow = deployedMap[rec.moduleId] == rec.versionCode
-                    listBox.addView(LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, dp(3), 0, dp(3))
-                        addView(tintedIcon(
-                            R.drawable.ic_check_circle,
-                            if (activeNow) EMERALD_OK else AMBER_WARN,
-                            15
-                        ).apply {
-                            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginEnd = dp(8) }
-                        })
-                        addView(TextView(this@MainActivity).apply {
-                            text = "${rec.name}  v${rec.version}"
-                            textSize = 12.5f
-                            setTextColor(TEXT_PRIMARY)
-                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                        })
-                        addView(TextView(this@MainActivity).apply {
-                            text = if (activeNow) "Aktif" else "Menunggu"
-                            textSize = 10.5f
-                            setTypeface(null, Typeface.BOLD)
-                            setTextColor(if (activeNow) EMERALD_OK else AMBER_WARN)
-                        })
+                addView(TextView(this@MainActivity).apply {
+                    text = eval.primaryReason
+                    textSize = 11.5f
+                    setTextColor(TEXT_PRIMARY)
+                    setPadding(0, dp(4), 0, dp(4))
+                })
+                val rtText = if (eval.runtimeTested) "Runtime diuji" else "Runtime belum diuji"
+                addView(TextView(this@MainActivity).apply {
+                    text = "Kebijakan: ${eval.policy.decision.name}\n" +
+                        "Otorisasi: ${eval.authorization.status.name} (basis=${eval.authorization.basis?.name ?: "NONE"})\n" +
+                        "Teknis: ${eval.technical.status.name} ($rtText)"
+                    textSize = 10.5f
+                    setTextColor(TEXT_SECONDARY)
+                })
+                if (eval.protectionIndications.isNotEmpty()) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Indikasi Proteksi (Non-Blokir): " + eval.protectionIndications.joinToString(", ") { it.code }
+                        textSize = 10.5f
+                        setTextColor(CYAN_INFO)
+                        setPadding(0, dp(5), 0, 0)
                     })
                 }
-                addView(listBox)
+                if (eval.verifiedBarriers.isNotEmpty()) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Penghalang Terverifikasi: " + eval.verifiedBarriers.joinToString(", ") { "${it.code} (${it.stage.name})" }
+                        textSize = 10.5f
+                        setTextColor(ROSE_DANGER)
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                }
+            })
+
+            if (eval.status == TargetStatus.UNSUPPORTED) {
+                addView(secondaryActionButton(
+                    label = "Impor Target Pack (.aftarget / .target.json)",
+                    iconRes = R.drawable.ic_plus_circle,
+                    accentColor = LILAC_SOFT
+                ) {
+                    launchTargetDescriptorPicker()
+                })
+            }
+        })
+
+        // 2. Dynamic AFMOD Matching Card
+        val matches = entry.matchSummary.matches
+        tabContentContainer.addView(sectionHeader("DYNAMIC AFMOD MATCHING (${matches.size})"))
+        tabContentContainer.addView(makeCard().apply {
+            if (matches.isEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Belum ada modul .afmod untuk ${entry.displayName}."
+                    textSize = 12.5f
+                    setTextColor(TEXT_MUTED)
+                    setPadding(0, dp(2), 0, dp(8))
+                })
+            } else {
+                for (m in matches) {
+                    addView(buildMatchedModuleRow(m))
+                }
             }
 
-            // Per-Target Saved Preset Profiles Row (v2.0.0)
-            val savedProfiles = profileStore.listForTarget(selectedTargetPkg)
+            // Per-Target Preset Profiles Row
+            val allTargetRecs = registryStore.listRecords().filter { it.targetPackage == pkg }
+            val enabledMap = allTargetRecs.filter { it.enabled }.associate { it.moduleId to it.versionCode }
+            val savedProfiles = profileStore.listForTarget(pkg)
             if (allTargetRecs.isNotEmpty()) {
                 val presetScroll = HorizontalScrollView(this@MainActivity).apply {
                     isHorizontalScrollBarEnabled = false
-                    layoutParams = marginBottom(10)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8); bottomMargin = dp(4) }
                 }
                 val presetRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
                 presetRow.addView(iconChip("Simpan Preset", R.drawable.ic_plus_circle, LILAC_SOFT) {
-                    promptSavePresetProfile(selectedTargetPkg, enabledMap)
+                    promptSavePresetProfile(pkg, enabledMap)
                 })
                 for (prof in savedProfiles) {
                     presetRow.addView(iconChip(prof.name, R.drawable.ic_layers, CYAN_INFO) {
                         applyPresetProfile(prof)
                     }.apply {
                         setOnLongClickListener {
-                            profileStore.deleteProfile(prof.profileId)
+                            profileStore.deleteProfile(prof.id)
                             toast("Preset '${prof.name}' dihapus")
                             renderActiveTab()
                             true
@@ -664,221 +931,175 @@ class MainActivity : Activity() {
                 addView(presetScroll)
             }
 
-            // Primary CTA Button
-            if (enabledRecs.isEmpty()) {
+            addView(secondaryActionButton(
+                label = "Impor Modul (.afmod)",
+                iconRes = R.drawable.ic_plus_circle,
+                accentColor = LILAC_SOFT
+            ) {
+                launchAfmodPicker()
+            })
+        })
+
+        // 3. Production Action Bar: Patch & Sign -> Install -> Launch
+        val enabledRecs = registryStore.listRecords().filter { it.targetPackage == pkg && it.enabled }
+        val savedSignedDir = File(savedOutputDirFor(pkg), "signed")
+        val hasSavedReady = File(savedSignedDir, "base.apk").exists()
+        val hasSourceToPatch = entry.isInstalled || entry.isImportedOffline || entry.hasCleanBaseline
+        val signerMatchesLocal = insp?.signing?.signerCertSha256.equals(localTargetSignerSha, ignoreCase = true)
+
+        tabContentContainer.addView(sectionHeader("AKSI PRODUKSI"))
+        tabContentContainer.addView(makeCard().apply {
+            if (eval.canPatch && hasSourceToPatch && enabledRecs.isNotEmpty()) {
                 addView(primaryActionButton(
-                    label = "Pilih / Impor Modul untuk ${targetMeta.shortName}",
-                    iconRes = R.drawable.ic_plus_circle
-                ) {
-                    activeTab = NavTab.MODULES
-                    renderActiveTab()
-                })
-            } else {
-                addView(primaryActionButton(
-                    label = "Terapkan ${enabledRecs.size} Modul ke ${targetMeta.shortName}",
+                    label = "Patch & Sign (${enabledRecs.size} Modul)",
                     iconRes = R.drawable.ic_spark_forge
                 ) {
-                    runPatchForTarget(selectedTargetPkg)
+                    runPatchForTarget(pkg)
+                })
+            } else if (!eval.canPatch) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Patch & Sign dinonaktifkan oleh AsaGuard (${eval.policy.decision.name}). Aplikasi tetap dapat diinspeksi secara baca-saja."
+                    textSize = 11.5f
+                    setTextColor(AMBER_WARN)
+                    setPadding(0, dp(2), 0, dp(8))
+                })
+            } else if (enabledRecs.isEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Aktifkan atau impor minimal 1 modul .afmod yang kompatibel untuk membangun APK."
+                    textSize = 11.5f
+                    setTextColor(TEXT_SECONDARY)
+                    setPadding(0, dp(2), 0, dp(8))
                 })
             }
 
-            // Offline .apk / .apks / .xapk Clean Baseline Import (works even before target is installed!)
-            if (!hasBaseline) {
-                addView(secondaryActionButton(
-                    label = "Impor Baseline Offline (.apk / .apks / .xapk)",
-                    iconRes = R.drawable.ic_upload,
-                    accentColor = CYAN_INFO
-                ) {
-                    launchOfflineBaselinePicker()
-                })
-            }
-
-            // Smart Install / Uninstall Action Area
-            if (hasSavedBuild) {
-                val installLabel = if (isSameSigner || report == null) {
-                    "Pasang ${targetMeta.shortName} (${savedApks.size} APK)"
-                } else {
-                    "Langkah 2: Pasang Hasil Mod (${savedApks.size} APK)"
-                }
-
-                if (report != null && !isSameSigner) {
-                    addView(TextView(this@MainActivity).apply {
-                        text = "Pemasangan pertama kali memerlukan hapus versi asli terlebih dulu (data aplikasi target akan direset)."
-                        textSize = 11f
-                        setTextColor(AMBER_WARN)
-                        setPadding(dp(4), dp(10), dp(4), dp(4))
-                    })
+            if (hasSavedReady) {
+                val needsUninstallFirst = entry.isInstalled && !signerMatchesLocal
+                if (needsUninstallFirst) {
                     addView(secondaryActionButton(
-                        label = "Langkah 1: Hapus Versi Asli ${targetMeta.shortName}",
+                        label = "Langkah 1: Hapus Versi Asli (Konfirmasi Manual)",
                         iconRes = R.drawable.ic_trash,
-                        accentColor = AMBER_WARN
+                        accentColor = ROSE_DANGER
                     ) {
-                        launchUninstall(selectedTargetPkg)
+                        launchUninstall(pkg)
                     })
                 }
-
-                addView(secondaryActionButton(
-                    label = installLabel,
-                    iconRes = R.drawable.ic_download,
-                    accentColor = EMERALD_OK
+                addView(primaryActionButton(
+                    label = if (needsUninstallFirst) "Langkah 2: Install Hasil Patch" else "Install Hasil Patch",
+                    iconRes = R.drawable.ic_download
                 ) {
-                    runInstallSaved(selectedTargetPkg)
+                    runInstallSaved(pkg)
                 })
-            } else if (report != null && !isSameSigner) {
+            }
+
+            if (entry.isInstalled) {
+                val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+                if (launchIntent != null) {
+                    addView(secondaryActionButton(
+                        label = "Launch ${entry.displayName}",
+                        iconRes = R.drawable.ic_play,
+                        accentColor = EMERALD_OK
+                    ) {
+                        startActivity(launchIntent)
+                    })
+                }
                 addView(secondaryActionButton(
-                    label = "Hapus ${targetMeta.shortName} (Opsional)",
+                    label = "Hapus Aplikasi",
+                    iconRes = R.drawable.ic_trash,
+                    accentColor = ROSE_DANGER
+                ) {
+                    launchUninstall(pkg)
+                })
+            }
+
+            if (entry.isImportedOffline) {
+                addView(secondaryActionButton(
+                    label = "Hapus Paket Impor dari Library Offline",
                     iconRes = R.drawable.ic_trash,
                     accentColor = TEXT_SECONDARY
                 ) {
-                    launchUninstall(selectedTargetPkg)
-                })
-            }
-        }
-        tabContentContainer.addView(heroCard)
-
-        // Dynamic General-Purpose Target Registry & 5-State Inspector Card
-        tabContentContainer.addView(sectionHeader("TARGET REGISTRY & INSPEKSI APLIKASI"))
-        tabContentContainer.addView(makeCard().apply {
-            addView(TextView(this@MainActivity).apply {
-                text = "Dukungan Aplikasi Modular Fleksibel"
-                textSize = 15.5f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(TEXT_PRIMARY)
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = "Tambahkan target baru lewat file .target.json atau inspeksi aplikasi/APK mana pun secara baca-saja tanpa perlu rebuild Asa Forge."
-                textSize = 11.5f
-                setTextColor(TEXT_SECONDARY)
-                setPadding(0, dp(4), 0, dp(10))
-            })
-
-            val actionRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = marginBottom(8)
-            }
-            actionRow.addView(iconChip("Impor Target (.aftarget/.json)", R.drawable.ic_plus_circle, LILAC_SOFT) {
-                launchTargetDescriptorPicker()
-            })
-            actionRow.addView(iconChip("Inspeksi Aplikasi / APK", R.drawable.ic_shield_lock, CYAN_INFO) {
-                showInspectTargetChoiceDialog()
-            })
-            addView(actionRow)
-
-            // List user-registered external targets
-            val externalDescs = targetRegistryStore.listAllDescriptors().filter { !it.builtIn }
-            if (externalDescs.isNotEmpty()) {
-                addView(TextView(this@MainActivity).apply {
-                    text = "Target Eksternal Terdaftar (${externalDescs.size})"
-                    textSize = 11f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(TEXT_MUTED)
-                    setPadding(0, dp(6), 0, dp(4))
-                })
-                for (d in externalDescs) {
-                    addView(LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                        background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 10)
-                        layoutParams = marginBottom(6)
-                        addView(LinearLayout(this@MainActivity).apply {
-                            orientation = LinearLayout.VERTICAL
-                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                            addView(TextView(this@MainActivity).apply {
-                                text = "${d.displayName} (${d.authorizationBasis.name})"
-                                textSize = 12f
-                                setTypeface(null, Typeface.BOLD)
-                                setTextColor(TEXT_PRIMARY)
-                            })
-                            addView(TextView(this@MainActivity).apply {
-                                text = "${d.packageName} • ${d.hostContract.name}"
-                                textSize = 10.5f
-                                setTextColor(TEXT_MUTED)
-                            })
-                        })
-                        addView(iconChip("Hapus", R.drawable.ic_trash, ROSE_DANGER) {
-                            targetRegistryStore.removeUserDescriptor(d.packageName)
-                            if (selectedTargetPkg == d.packageName) {
-                                selectedTargetPkg = TargetAuthorizationPolicy.SANDBOX_BASIC_PACKAGE
-                            }
-                            showBanner("Target ${d.displayName} dihapus dari registry.", TEXT_SECONDARY, R.drawable.ic_info)
-                            refreshAllInspections()
-                        })
-                    })
-                }
-            }
-
-            // Latest 5-State Evaluation Report (SUPPORTED / UNSUPPORTED / INCOMPATIBLE / AUTHORIZATION_REQUIRED / TECHNICALLY_BLOCKED)
-            val evalRep = lastEvaluatedTargetReport
-            if (evalRep != null) {
-                val (fg, bg) = when (evalRep.status) {
-                    TargetStatus.SUPPORTED -> EMERALD_OK to EMERALD_BG
-                    TargetStatus.UNSUPPORTED -> CYAN_INFO to SURFACE_ELEVATED
-                    TargetStatus.INCOMPATIBLE -> AMBER_WARN to AMBER_BG
-                    TargetStatus.AUTHORIZATION_REQUIRED -> AMBER_WARN to AMBER_BG
-                    TargetStatus.TECHNICALLY_BLOCKED -> ROSE_DANGER to ROSE_BG
-                    TargetStatus.POLICY_DENIED -> ROSE_DANGER to ROSE_BG
-                }
-                addView(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 12)
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(6) }
-                    addView(TextView(this@MainActivity).apply {
-                        text = lastEvaluatedTargetLabel ?: evalRep.packageName
-                        textSize = 13.5f
-                        setTypeface(null, Typeface.BOLD)
-                        setTextColor(TEXT_PRIMARY)
-                    })
-                    addView(TextView(this@MainActivity).apply {
-                        text = evalRep.packageName
-                        textSize = 11f
-                        setTextColor(TEXT_MUTED)
-                        setPadding(0, 0, 0, dp(6))
-                    })
-                    addView(statusPill("${evalRep.status.name} • ${evalRep.status.labelId}", fg, bg).apply {
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { bottomMargin = dp(6) }
-                    })
-                    addView(TextView(this@MainActivity).apply {
-                        text = evalRep.primaryReason
-                        textSize = 11.5f
-                        setTextColor(TEXT_SECONDARY)
-                    })
-                    addView(TextView(this@MainActivity).apply {
-                        val rtLabel = if (evalRep.runtimeTested) "Runtime diuji" else "Runtime belum diuji"
-                        text = "Kebijakan: ${evalRep.policy.decision.name} • Otorisasi: ${evalRep.authorization.status.name} • Teknis: ${evalRep.technical.status.name} ($rtLabel)"
-                        textSize = 10.5f
-                        setTextColor(TEXT_MUTED)
-                        setPadding(0, dp(4), 0, 0)
-                    })
-                    if (evalRep.protectionIndications.isNotEmpty()) {
-                        addView(TextView(this@MainActivity).apply {
-                            text = "Indikasi Proteksi (Non-Blokir): " + evalRep.protectionIndications.joinToString(", ") { it.code }
-                            textSize = 10.5f
-                            setTextColor(CYAN_INFO)
-                            setPadding(0, dp(5), 0, 0)
-                        })
-                    }
-                    if (evalRep.verifiedBarriers.isNotEmpty()) {
-                        addView(TextView(this@MainActivity).apply {
-                            text = "Penghalang Terverifikasi: " + evalRep.verifiedBarriers.joinToString(", ") { "${it.code} (${it.stage.name})" }
-                            textSize = 10.5f
-                            setTextColor(ROSE_DANGER)
-                            setPadding(0, dp(4), 0, 0)
-                        })
-                    }
+                    offlineLibraryStore.removeEntry(pkg)
+                    LibraryAppScanner.clearCacheFor(pkg)
+                    if (!entry.isInstalled) selectedLibraryPkg = null
+                    showBanner("Paket impor ${entry.displayName} dihapus dari Library.", TEXT_SECONDARY, R.drawable.ic_trash)
+                    refreshLibrary(deepPkg = selectedLibraryPkg)
                 })
             }
         })
     }
 
-    // ==================== TAB 2: MODUL ====================
+    private fun buildMatchedModuleRow(m: MatchedModuleEntry): LinearLayout {
+        val rec = m.record
+        val (fg, bg) = colorsForMatchState(m.state)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 12)
+            layoutParams = marginBottom(8)
+
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(TextView(this@MainActivity).apply {
+                        text = "${rec.name}  v${rec.version}"
+                        textSize = 13.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(TEXT_PRIMARY)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "${rec.author}  •  API v${m.minAsaApiVersion}" +
+                            (m.maxAsaApiVersion?.let { "..v$it" } ?: "") +
+                            "  •  ${m.supportedAbis.joinToString("/")}"
+                        textSize = 10.5f
+                        setTextColor(TEXT_MUTED)
+                    })
+                })
+
+                val canToggle = m.state == ModuleMatchState.ACTIVE ||
+                    m.state == ModuleMatchState.COMPATIBLE ||
+                    m.state == ModuleMatchState.UPDATE_AVAILABLE
+                if (canToggle) {
+                    addView(Switch(this@MainActivity).apply {
+                        isChecked = rec.enabled
+                        thumbTintList = ColorStateList.valueOf(if (rec.enabled) VIOLET_GLOW else TEXT_MUTED)
+                        trackTintList = ColorStateList.valueOf(if (rec.enabled) SURFACE_ACTIVE else STROKE_SUBTLE)
+                        setOnCheckedChangeListener { _, checked ->
+                            registryStore.setModuleEnabled(rec.moduleId, rec.versionCode, checked)
+                            showBanner(
+                                "${rec.name} ${if (checked) "dipilih" else "dinonaktifkan"} — ketuk Patch & Sign untuk menerapkan.",
+                                if (checked) VIOLET_GLOW else TEXT_SECONDARY,
+                                R.drawable.ic_spark_forge
+                            )
+                            refreshLibrary(deepPkg = rec.targetPackage)
+                        }
+                    })
+                }
+            })
+
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, 0)
+                addView(statusPill(m.state.label, fg, bg).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = m.reason
+                    textSize = 10.5f
+                    setTextColor(TEXT_SECONDARY)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+            })
+        }
+    }
+
+    // ==================== TAB 2: MODULES ====================
     private fun renderModulesTab() {
         tabContentContainer.addView(makeCard().apply {
             addView(TextView(this@MainActivity).apply {
@@ -888,7 +1109,7 @@ class MainActivity : Activity() {
                 setTextColor(TEXT_PRIMARY)
             })
             addView(TextView(this@MainActivity).apply {
-                text = "Tambahkan modul offline tanpa membangun ulang Asa Forge."
+                text = "Modul dicocokkan otomatis ke aplikasi target berdasarkan package, versi, ABI, API, dan AsaGuard tanpa rebuild launcher."
                 textSize = 12f
                 setTextColor(TEXT_SECONDARY)
                 setPadding(0, dp(4), 0, dp(12))
@@ -916,7 +1137,7 @@ class MainActivity : Activity() {
                     setTextColor(TEXT_PRIMARY)
                 })
                 addView(TextView(this@MainActivity).apply {
-                    text = "Ketuk tombol Impor Modul di atas untuk memilih file .afmod dari penyimpanan."
+                    text = "Ketuk Impor Modul di atas untuk memilih file .afmod dari penyimpanan."
                     textSize = 12f
                     gravity = Gravity.CENTER
                     setTextColor(TEXT_MUTED)
@@ -926,7 +1147,6 @@ class MainActivity : Activity() {
             return
         }
 
-        // v2.0.0 Search Bar & Filter Chips on Modules Tab
         val searchBox = EditText(this).apply {
             hint = "Cari modul berdasarkan nama, target, atau pembuat..."
             setHintTextColor(TEXT_MUTED)
@@ -936,14 +1156,13 @@ class MainActivity : Activity() {
             isSingleLine = true
             setPadding(dp(14), dp(11), dp(14), dp(11))
             background = roundedBox(SURFACE_CARD, STROKE_SUBTLE, 13)
-            layoutParams = marginBottom(10)
             setOnEditorActionListener { v, _, _ ->
                 moduleSearchQuery = v.text.toString().trim()
                 renderActiveTab()
                 true
             }
         }
-        val searchRow = LinearLayout(this).apply {
+        tabContentContainer.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = marginBottom(8)
@@ -955,25 +1174,25 @@ class MainActivity : Activity() {
             addView(iconChip(if (moduleSearchQuery.isBlank()) "Cari" else "Reset", R.drawable.ic_refresh, LILAC_SOFT) {
                 moduleSearchQuery = if (moduleSearchQuery.isBlank()) searchBox.text.toString().trim() else ""
                 renderActiveTab()
-            })
-        }
-        tabContentContainer.addView(searchRow)
+            }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
+        })
 
+        // Dynamic target filter chips derived strictly from imported modules (zero hardcoded packages!)
         val filterScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = marginBottom(10)
         }
         val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val filterOptions = mutableListOf("ALL" to "Semua", "ENABLED" to "Aktif")
-        for (p in authorizedProfiles()) {
-            filterOptions += p.packageName to p.shortName
+        for (pkg in allRecords.map { it.targetPackage }.distinct().sorted()) {
+            filterOptions += pkg to displayNameForPkg(pkg)
         }
         for ((key, lbl) in filterOptions) {
             val active = (moduleFilterKey == key)
             filterRow.addView(iconChip(lbl, R.drawable.ic_nav_modules, if (active) VIOLET_GLOW else TEXT_SECONDARY) {
                 moduleFilterKey = key
                 renderActiveTab()
-            })
+            }.apply { if (active) background = roundedBox(SURFACE_ACTIVE, VIOLET_PRIMARY, 10) })
         }
         filterScroll.addView(filterRow)
         tabContentContainer.addView(filterScroll)
@@ -989,26 +1208,26 @@ class MainActivity : Activity() {
                 rec.name.lowercase().contains(qLower) ||
                 rec.moduleId.lowercase().contains(qLower) ||
                 rec.author.lowercase().contains(qLower) ||
-                targetShortName(rec.targetPackage).lowercase().contains(qLower)
+                rec.targetPackage.lowercase().contains(qLower) ||
+                displayNameForPkg(rec.targetPackage).lowercase().contains(qLower)
             matchesFilter && matchesSearch
+        }
+
+        // Index live match states from scanned Library
+        val matchByKey = mutableMapOf<String, MatchedModuleEntry>()
+        for (entry in libraryEntries) {
+            for (m in entry.matchSummary.matches) {
+                matchByKey["${m.record.moduleId}@${m.record.versionCode}"] = m
+            }
         }
 
         tabContentContainer.addView(sectionHeader("MODUL TERPASANG (${filteredRecords.size}/${allRecords.size})"))
 
         for (rec in filteredRecords) {
-            val deployedForTarget = deployedVersionsByPkg[rec.targetPackage].orEmpty()
-            val isExactVersionDeployed = deployedForTarget[rec.moduleId] == rec.versionCode
-            val state = when {
-                rec.enabled && isExactVersionDeployed -> ModuleLifecycleState.ACTIVE
-                rec.enabled && !isExactVersionDeployed -> ModuleLifecycleState.PENDING_CHANGES
-                !rec.enabled && isExactVersionDeployed -> ModuleLifecycleState.PENDING_CHANGES
-                else -> ModuleLifecycleState.INSTALLED
-            }
-            val (stateText, stateFg, stateBg) = when (state) {
-                ModuleLifecycleState.ACTIVE -> Triple("Aktif", EMERALD_OK, EMERALD_BG)
-                ModuleLifecycleState.PENDING_CHANGES -> Triple("Perlu Diterapkan", AMBER_WARN, AMBER_BG)
-                else -> Triple("Nonaktif", TEXT_MUTED, SURFACE_ELEVATED)
-            }
+            val matched = matchByKey["${rec.moduleId}@${rec.versionCode}"]
+            val matchState = matched?.state ?: ModuleMatchState.BLOCKED
+            val (stateFg, stateBg) = colorsForMatchState(matchState)
+            val stateText = matched?.state?.label ?: "Target Belum Di Library"
             val trustText = when (rec.trustLevel) {
                 PublisherTrustLevel.TRUSTED_BUILTIN -> "Resmi"
                 PublisherTrustLevel.TRUSTED_USER_PINNED -> "Disetujui"
@@ -1016,7 +1235,6 @@ class MainActivity : Activity() {
             }
 
             tabContentContainer.addView(makeCard().apply {
-                // Header Row: Name + Version + Native Switch
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -1044,19 +1262,16 @@ class MainActivity : Activity() {
                         trackTintList = ColorStateList.valueOf(if (rec.enabled) SURFACE_ACTIVE else STROKE_SUBTLE)
                         setOnCheckedChangeListener { _, checked ->
                             registryStore.setModuleEnabled(rec.moduleId, rec.versionCode, checked)
-                            selectedTargetPkg = rec.targetPackage
-                            val verb = if (checked) "diaktifkan" else "dinonaktifkan"
                             showBanner(
-                                "${rec.name} $verb — buka tab Aplikasi lalu ketuk Terapkan Mod.",
+                                "${rec.name} ${if (checked) "diaktifkan" else "dinonaktifkan"}.",
                                 if (checked) VIOLET_GLOW else TEXT_SECONDARY,
                                 R.drawable.ic_spark_forge
                             )
-                            renderActiveTab()
+                            refreshLibrary(deepPkg = rec.targetPackage)
                         }
                     })
                 })
 
-                // Badges Row: Lifecycle + Target + Trust
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, dp(10), 0, dp(10))
@@ -1066,7 +1281,7 @@ class MainActivity : Activity() {
                             LinearLayout.LayoutParams.WRAP_CONTENT
                         ).apply { marginEnd = dp(6) }
                     })
-                    addView(statusPill(targetShortName(rec.targetPackage), LILAC_SOFT, SURFACE_ELEVATED).apply {
+                    addView(statusPill(displayNameForPkg(rec.targetPackage), LILAC_SOFT, SURFACE_ELEVATED).apply {
                         layoutParams = LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1075,7 +1290,6 @@ class MainActivity : Activity() {
                     addView(statusPill(trustText, CYAN_INFO, SURFACE_ELEVATED))
                 })
 
-                // Action Chips with Lucide Icons
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     addView(iconChip("Detail", R.drawable.ic_info, CYAN_INFO) { showModuleDetailsDialog(rec) })
@@ -1084,127 +1298,151 @@ class MainActivity : Activity() {
                         registryStore.deleteModuleVersion(rec.moduleId, rec.versionCode)
                         logLine("Deleted ${rec.moduleId} v${rec.version}")
                         showBanner("${rec.name} v${rec.version} dihapus.", TEXT_SECONDARY, R.drawable.ic_trash)
-                        renderActiveTab()
+                        refreshLibrary(deepPkg = selectedLibraryPkg)
                     })
                 })
             })
         }
     }
 
-    // ==================== TAB 3: RIWAYAT & PEMULIHAN ====================
+    // ==================== TAB 3: HISTORY & RECOVERY ====================
     private fun renderHistoryTab() {
-        val targetMeta = targetMetaFor(selectedTargetPkg)
+        val candidatePkgs = linkedSetOf<String>()
+        selectedLibraryPkg?.let { candidatePkgs += it }
+        historyFocusPkg?.let { candidatePkgs += it }
+        baselineVaultRoot.listFiles { f -> f.isDirectory }?.forEach { candidatePkgs += it.name }
+        File(filesDir, "rollback").listFiles { f -> f.isDirectory }?.forEach { candidatePkgs += it.name }
+        libraryEntries.filter { it.isPatchedByAsaForge || it.hasCleanBaseline }.forEach { candidatePkgs += it.packageName }
 
-        tabContentContainer.addView(sectionHeader("PEMULIHAN VERSI (${targetMeta.shortName.uppercase()})"))
-        tabContentContainer.addView(makeCard().apply {
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = marginBottom(8)
-                addView(tintedIcon(R.drawable.ic_rotate_ccw, AMBER_WARN, 18).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
+        val activePkg = historyFocusPkg?.takeIf { it in candidatePkgs } ?: candidatePkgs.firstOrNull()
+        if (candidatePkgs.size > 1) {
+            val hScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = marginBottom(10)
+            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (pkg in candidatePkgs) {
+                val sel = (pkg == activePkg)
+                row.addView(iconChip(displayNameForPkg(pkg), R.drawable.ic_rotate_ccw, if (sel) VIOLET_GLOW else TEXT_SECONDARY) {
+                    historyFocusPkg = pkg
+                    renderActiveTab()
+                }.apply { if (sel) background = roundedBox(SURFACE_ACTIVE, VIOLET_PRIMARY, 10) })
+            }
+            hScroll.addView(row)
+            tabContentContainer.addView(hScroll)
+        }
+
+        if (activePkg != null) {
+            val focusName = displayNameForPkg(activePkg)
+            tabContentContainer.addView(sectionHeader("PEMULIHAN VERSI (${focusName.uppercase()})"))
+            tabContentContainer.addView(makeCard().apply {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = marginBottom(8)
+                    addView(tintedIcon(R.drawable.ic_rotate_ccw, AMBER_WARN, 18).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Pemulihan Cepat APK (Same-Signer Vault)"
+                        textSize = 15f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(TEXT_PRIMARY)
+                    })
                 })
                 addView(TextView(this@MainActivity).apply {
-                    text = "Pemulihan Cepat APK"
-                    textSize = 15f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(TEXT_PRIMARY)
+                    text = "Mengembalikan versi mod sebelumnya tidak menghapus data aplikasi. Kembali ke versi asli tanpa mod memerlukan konfirmasi hapus aplikasi."
+                    textSize = 11.5f
+                    setTextColor(TEXT_SECONDARY)
+                    setPadding(0, 0, 0, dp(12))
                 })
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = "Mengembalikan versi mod sebelumnya tidak menghapus data aplikasi. Kembali ke versi asli tanpa mod memerlukan hapus aplikasi terlebih dulu."
-                textSize = 11.5f
-                setTextColor(TEXT_SECONDARY)
-                setPadding(0, 0, 0, dp(12))
-            })
 
-            val snapshots = rollbackManager.listSnapshots(selectedTargetPkg)
-            if (snapshots.isEmpty()) {
-                addView(TextView(this@MainActivity).apply {
-                    text = "Belum ada cadangan versi untuk ${targetMeta.shortName}."
-                    textSize = 12f
-                    setTextColor(TEXT_MUTED)
-                    setPadding(0, dp(4), 0, dp(8))
-                })
-            } else {
-                for (snap in snapshots) {
-                    addView(LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(12), dp(10), dp(12), dp(10))
-                        background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 12)
-                        layoutParams = marginBottom(8)
-
+                val snapshots = rollbackManager.listSnapshots(activePkg)
+                if (snapshots.isEmpty()) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Belum ada cadangan versi untuk $focusName."
+                        textSize = 12f
+                        setTextColor(TEXT_MUTED)
+                        setPadding(0, dp(4), 0, dp(8))
+                    })
+                } else {
+                    for (snap in snapshots) {
                         addView(LinearLayout(this@MainActivity).apply {
-                            orientation = LinearLayout.VERTICAL
-                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                            addView(TextView(this@MainActivity).apply {
-                                text = snap.label
-                                textSize = 13f
-                                setTypeface(null, Typeface.BOLD)
-                                setTextColor(TEXT_PRIMARY)
-                            })
-                            addView(TextView(this@MainActivity).apply {
-                                text = "${snap.timestampUtc}  •  ${snap.splitCount} APK"
-                                textSize = 11f
-                                setTextColor(TEXT_MUTED)
-                            })
-                        })
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(12), dp(10), dp(12), dp(10))
+                            background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 12)
+                            layoutParams = marginBottom(8)
 
-                        addView(iconChip("Pulihkan", R.drawable.ic_rotate_ccw, EMERALD_OK) {
-                            restoreRollbackSnapshot(snap)
+                            addView(LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                                addView(TextView(this@MainActivity).apply {
+                                    text = snap.label
+                                    textSize = 13f
+                                    setTypeface(null, Typeface.BOLD)
+                                    setTextColor(TEXT_PRIMARY)
+                                })
+                                addView(TextView(this@MainActivity).apply {
+                                    text = "${snap.timestampUtc}  •  ${snap.splitCount} APK"
+                                    textSize = 11f
+                                    setTextColor(TEXT_MUTED)
+                                })
+                            })
+
+                            addView(iconChip("Pulihkan", R.drawable.ic_rotate_ccw, AMBER_WARN) {
+                                restoreRollbackSnapshot(snap)
+                            }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
                         })
+                    }
+                }
+
+                if (CleanBaselineVault.hasBaseline(activePkg, baselineVaultRoot)) {
+                    addView(secondaryActionButton(
+                        label = "Kembalikan ke Versi Asli ($focusName)",
+                        iconRes = R.drawable.ic_shield_lock,
+                        accentColor = ROSE_DANGER
+                    ) {
+                        confirmCleanBaselineRestore(activePkg)
                     })
                 }
-            }
-
-            if (CleanBaselineVault.hasBaseline(selectedTargetPkg, baselineVaultRoot)) {
-                addView(secondaryActionButton(
-                    label = "Kembalikan ${targetMeta.shortName} ke Versi Asli",
-                    iconRes = R.drawable.ic_trash,
-                    accentColor = ROSE_DANGER
-                ) {
-                    confirmCleanBaselineRestore(selectedTargetPkg)
-                })
-            }
-        })
+            })
+        }
 
         val entries = historyStore.listEntries()
-        tabContentContainer.addView(sectionHeader("AKTIVITAS TERBARU (${entries.size})"))
+        tabContentContainer.addView(sectionHeader("AKTIVITAS TERBARU"))
         if (entries.isEmpty()) {
             tabContentContainer.addView(makeCard().apply {
                 addView(TextView(this@MainActivity).apply {
-                    text = "Belum ada aktivitas tercatat."
-                    textSize = 12f
+                    text = "Belum ada catatan aktivitas."
+                    textSize = 12.5f
                     setTextColor(TEXT_MUTED)
                 })
             })
         } else {
             val timelineCard = makeCard()
-            for ((idx, e) in entries.take(15).withIndex()) {
-                val (iconRes, tint, actionTitle) = when (e.action) {
-                    "IMPORT_AFMOD" -> Triple(R.drawable.ic_plus_circle, VIOLET_GLOW, "Impor Modul")
-                    "PATCH_BUILD" -> Triple(R.drawable.ic_spark_forge, LILAC_SOFT, "Bangun Mod")
-                    "INSTALL_SESSION" -> Triple(R.drawable.ic_download, EMERALD_OK, "Pemasangan")
-                    "APK_ROLLBACK" -> Triple(R.drawable.ic_rotate_ccw, AMBER_WARN, "Pemulihan APK")
-                    else -> Triple(R.drawable.ic_info, CYAN_INFO, e.action)
-                }
+            for ((idx, e) in entries.take(20).withIndex()) {
                 timelineCard.addView(LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, dp(8), 0, dp(8))
-                    addView(LinearLayout(this@MainActivity).apply {
-                        gravity = Gravity.CENTER
-                        background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 10)
-                        layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
-                        addView(tintedIcon(iconRes, tint, 16))
-                    })
+                    addView(tintedIcon(
+                        when {
+                            e.action.contains("INSTALL") -> R.drawable.ic_check_circle
+                            e.action.contains("PATCH") -> R.drawable.ic_spark_forge
+                            e.action.contains("ROLLBACK") -> R.drawable.ic_rotate_ccw
+                            else -> R.drawable.ic_plus_circle
+                        },
+                        LILAC_SOFT,
+                        16
+                    ).apply { layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(10) } })
+
                     addView(LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.VERTICAL
                         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                         addView(TextView(this@MainActivity).apply {
-                            text = "$actionTitle  •  ${targetShortName(e.targetPackage)}"
-                            textSize = 13f
+                            text = "${e.action}  •  ${displayNameForPkg(e.targetPackage)}"
+                            textSize = 12.5f
                             setTypeface(null, Typeface.BOLD)
                             setTextColor(TEXT_PRIMARY)
                         })
@@ -1215,7 +1453,7 @@ class MainActivity : Activity() {
                         })
                     })
                 })
-                if (idx < entries.take(15).lastIndex) {
+                if (idx < entries.take(20).lastIndex) {
                     timelineCard.addView(View(this).apply {
                         setBackgroundColor(STROKE_SUBTLE)
                         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
@@ -1226,48 +1464,79 @@ class MainActivity : Activity() {
         }
     }
 
-    // ==================== TAB 4: INFO & DIAGNOSTIK ====================
-    private fun renderDiagnosticsTab() {
-        tabContentContainer.addView(sectionHeader("TENTANG ASA FORGE"))
+    // ==================== TAB 4: SETTINGS & HIDDEN DEVELOPER MODE ====================
+    private fun renderSettingsTab() {
+        // 1. Dynamic Target Registry Management
+        tabContentContainer.addView(sectionHeader("DYNAMIC TARGET REGISTRY"))
         tabContentContainer.addView(makeCard().apply {
             addView(TextView(this@MainActivity).apply {
-                text = "Asa Forge v$APP_VERSION"
-                textSize = 16f
+                text = "Dukungan Target Modular (.aftarget / .target.json)"
+                textSize = 15f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(TEXT_PRIMARY)
             })
             addView(TextView(this@MainActivity).apply {
-                text = "Platform modul offline-first untuk Android 16 ARM64 non-root.\nTanpa koneksi internet, tanpa iklan, dan aman dengan verifikasi tanda tangan kriptografi."
-                textSize = 12f
+                text = "Tambahkan kontrak kompatibilitas & otorisasi target baru tanpa rebuild Asa Forge."
+                textSize = 11.5f
                 setTextColor(TEXT_SECONDARY)
-                setPadding(0, dp(4), 0, dp(12))
+                setPadding(0, dp(4), 0, dp(10))
             })
-            addView(infoRow("Sistem Perangkat", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • ${Build.SUPPORTED_ABIS.firstOrNull()}"))
-            addView(infoRow("Mode Jaringan", "100% Offline (0 Izin Internet)"))
-            addView(infoRow("ID Integritas APK", launcherApkSha.take(20) + "..."))
-            addView(infoRow("Kunci Lokal Target", localTargetSignerSha.take(23) + "..."))
-
             addView(primaryActionButton(
-                label = "Ekspor Log Diagnostik (.txt)",
-                iconRes = R.drawable.ic_upload
+                label = "Impor Target (.aftarget / .target.json)",
+                iconRes = R.drawable.ic_plus_circle
             ) {
-                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_TITLE, "asaforge-diagnostics.txt")
-                }
-                @Suppress("DEPRECATION")
-                startActivityForResult(intent, REQ_EXPORT_DIAG)
+                launchTargetDescriptorPicker()
             })
+
+            val externalDescs = targetRegistryStore.listAllDescriptors().filter { !it.builtIn }
+            if (externalDescs.isNotEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Target Eksternal Terdaftar (${externalDescs.size})"
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(TEXT_MUTED)
+                    setPadding(0, dp(8), 0, dp(4))
+                })
+                for (d in externalDescs) {
+                    addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = roundedBox(SURFACE_ELEVATED, STROKE_SUBTLE, 11)
+                        layoutParams = marginBottom(6)
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${d.displayName} (${d.authorizationBasis.name})"
+                                textSize = 12.5f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(TEXT_PRIMARY)
+                            })
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${d.packageName} • ${d.hostContract.name}"
+                                textSize = 10.5f
+                                setTextColor(TEXT_MUTED)
+                            })
+                        })
+                        addView(iconChip("Hapus", R.drawable.ic_trash, ROSE_DANGER) {
+                            targetRegistryStore.removeUserDescriptor(d.packageName)
+                            LibraryAppScanner.clearCacheFor(d.packageName)
+                            showBanner("Target ${d.displayName} dihapus dari registry.", TEXT_SECONDARY, R.drawable.ic_info)
+                            refreshLibrary(deepPkg = selectedLibraryPkg)
+                        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
+                    })
+                }
+            }
         })
 
-        // Trusted Publishers
+        // 2. Trusted Publishers Store
         val builtin = trustStore.getBuiltinFingerprints()
         val pinned = trustStore.getUserPinnedFingerprints()
-        tabContentContainer.addView(sectionHeader("PENERBIT MODUL TEPERCAYA"))
+        tabContentContainer.addView(sectionHeader("PENERBIT TEPERCAYA (ED25519)"))
         tabContentContainer.addView(makeCard().apply {
-            addView(infoRow("Penerbit Resmi Bawaan", "${builtin.size} kunci Ed25519 terverifikasi"))
-            addView(infoRow("Penerbit Tambahan Pengguna", "${pinned.size} kunci disetujui"))
+            addView(infoRow("Penerbit Resmi Bawaan", "${builtin.size} kunci Ed25519"))
+            addView(infoRow("Penerbit Disetujui Pengguna", "${pinned.size} kunci"))
             for (fp in pinned) {
                 addView(secondaryActionButton(
                     label = "Cabut Izin ${fp.take(17)}...",
@@ -1276,44 +1545,131 @@ class MainActivity : Activity() {
                 ) {
                     trustStore.unpinPublisherFingerprint(fp)
                     logLine("Unpinned publisher $fp")
-                    renderActiveTab()
+                    refreshLibrary(deepPkg = selectedLibraryPkg)
                 })
             }
         })
 
-        // Collapsible Technical Log (hidden by default so UI stays clean for players!)
+        // 3. About Asa Forge
+        tabContentContainer.addView(sectionHeader("TENTANG ASA FORGE"))
         tabContentContainer.addView(makeCard().apply {
-            addView(secondaryActionButton(
-                label = if (showRawConsoleLog) "Sembunyikan Log Teknis" else "Tampilkan Log Teknis (Pengembang)",
-                iconRes = R.drawable.ic_nav_diagnostics,
-                accentColor = TEXT_SECONDARY
-            ) {
-                showRawConsoleLog = !showRawConsoleLog
-                renderActiveTab()
+            addView(TextView(this@MainActivity).apply {
+                text = "Asa Forge v$APP_VERSION (code $APP_VERSION_CODE)"
+                textSize = 15.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(TEXT_PRIMARY)
             })
-            if (showRawConsoleLog) {
-                addView(TextView(this@MainActivity).apply {
-                    text = diagBuffer.toString()
-                    textSize = 10.5f
-                    typeface = Typeface.MONOSPACE
-                    setTextColor(TEXT_SECONDARY)
-                    setPadding(dp(10), dp(10), dp(10), dp(10))
-                    background = roundedBox(BG_OBSIDIAN, STROKE_SUBTLE, 10)
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(8) }
+            addView(TextView(this@MainActivity).apply {
+                text = "Platform modular Android offline-first, non-root, dengan verifikasi kriptografi Ed25519 dan AsaGuard 4-sumbu."
+                textSize = 11.5f
+                setTextColor(TEXT_SECONDARY)
+                setPadding(0, dp(4), 0, dp(10))
+            })
+            addView(infoRow("Sistem Perangkat", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) • ${Build.SUPPORTED_ABIS.firstOrNull()}"))
+            addView(infoRow("Privasi & Jaringan", "100% Offline (0 INTERNET, 0 QUERY_ALL_PACKAGES)"))
+            addView(infoRow("ID Integritas APK", launcherApkSha.take(20) + "..."))
+            addView(infoRow("Kunci Lokal Target", localTargetSignerSha.take(23) + "..."))
+        })
+
+        // 4. Hidden-by-Default Developer Mode (Sandboxes, Developer Console & Internal Diagnostics)
+        val devEnabled = DeveloperModePrefs.isDeveloperModeEnabled(this)
+        tabContentContainer.addView(sectionHeader("DEVELOPER MODE"))
+        tabContentContainer.addView(makeCard().apply {
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Developer Mode"
+                        textSize = 15f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(TEXT_PRIMARY)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Menampilkan target sandbox internal di Library, konsol log teknis, dan ekspor diagnostik."
+                        textSize = 11.5f
+                        setTextColor(TEXT_SECONDARY)
+                        setPadding(0, dp(2), dp(8), 0)
+                    })
                 })
+
+                addView(Switch(this@MainActivity).apply {
+                    isChecked = devEnabled
+                    thumbTintList = ColorStateList.valueOf(if (devEnabled) VIOLET_GLOW else TEXT_MUTED)
+                    trackTintList = ColorStateList.valueOf(if (devEnabled) SURFACE_ACTIVE else STROKE_SUBTLE)
+                    setOnCheckedChangeListener { _, checked ->
+                        DeveloperModePrefs.setDeveloperModeEnabled(this@MainActivity, checked)
+                        if (!checked) {
+                            showRawConsoleLog = false
+                            if (selectedLibraryPkg != null && LibraryAppScanner.isBuiltInSandbox(selectedLibraryPkg!!)) {
+                                selectedLibraryPkg = null
+                            }
+                        }
+                        showBanner(
+                            if (checked) "Developer Mode aktif (sandbox & diagnostik ditampilkan)." else "Developer Mode nonaktif (mode produksi bersih).",
+                            if (checked) CYAN_INFO else TEXT_SECONDARY,
+                            R.drawable.ic_info
+                        )
+                        refreshLibrary(deepPkg = selectedLibraryPkg)
+                    }
+                })
+            })
+
+            if (devEnabled) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Target sandbox internal kini muncul di tab Library dengan label [Sandbox]."
+                    textSize = 11f
+                    setTextColor(CYAN_INFO)
+                    setPadding(0, dp(10), 0, dp(6))
+                })
+                addView(secondaryActionButton(
+                    label = "Ekspor Log Diagnostik (.txt)",
+                    iconRes = R.drawable.ic_upload,
+                    accentColor = LILAC_SOFT
+                ) {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TITLE, "asaforge-diagnostics.txt")
+                    }
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(intent, REQ_EXPORT_DIAG)
+                })
+                addView(secondaryActionButton(
+                    label = if (showRawConsoleLog) "Sembunyikan Developer Console" else "Tampilkan Developer Console",
+                    iconRes = R.drawable.ic_nav_diagnostics,
+                    accentColor = TEXT_SECONDARY
+                ) {
+                    showRawConsoleLog = !showRawConsoleLog
+                    renderActiveTab()
+                })
+                if (showRawConsoleLog) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = diagBuffer.toString()
+                        textSize = 10.5f
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(TEXT_SECONDARY)
+                        setPadding(dp(10), dp(10), dp(10), dp(10))
+                        background = roundedBox(BG_OBSIDIAN, STROKE_SUBTLE, 10)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(8) }
+                    })
+                }
             }
         })
     }
 
     // ==================== CORE ACTIONS WITH ANIMATED AF LOADER ====================
     private fun runPatchForTarget(pkg: String) {
-        val meta = targetMetaFor(pkg)
+        val label = displayNameForPkg(pkg)
         loadingOverlay.show(
-            title = "Memproses ${meta.shortName}",
-            subtitle = "Memverifikasi modul terpilih...",
+            title = "Memproses $label",
+            subtitle = "Memverifikasi ulang modul & integritas APK...",
             progressFraction = 0.2f
         )
 
@@ -1321,18 +1677,16 @@ class MainActivity : Activity() {
             try {
                 logLine("\n=== Clean-Baseline Patch ($pkg) ===")
                 val payloads = registryStore.loadVerifiedPayloadsForTarget(pkg)
-                require(payloads.isNotEmpty()) {
-                    "Belum ada modul aktif untuk ${meta.shortName}."
-                }
+                require(payloads.isNotEmpty()) { "Belum ada modul aktif untuk $label." }
 
                 runOnUiThread {
-                    loadingOverlay.update("Memproses ${meta.shortName}", "Menyiapkan paket dasar bersih...", 0.42f)
+                    loadingOverlay.update("Memproses $label", "Menyiapkan baseline bersih...", 0.42f)
                 }
 
                 val installed = InstalledPackageHelper.findInstalledSplitSet(this, pkg)
                 val installedReport = installed?.let { ApkInspector.inspectSplitSet(it) }
 
-                // Save same-signer snapshot only when target is currently patched with our local signer
+                // Save same-signer snapshot when target is already patched with our local signer
                 if (installed != null && installedReport != null &&
                     installedReport.signing.signerCertSha256.equals(localTargetSignerSha, ignoreCase = true) &&
                     installedReport.hasAsaRuntimeConfig
@@ -1348,7 +1702,11 @@ class MainActivity : Activity() {
                     logLine("Saved same-signer pre-update snapshot ($prevLabel).")
                 }
 
-                val baseline = CleanBaselineVault.resolveOrCapture(pkg, installed, baselineVaultRoot)
+                // Prefer installed baseline or existing Clean Baseline; fallback cleanly to imported OfflineLibraryStore!
+                val offlineSplits = offlineLibraryStore.resolveSplitSet(pkg)
+                val baselineSource = installed ?: offlineSplits
+                val baseline = CleanBaselineVault.resolveOrCapture(pkg, baselineSource, baselineVaultRoot)
+
                 val stagingDir = File(cacheDir, "asaforge_stage_$pkg")
                 val staged = SplitApkManager.stageSplitSet(baseline.splitSet, stagingDir)
                 val bridgeDex = assets.open("asaforge/asa-bridge-runtime.dex").use { it.readBytes() }
@@ -1356,12 +1714,13 @@ class MainActivity : Activity() {
 
                 runOnUiThread {
                     loadingOverlay.update(
-                        "Memproses ${meta.shortName}",
+                        "Memproses $label",
                         "Menyematkan ${payloads.size} modul & menandatangani APK...",
                         0.72f
                     )
                 }
 
+                val meta = targetMetaFor(pkg)
                 val needsNativeBridge = meta.supportsLuaHost || payloads.any { it.negotiatedApiVersion >= 2 }
                 val bridgeNativeLibs = if (needsNativeBridge) {
                     val bytes = assets.open("asaforge/libasa_bridge_native.so").use { it.readBytes() }
@@ -1416,9 +1775,9 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     loadingOverlay.dismiss()
                     val msg = if (signerMatches || installed == null) {
-                        "${meta.shortName} siap! Ketuk tombol Pasang di bawah."
+                        "$label siap! Ketuk tombol Install Hasil Patch."
                     } else {
-                        "${meta.shortName} siap! Hapus versi asli dulu (Langkah 1), lalu Pasang (Langkah 2)."
+                        "$label siap! Hapus versi asli dulu (Langkah 1), lalu Install (Langkah 2)."
                     }
                     showBanner(msg, EMERALD_OK, R.drawable.ic_check_circle)
                     renderActiveTab()
@@ -1436,9 +1795,9 @@ class MainActivity : Activity() {
     }
 
     private fun runInstallSaved(pkg: String) {
-        val meta = targetMetaFor(pkg)
+        val label = displayNameForPkg(pkg)
         loadingOverlay.show(
-            title = "Memasang ${meta.shortName}",
+            title = "Memasang $label",
             subtitle = "Menyiapkan sesi pemasangan Android...",
             progressFraction = 0.55f
         )
@@ -1446,7 +1805,7 @@ class MainActivity : Activity() {
             try {
                 val signedDir = File(savedOutputDirFor(pkg), "signed")
                 require(File(signedDir, "base.apk").exists()) {
-                    "Belum ada hasil mod untuk ${meta.shortName}. Ketuk Terapkan Mod terlebih dulu."
+                    "Belum ada hasil mod untuk $label. Ketuk Patch & Sign terlebih dulu."
                 }
                 val sessionId = InstallationManager.installSplitSet(this, SplitApkManager.resolveFromDirectory(signedDir))
                 logLine("Committed PackageInstaller session #$sessionId for $pkg")
@@ -1490,13 +1849,13 @@ class MainActivity : Activity() {
     }
 
     private fun confirmCleanBaselineRestore(pkg: String) {
-        val meta = targetMetaFor(pkg)
-        val currentlyInstalled = lastInspectionByPkg[pkg] != null
+        val label = displayNameForPkg(pkg)
+        val currentlyInstalled = InstalledPackageHelper.findInstalledSplitSet(this, pkg) != null
         val builder = AlertDialog.Builder(this)
-            .setTitle("Kembalikan ${meta.shortName} ke Versi Asli?")
+            .setTitle("Kembalikan $label ke Versi Asli?")
             .setMessage(
                 "Ini akan memasang ulang APK asli tanpa mod.\n\n" +
-                    "PERHATIAN: Karena kunci tanda tangan berbeda, Android mewajibkan menghapus versi mod terlebih dahulu, yang akan mereset data aplikasi ${meta.shortName}."
+                    "PERHATIAN: Karena kunci tanda tangan berbeda, Android mewajibkan menghapus versi mod terlebih dahulu, yang akan mereset data aplikasi $label."
             )
             .setNegativeButton("Batal", null)
 
@@ -1504,13 +1863,13 @@ class MainActivity : Activity() {
             builder.setNeutralButton("1. Hapus Versi Mod") { _, _ -> launchUninstall(pkg) }
         }
         builder.setPositiveButton(if (currentlyInstalled) "2. Pasang Versi Asli" else "Pasang Versi Asli") { _, _ ->
-            loadingOverlay.show("Memulihkan Versi Asli", "Menyiapkan paket asli ${meta.shortName}...", 0.6f)
+            loadingOverlay.show("Memulihkan Versi Asli", "Menyiapkan paket asli $label...", 0.6f)
             executor.execute {
                 try {
                     val baseDir = File(baselineVaultRoot, pkg)
                     val splitSet = SplitApkManager.resolveFromDirectory(baseDir)
                     val sessionId = InstallationManager.installSplitSet(this, splitSet)
-                    historyStore.append("APK_ROLLBACK", pkg, "Memulihkan versi asli ${meta.shortName}")
+                    historyStore.append("APK_ROLLBACK", pkg, "Memulihkan versi asli $label")
                     logLine("Committed Clean Baseline restore (session #$sessionId)")
                 } catch (e: Exception) {
                     logLine("BASELINE_RESTORE_ERROR: ${e.message}")
@@ -1542,14 +1901,15 @@ class MainActivity : Activity() {
             }.getOrNull()
         }
         val msg = if (parsed == null) {
-            "Nama: ${rec.name}\nVersi: ${rec.version}\nTarget: ${targetShortName(rec.targetPackage)}"
+            "Nama: ${rec.name}\nVersi: ${rec.version}\nTarget: ${displayNameForPkg(rec.targetPackage)}"
         } else {
             val m = parsed.manifest
             buildString {
                 appendLine("Nama: ${m.name}")
                 appendLine("Versi: ${m.version} (kode ${m.versionCode})")
                 appendLine("Pembuat: ${m.author}")
-                appendLine("Target: ${targetShortName(m.targetPackage)} (${m.targetPackage})")
+                appendLine("Target: ${displayNameForPkg(m.targetPackage)} (${m.targetPackage})")
+                appendLine("API: v${m.minAsaApiVersion}" + (m.maxAsaApiVersion?.let { "..v$it" } ?: ""))
                 appendLine("Arsitektur: ${m.supportedAbis.joinToString()}")
                 appendLine("Status Tanda Tangan: ${parsed.signatureReport.trustLevel}")
                 appendLine("Jumlah File Isi: ${m.payloads.size} file terverifikasi SHA-256")
@@ -1560,6 +1920,17 @@ class MainActivity : Activity() {
             .setMessage(msg)
             .setPositiveButton("Tutup", null)
             .show()
+    }
+
+    // ==================== SAF PICKERS & IMPORT HANDLERS ====================
+    private fun launchExternalApkImportPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_IMPORT_EXTERNAL_APK)
     }
 
     private fun launchAfmodPicker() {
@@ -1582,69 +1953,107 @@ class MainActivity : Activity() {
         startActivityForResult(intent, REQ_EXPORT_AFMOD)
     }
 
-    @Deprecated("Standard Activity result API")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != RESULT_OK || data?.data == null) return
-        val uri = data.data!!
-        when (requestCode) {
-            REQ_IMPORT_AFMOD -> handleSafAfmodImport(uri)
-            REQ_EXPORT_AFMOD -> handleSafAfmodExport(uri)
-            REQ_EXPORT_DIAG -> handleSafDiagExport(uri)
-            REQ_IMPORT_TARGET_DESC -> handleSafTargetDescriptorImport(uri)
-            REQ_INSPECT_EXTERNAL_APK -> handleSafExternalApkInspect(uri)
-            REQ_IMPORT_OFFLINE_BASELINE -> handleSafOfflineBaselineImport(uri)
-        }
-    }
-
-    private fun launchOfflineBaselinePicker() {
+    private fun launchTargetDescriptorPicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
         }
         @Suppress("DEPRECATION")
-        startActivityForResult(intent, REQ_IMPORT_OFFLINE_BASELINE)
+        startActivityForResult(intent, REQ_IMPORT_TARGET_DESC)
     }
 
-    private fun handleSafOfflineBaselineImport(uri: Uri) {
-        loadingOverlay.show("Mengimpor Baseline", "Memvalidasi paket .apk / .apks / .xapk offline...", 0.45f)
+    @Deprecated("Standard Activity result API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK || data == null) return
+
+        if (requestCode == REQ_IMPORT_EXTERNAL_APK) {
+            val uris = mutableListOf<Uri>()
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris += it }
+                }
+            } else {
+                data.data?.let { uris += it }
+            }
+            if (uris.isNotEmpty()) handleSafExternalApkImport(uris)
+            return
+        }
+
+        val uri = data.data ?: return
+        when (requestCode) {
+            REQ_IMPORT_AFMOD -> handleSafAfmodImport(uri)
+            REQ_EXPORT_AFMOD -> handleSafAfmodExport(uri)
+            REQ_EXPORT_DIAG -> handleSafDiagExport(uri)
+            REQ_IMPORT_TARGET_DESC -> handleSafTargetDescriptorImport(uri)
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri, fallback: String): String {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallback
+    }
+
+    private fun handleSafExternalApkImport(uris: List<Uri>) {
+        loadingOverlay.show(
+            "Mengimpor Paket APK",
+            "Mendeteksi metadata, signer, ABI, dan kelengkapan split secara offline...",
+            0.45f
+        )
         executor.execute {
-            val tmpFile = File(cacheDir, "offline_baseline_${System.currentTimeMillis()}.bundle")
+            val tmpDir = File(cacheDir, "import_ext_${System.currentTimeMillis()}")
+            tmpDir.mkdirs()
             try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    tmpFile.outputStream().use { output -> input.copyTo(output) }
-                } ?: error("Gagal membaca file baseline.")
-                val res = CleanBaselineVault.importOfflineBundle(
-                    bundleFile = tmpFile,
-                    vaultRoot = baselineVaultRoot,
-                    expectedPackageName = null
-                )
+                val copied = uris.mapIndexed { idx, uri ->
+                    val rawName = queryDisplayName(uri, "split_$idx.apk").replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    val dst = File(tmpDir, rawName)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dst.outputStream().use { out -> input.copyTo(out) }
+                    } ?: error("Gagal membaca file '$rawName'.")
+                    dst
+                }
+
+                val res = if (copied.size == 1) {
+                    offlineLibraryStore.importBundleFile(copied.first())
+                } else {
+                    offlineLibraryStore.importSplitFiles(copied)
+                }
+
+                LibraryAppScanner.clearCacheFor(res.entry.packageName)
                 historyStore.append(
-                    action = "IMPORT_BASELINE",
-                    targetPackage = res.packageName,
-                    summary = "Mengimpor baseline bersih (${res.splitSet.allApks.size} APK)"
+                    action = "IMPORT_APK",
+                    targetPackage = res.entry.packageName,
+                    summary = "Impor offline ${res.entry.sourceFormat} (${res.entry.splitCount} APK, v${res.entry.versionName})"
                 )
-                logLine("OFFLINE_BASELINE_OK pkg=${res.packageName} splits=${res.splitSet.allApks.size}")
+                logLine(
+                    "IMPORT_APK_OK pkg=${res.entry.packageName} format=${res.entry.sourceFormat} " +
+                        "splits=${res.entry.splitCount} abis=${res.entry.abis}"
+                )
+
                 runOnUiThread {
                     loadingOverlay.dismiss()
-                    if (TargetAuthorizationPolicy.isPatchAuthorized(res.packageName, targetRegistryStore)) {
-                        selectedTargetPkg = res.packageName
-                    }
+                    activeTab = NavTab.LIBRARY
+                    selectedLibraryPkg = res.entry.packageName
+                    historyFocusPkg = res.entry.packageName
                     showBanner(
-                        "Baseline bersih ${targetShortName(res.packageName)} (${res.splitSet.allApks.size} APK) tersimpan!",
+                        "${res.entry.displayName} (${res.entry.splitCount} APK) diimpor & siap diinspeksi!",
                         EMERALD_OK,
                         R.drawable.ic_check_circle
                     )
-                    refreshAllInspections()
+                    refreshLibrary(deepPkg = res.entry.packageName)
                 }
             } catch (e: Exception) {
-                logLine("OFFLINE_BASELINE_ERR: ${e.message}")
+                logLine("IMPORT_APK_ERR: ${e.message}")
                 runOnUiThread {
                     loadingOverlay.dismiss()
-                    showBanner("Baseline ditolak: ${e.message}", ROSE_DANGER, R.drawable.ic_info)
+                    showBanner("Gagal mengimpor APK: ${e.message}", ROSE_DANGER, R.drawable.ic_info)
                 }
             } finally {
-                tmpFile.delete()
+                tmpDir.deleteRecursively()
             }
         }
     }
@@ -1655,7 +2064,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
         }
         AlertDialog.Builder(this)
-            .setTitle("Simpan Preset untuk ${targetShortName(targetPkg)}")
+            .setTitle("Simpan Preset untuk ${displayNameForPkg(targetPkg)}")
             .setMessage("Menyimpan ${enabledMap.size} modul aktif sebagai profil preset cepat.")
             .setView(et)
             .setPositiveButton("Simpan") { _, _ ->
@@ -1674,95 +2083,8 @@ class MainActivity : Activity() {
             val shouldEnable = prof.enabledModules[rec.moduleId] == rec.versionCode
             registryStore.setModuleEnabled(rec.moduleId, rec.versionCode, shouldEnable)
         }
-        showBanner("Preset '${prof.name}' diterapkan — ketuk Terapkan Modul untuk membangun ulang.", CYAN_INFO, R.drawable.ic_spark_forge)
-        renderActiveTab()
-    }
-
-    private fun launchTargetDescriptorPicker() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        @Suppress("DEPRECATION")
-        startActivityForResult(intent, REQ_IMPORT_TARGET_DESC)
-    }
-
-    private fun launchExternalApkInspectorPicker() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-        }
-        @Suppress("DEPRECATION")
-        startActivityForResult(intent, REQ_INSPECT_EXTERNAL_APK)
-    }
-
-    private fun showInspectTargetChoiceDialog() {
-        AlertDialog.Builder(this)
-            .setTitle("Inspeksi Aplikasi / APK")
-            .setItems(arrayOf("Pilih Aplikasi Terpasang", "Pilih File .apk Offline (SAF)")) { _, which ->
-                if (which == 0) showInstalledAppPickerForInspect() else launchExternalApkInspectorPicker()
-            }
-            .setNegativeButton("Batal", null)
-            .show()
-    }
-
-    private fun showInstalledAppPickerForInspect() {
-        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = packageManager.queryIntentActivities(mainIntent, 0)
-            .mapNotNull { ri ->
-                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
-                if (pkg == packageName) return@mapNotNull null
-                val label = ri.loadLabel(packageManager)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
-                pkg to label
-            }
-            .distinctBy { it.first }
-            .sortedBy { it.second.lowercase() }
-
-        if (apps.isEmpty()) {
-            toast("Tidak ada aplikasi peluncur yang ditemukan.")
-            return
-        }
-        val labels = apps.map { "${it.second}\n(${it.first})" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Pilih Aplikasi untuk Inspeksi")
-            .setItems(labels) { _, which ->
-                val (pkg, label) = apps[which]
-                inspectInstalledTarget(pkg, label)
-            }
-            .setNegativeButton("Batal", null)
-            .show()
-    }
-
-    private fun inspectInstalledTarget(pkg: String, label: String) {
-        loadingOverlay.show("Menginspeksi $label", "Menganalisis kompatibilitas & sinyal integritas...", 0.5f)
-        executor.execute {
-            runCatching {
-                val splitSet = InstalledPackageHelper.findInstalledSplitSet(this, pkg)
-                    ?: error("Gagal mengakses paket APK untuk $pkg.")
-                val report = ApkInspector.inspectSplitSet(splitSet)
-                val signals = IntegritySignalScanner.scan(report)
-                val eval = TargetEligibilityEvaluator.evaluate(
-                    packageName = report.manifest.packageName,
-                    targetVersionCode = report.manifest.versionCode,
-                    targetAbis = report.allAbis,
-                    descriptor = targetRegistryStore.findDescriptor(report.manifest.packageName),
-                    detectedSignals = signals
-                )
-                lastEvaluatedTargetReport = eval
-                lastEvaluatedTargetLabel = "$label (v${report.manifest.versionName})"
-                logLine("INSPECT_TARGET $pkg -> status=${eval.status.name} indications=${eval.indications.map { it.code }} barriers=${eval.verifiedBarriers.map { it.code }}")
-                runOnUiThread {
-                    loadingOverlay.dismiss()
-                    showBanner("Inspeksi $label: ${eval.status.name} (${eval.status.labelId})", CYAN_INFO, R.drawable.ic_info)
-                    renderActiveTab()
-                }
-            }.onFailure { err ->
-                runOnUiThread {
-                    loadingOverlay.dismiss()
-                    showBanner("Gagal menginspeksi $label: ${err.message}", ROSE_DANGER, R.drawable.ic_info)
-                }
-            }
-        }
+        showBanner("Preset '${prof.name}' diterapkan — ketuk Patch & Sign untuk membangun ulang.", CYAN_INFO, R.drawable.ic_spark_forge)
+        refreshLibrary(deepPkg = prof.targetPackage)
     }
 
     private fun handleSafTargetDescriptorImport(uri: Uri) {
@@ -1783,6 +2105,7 @@ class MainActivity : Activity() {
                         sig.trustLevel == PublisherTrustLevel.TRUSTED_USER_PINNED
                     ) {
                         val desc = targetRegistryStore.registerDescriptor(verified.descriptor)
+                        LibraryAppScanner.clearCacheFor(desc.packageName)
                         historyStore.append(
                             action = "REGISTER_TARGET_PACK",
                             targetPackage = desc.packageName,
@@ -1792,11 +2115,8 @@ class MainActivity : Activity() {
                         logLine("AFTARGET_REGISTERED: ${desc.packageName} trust=${sig.trustLevel}")
                         runOnUiThread {
                             loadingOverlay.dismiss()
-                            if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
-                                selectedTargetPkg = desc.packageName
-                            }
                             showBanner("Paket .aftarget resmi ${desc.displayName} terdaftar!", EMERALD_OK, R.drawable.ic_check_circle)
-                            refreshAllInspections()
+                            refreshLibrary(deepPkg = desc.packageName)
                         }
                     } else {
                         runOnUiThread {
@@ -1812,13 +2132,11 @@ class MainActivity : Activity() {
                                     executor.execute {
                                         trustStore.pinPublisherFingerprint(sig.publisherKeySha256)
                                         val desc = targetRegistryStore.registerDescriptor(verified.descriptor)
+                                        LibraryAppScanner.clearCacheFor(desc.packageName)
                                         historyStore.append("REGISTER_TARGET_PACK", desc.packageName, "Menyetujui .aftarget ${desc.displayName}", outputSha256 = verified.archiveSha256)
                                         runOnUiThread {
-                                            if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
-                                                selectedTargetPkg = desc.packageName
-                                            }
                                             showBanner("Target ${desc.displayName} berhasil didaftarkan!", EMERALD_OK, R.drawable.ic_check_circle)
-                                            refreshAllInspections()
+                                            refreshLibrary(deepPkg = desc.packageName)
                                         }
                                     }
                                 }
@@ -1828,6 +2146,7 @@ class MainActivity : Activity() {
                     }
                 } else {
                     val desc = targetRegistryStore.importDescriptorJson(raw)
+                    LibraryAppScanner.clearCacheFor(desc.packageName)
                     historyStore.append(
                         action = "REGISTER_TARGET",
                         targetPackage = desc.packageName,
@@ -1836,11 +2155,8 @@ class MainActivity : Activity() {
                     logLine("TARGET_REGISTERED: ${desc.packageName} (${desc.displayName}, basis=${desc.authorizationBasis})")
                     runOnUiThread {
                         loadingOverlay.dismiss()
-                        if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
-                            selectedTargetPkg = desc.packageName
-                        }
                         showBanner("Target ${desc.displayName} terdaftar di Target Registry!", EMERALD_OK, R.drawable.ic_check_circle)
-                        refreshAllInspections()
+                        refreshLibrary(deepPkg = desc.packageName)
                     }
                 }
             }.onFailure { err ->
@@ -1849,42 +2165,6 @@ class MainActivity : Activity() {
                     loadingOverlay.dismiss()
                     showBanner("Target ditolak: ${err.message}", ROSE_DANGER, R.drawable.ic_info)
                 }
-            }
-        }
-    }
-
-    private fun handleSafExternalApkInspect(uri: Uri) {
-        loadingOverlay.show("Menginspeksi APK", "Membaca manifest & sinyal integritas secara offline...", 0.5f)
-        executor.execute {
-            val tmpApk = File(cacheDir, "inspect_external_${System.currentTimeMillis()}.apk")
-            try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    tmpApk.outputStream().use { output -> input.copyTo(output) }
-                } ?: error("Gagal membaca file APK.")
-                val report = ApkInspector.inspectSingle(tmpApk)
-                val signals = IntegritySignalScanner.scan(report)
-                val eval = TargetEligibilityEvaluator.evaluate(
-                    packageName = report.manifest.packageName,
-                    targetVersionCode = report.manifest.versionCode,
-                    targetAbis = report.allAbis,
-                    descriptor = targetRegistryStore.findDescriptor(report.manifest.packageName),
-                    detectedSignals = signals
-                )
-                lastEvaluatedTargetReport = eval
-                lastEvaluatedTargetLabel = "${report.manifest.packageName} (v${report.manifest.versionName} • Offline APK)"
-                logLine("INSPECT_APK ${report.manifest.packageName} -> status=${eval.status.name}")
-                runOnUiThread {
-                    loadingOverlay.dismiss()
-                    showBanner("Inspeksi APK selesai: ${eval.status.name}", CYAN_INFO, R.drawable.ic_info)
-                    renderActiveTab()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    loadingOverlay.dismiss()
-                    showBanner("Gagal menginspeksi APK: ${e.message}", ROSE_DANGER, R.drawable.ic_info)
-                }
-            } finally {
-                tmpApk.delete()
             }
         }
     }
@@ -1917,40 +2197,37 @@ class MainActivity : Activity() {
                     logLine("IMPORT_OK: ${m.moduleId} v${m.version} (${sig.trustLevel}) for ${m.targetPackage}")
                     runOnUiThread {
                         loadingOverlay.dismiss()
-                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage, targetRegistryStore)) {
-                            selectedTargetPkg = m.targetPackage
-                        }
-                        val targetLabel = targetShortName(m.targetPackage)
-                        showBanner(
-                            "${m.name} v${m.version} ditambahkan untuk $targetLabel! Buka tab Aplikasi untuk menerapkan.",
-                            EMERALD_OK,
-                            R.drawable.ic_check_circle
-                        )
+                        val targetLabel = displayNameForPkg(m.targetPackage)
+                        showBanner("${m.name} v${m.version} ditambahkan untuk $targetLabel!", EMERALD_OK, R.drawable.ic_check_circle)
                         toast("Modul ${m.name} siap untuk $targetLabel")
-                        renderActiveTab()
+                        refreshLibrary(deepPkg = m.targetPackage)
                     }
                 } else {
                     runOnUiThread {
                         loadingOverlay.dismiss()
                         AlertDialog.Builder(this)
-                            .setTitle("Setujui Penerbit Modul Baru?")
+                            .setTitle("Setujui Penerbit Modul?")
                             .setMessage(
                                 "Modul: ${m.name} v${m.version}\n" +
+                                    "Pembuat: ${m.author}\n" +
+                                    "Target: ${displayNameForPkg(m.targetPackage)}\n\n" +
                                     "Sidik Kunci Penerbit:\n${sig.publisherKeySha256}\n\n" +
-                                    "Tanda tangan valid, tetapi penerbit belum ada dalam daftar tepercaya. Setujui & impor?"
+                                    "Hanya setujui jika Anda memercayai sumber modul ini."
                             )
                             .setPositiveButton("Setujui & Impor") { _, _ ->
                                 executor.execute {
                                     trustStore.pinPublisherFingerprint(sig.publisherKeySha256)
                                     registryStore.importAfmod(rawBytes, autoEnable = true, requireTrustedPublisher = true)
-                                    historyStore.append("IMPORT_AFMOD", m.targetPackage, "Menyetujui & menambahkan ${m.name} v${m.version}", listOf(m.moduleId), preview.archiveSha256)
-                                    logLine("PINNED_AND_IMPORTED: ${m.moduleId}")
+                                    historyStore.append(
+                                        "IMPORT_AFMOD",
+                                        m.targetPackage,
+                                        "Menyetujui & menambahkan ${m.name} v${m.version}",
+                                        listOf(m.moduleId),
+                                        preview.archiveSha256
+                                    )
                                     runOnUiThread {
-                                        if (TargetAuthorizationPolicy.isPatchAuthorized(m.targetPackage, targetRegistryStore)) {
-                                            selectedTargetPkg = m.targetPackage
-                                        }
-                                        showBanner("${m.name} v${m.version} berhasil diimpor!", EMERALD_OK, R.drawable.ic_check_circle)
-                                        renderActiveTab()
+                                        showBanner("${m.name} berhasil ditambahkan!", EMERALD_OK, R.drawable.ic_check_circle)
+                                        refreshLibrary(deepPkg = m.targetPackage)
                                     }
                                 }
                             }
@@ -1959,12 +2236,10 @@ class MainActivity : Activity() {
                     }
                 }
             } catch (e: Exception) {
-                logLine("IMPORT_REJECTED: ${e.javaClass.simpleName}: ${e.message}")
+                logLine("IMPORT_REJECTED: ${e.message}")
                 runOnUiThread {
                     loadingOverlay.dismiss()
-                    val msg = "File modul ditolak: ${e.message}"
-                    showBanner(msg, ROSE_DANGER, R.drawable.ic_info)
-                    toast("Modul tidak valid")
+                    showBanner("Modul ditolak: ${e.message}", ROSE_DANGER, R.drawable.ic_info)
                 }
             }
         }
@@ -1994,7 +2269,7 @@ class MainActivity : Activity() {
             runCatching {
                 val fullReport = buildString {
                     appendLine("=== Asa Forge Diagnostics Export ===")
-                    appendLine("Launcher: $packageName v$APP_VERSION | SHA-256: $launcherApkSha")
+                    appendLine("Launcher: $packageName v$APP_VERSION (code $APP_VERSION_CODE) | SHA-256: $launcherApkSha")
                     appendLine("Device: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | ABI: ${Build.SUPPORTED_ABIS.joinToString()}")
                     appendLine("Local Signer SHA-256: $localTargetSignerSha")
                     appendLine()
@@ -2013,7 +2288,33 @@ class MainActivity : Activity() {
         }
     }
 
-    // ==================== UI COMPONENTS & HELPERS ====================
+    // ==================== COLOR & UI HELPERS ====================
+    private fun statusSortRank(s: TargetStatus): Int = when (s) {
+        TargetStatus.SUPPORTED -> 0
+        TargetStatus.AUTHORIZATION_REQUIRED -> 1
+        TargetStatus.UNSUPPORTED -> 2
+        TargetStatus.INCOMPATIBLE -> 3
+        TargetStatus.TECHNICALLY_BLOCKED -> 4
+        TargetStatus.POLICY_DENIED -> 5
+    }
+
+    private fun colorsForTargetStatus(status: TargetStatus): Pair<Int, Int> = when (status) {
+        TargetStatus.SUPPORTED -> EMERALD_OK to EMERALD_BG
+        TargetStatus.UNSUPPORTED -> CYAN_INFO to SURFACE_ELEVATED
+        TargetStatus.INCOMPATIBLE -> AMBER_WARN to AMBER_BG
+        TargetStatus.AUTHORIZATION_REQUIRED -> AMBER_WARN to AMBER_BG
+        TargetStatus.TECHNICALLY_BLOCKED -> ROSE_DANGER to ROSE_BG
+        TargetStatus.POLICY_DENIED -> ROSE_DANGER to ROSE_BG
+    }
+
+    private fun colorsForMatchState(state: ModuleMatchState): Pair<Int, Int> = when (state) {
+        ModuleMatchState.ACTIVE -> EMERALD_OK to EMERALD_BG
+        ModuleMatchState.UPDATE_AVAILABLE -> AMBER_WARN to AMBER_BG
+        ModuleMatchState.COMPATIBLE -> CYAN_INFO to SURFACE_ELEVATED
+        ModuleMatchState.INCOMPATIBLE -> AMBER_WARN to AMBER_BG
+        ModuleMatchState.BLOCKED -> ROSE_DANGER to ROSE_BG
+    }
+
     private fun showBanner(message: String, accentColor: Int, iconRes: Int) {
         statusBannerIcon.setImageResource(iconRes)
         statusBannerIcon.setColorFilter(accentColor)
@@ -2028,7 +2329,9 @@ class MainActivity : Activity() {
         Log.i(TAG, line)
         synchronized(diagBuffer) { diagBuffer.append(line).append('\n') }
         runOnUiThread {
-            if (activeTab == NavTab.DIAGNOSTICS && showRawConsoleLog) renderActiveTab()
+            if (activeTab == NavTab.SETTINGS && showRawConsoleLog && DeveloperModePrefs.isDeveloperModeEnabled(this)) {
+                renderActiveTab()
+            }
         }
     }
 

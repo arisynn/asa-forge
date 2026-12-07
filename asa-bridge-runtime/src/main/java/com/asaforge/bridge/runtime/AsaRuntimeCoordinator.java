@@ -112,6 +112,19 @@ public final class AsaRuntimeCoordinator {
         return g != null && !g.listQuarantinedModules().isEmpty();
     }
 
+    public static List<SafeModeGuard.ModuleSafeState> listQuarantinedStates() {
+        SafeModeGuard g = safeModeGuard;
+        return g != null ? g.listQuarantinedStates() : Collections.<SafeModeGuard.ModuleSafeState>emptyList();
+    }
+
+    public static void reenableQuarantinedModule(String moduleId) {
+        SafeModeGuard g = safeModeGuard;
+        if (g != null && moduleId != null) {
+            g.reenableModule(moduleId);
+            persistDiagnosticsSnapshot();
+        }
+    }
+
     public static void resetSafeMode() {
         SafeModeGuard g = safeModeGuard;
         if (g != null) {
@@ -206,12 +219,16 @@ public final class AsaRuntimeCoordinator {
 
                 // Crash-Loop Safe-Mode Guard: quarantine after 2 consecutive unclean startup crashes
                 if (safeModeGuard != null && !safeModeGuard.beginBoot(moduleId)) {
+                    SafeModeGuard.ModuleSafeState st = safeModeGuard.getModuleState(moduleId);
+                    String faultDetail = (st.lastError != null && !st.lastError.isEmpty())
+                        ? ("Quarantined after " + st.uncleanBootCount + " unclean boots. Last fault: " + st.lastError)
+                        : ("Auto-quarantined after " + st.uncleanBootCount + " consecutive unclean boots (re-enable in AF Info tab)");
                     telemetryList.add(new ModuleTelemetry(
                         moduleId, name, version, negotiatedApi, "QUARANTINED_SAFE_MODE", contextReady,
-                        "Auto-quarantined after consecutive startup crashes (reset in AF Diagnostics tab)",
-                        "SAFE_MODE_QUARANTINE"
+                        faultDetail,
+                        st.lastError != null && !st.lastError.isEmpty() ? st.lastError : "SAFE_MODE_QUARANTINE"
                     ));
-                    Log.w(TAG, "Module QUARANTINED_SAFE_MODE: " + moduleId);
+                    Log.w(TAG, "Module QUARANTINED_SAFE_MODE: " + moduleId + " (" + faultDetail + ")");
                     continue;
                 }
 
@@ -256,6 +273,9 @@ public final class AsaRuntimeCoordinator {
                     }
                 } catch (Throwable t) {
                     String err = t.getClass().getSimpleName() + ": " + t.getMessage();
+                    if (safeModeGuard != null) {
+                        safeModeGuard.recordFailure(moduleId, "onModuleInit: " + err);
+                    }
                     telemetryList.add(new ModuleTelemetry(
                         moduleId, name, version, negotiatedApi, "FAILED", contextReady, "failed", err
                     ));
@@ -321,6 +341,9 @@ public final class AsaRuntimeCoordinator {
             try {
                 b.entry.onActivityCreated(activity, b.context);
             } catch (Throwable t) {
+                if (safeModeGuard != null) {
+                    safeModeGuard.recordFailure(b.context.getModuleId(), "onActivityCreated: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+                }
                 Log.e(TAG, "onActivityCreated failed in " + b.context.getModuleId(), t);
             }
         }

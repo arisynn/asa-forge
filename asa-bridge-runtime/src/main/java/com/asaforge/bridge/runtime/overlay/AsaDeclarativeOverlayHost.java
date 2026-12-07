@@ -503,24 +503,82 @@ public final class AsaDeclarativeOverlayHost {
             diagCard.addView(row);
         }
 
-        if (AsaRuntimeCoordinator.isSafeModeActive()) {
+        java.util.List<com.asaforge.bridge.runtime.SafeModeGuard.ModuleSafeState> quarantinedStates =
+            AsaRuntimeCoordinator.listQuarantinedStates();
+        if (!quarantinedStates.isEmpty()) {
+            LinearLayout smCard = makeSecCard(activity, d);
+            TextView smTitle = new TextView(activity);
+            smTitle.setText("Safe Mode Recovery (" + quarantinedStates.size() + " Quarantined)");
+            smTitle.setTextSize(11.5f);
+            smTitle.setTypeface(null, Typeface.BOLD);
+            smTitle.setTextColor(AMBER_WARN);
+            smCard.addView(smTitle);
+
+            TextView smNote = new TextView(activity);
+            smNote.setText("Faulty modules were isolated automatically. App data & saved module settings are preserved.");
+            smNote.setTextSize(10f);
+            smNote.setTextColor(TEXT_SECONDARY);
+            smNote.setPadding(0, dp(d, 2), 0, dp(d, 6));
+            smCard.addView(smNote);
+
+            for (final com.asaforge.bridge.runtime.SafeModeGuard.ModuleSafeState q : quarantinedStates) {
+                LinearLayout qRow = new LinearLayout(activity);
+                qRow.setOrientation(LinearLayout.HORIZONTAL);
+                qRow.setGravity(Gravity.CENTER_VERTICAL);
+                qRow.setPadding(0, dp(d, 4), 0, dp(d, 4));
+
+                TextView qInfo = new TextView(activity);
+                String errLine = (q.lastError != null && !q.lastError.isEmpty()) ? ("\n  Fault: " + q.lastError) : "";
+                qInfo.setText("• " + q.moduleId + " (" + q.uncleanBootCount + " unclean boots)" + errLine);
+                qInfo.setTextSize(10f);
+                qInfo.setTextColor(TEXT_PRIMARY);
+                qInfo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                qRow.addView(qInfo);
+
+                final TextView reenableOne = new TextView(activity);
+                reenableOne.setText("Re-enable");
+                reenableOne.setTextSize(10f);
+                reenableOne.setTypeface(null, Typeface.BOLD);
+                reenableOne.setTextColor(TEXT_PRIMARY);
+                reenableOne.setPadding(dp(d, 8), dp(d, 5), dp(d, 8), dp(d, 5));
+                reenableOne.setBackground(pillBg(VIOLET_PRIMARY, VIOLET_PRIMARY, dp(d, 8)));
+                reenableOne.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        AsaRuntimeCoordinator.reenableQuarantinedModule(q.moduleId);
+                        reenableOne.setText("Queued");
+                        reenableOne.setBackground(pillBg(EMERALD_OK, EMERALD_OK, dp(d, 8)));
+                        statusLine.setTextColor(EMERALD_OK);
+                        statusLine.setText("Re-enabled " + q.moduleId + " — restart app to reload (prefs preserved).");
+                    }
+                });
+                qRow.addView(reenableOne);
+                smCard.addView(qRow);
+            }
+
             TextView resetBtn = new TextView(activity);
-            resetBtn.setText("Reset Safe Mode (Re-enable on next launch)");
+            resetBtn.setText("Re-enable All Quarantined Modules");
             resetBtn.setTextSize(11f);
             resetBtn.setTypeface(null, Typeface.BOLD);
             resetBtn.setTextColor(TEXT_PRIMARY);
             resetBtn.setGravity(Gravity.CENTER);
             resetBtn.setPadding(dp(d, 10), dp(d, 7), dp(d, 10), dp(d, 7));
             resetBtn.setBackground(pillBg(AMBER_WARN, AMBER_WARN, dp(d, 8)));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            rlp.topMargin = dp(d, 6);
+            resetBtn.setLayoutParams(rlp);
             resetBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     AsaRuntimeCoordinator.resetSafeMode();
                     statusLine.setTextColor(EMERALD_OK);
-                    statusLine.setText("Safe Mode cleared — restart app to reload modules.");
+                    statusLine.setText("All Safe Mode quarantines cleared — restart app to reload modules.");
                 }
             });
-            diagCard.addView(resetBtn);
+            smCard.addView(resetBtn);
+            body.addView(smCard);
         }
         body.addView(diagCard);
 

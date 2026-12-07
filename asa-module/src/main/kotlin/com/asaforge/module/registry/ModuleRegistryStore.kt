@@ -142,6 +142,19 @@ class ModuleRegistryStore(
         return f.readBytes()
     }
 
+    fun loadRecordPayloadOrNull(record: RegisteredModuleRecord): AsaModulePayload? {
+        return runCatching {
+            val raw = readRawAfmodBytes(record)
+            val parsed = AfmodParser.parseAndVerify(
+                afmodBytes = raw,
+                builtinTrustedFingerprints = trustStore.getBuiltinFingerprints(),
+                userPinnedFingerprints = trustStore.getUserPinnedFingerprints(),
+                requireValidSignature = true
+            )
+            parsed.modulePayload
+        }.getOrNull()
+    }
+
     /**
      * Re-verifies every enabled .afmod archive AND live publisher trust status from disk before handing
      * payloads to AsaCore MultiModulePackager. Revoked/unpinned publishers are rejected immediately

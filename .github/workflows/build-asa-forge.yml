@@ -445,7 +445,7 @@ jobs:
           adb install -r emu_artifacts/build/ci_afmod/out_external/signed/base.apk
           adb logcat -c
 
-          echo "=== Launching Asa Forge v2.0.0 Launcher ==="
+          echo "=== Launching Asa Forge v2.0.0 Production Launcher ==="
           adb shell am start -W -n com.asaforge.launcher/.MainActivity
           sleep 5
           adb shell uiautomator dump /sdcard/launcher_ui.xml
@@ -453,11 +453,16 @@ jobs:
           echo "=== Launcher UI Texts ==="
           grep -o 'text="[^"]*"' launcher_ui.xml | grep -v 'text=""' | head -n 50 || true
 
-          grep -q "PILIH APLIKASI TARGET" launcher_ui.xml
-          grep -q "Impor Baseline Offline" launcher_ui.xml
-          grep -q "TARGET REGISTRY" launcher_ui.xml
-          grep -q "Impor Target (.aftarget/.json)" launcher_ui.xml
-          grep -q "Modul" launcher_ui.xml
+          grep -q "APPLICATION LIBRARY" launcher_ui.xml
+          grep -q "Import APK" launcher_ui.xml
+          grep -q "Library" launcher_ui.xml
+          grep -q "Modules" launcher_ui.xml
+          grep -q "History" launcher_ui.xml
+          grep -q "Settings" launcher_ui.xml
+          if grep -q "Asa Sandbox Basic" launcher_ui.xml; then
+            echo "ERROR: Built-in sandbox appeared in default Production Library while Developer Mode is OFF!"
+            exit 1
+          fi
 
           echo "=== Launching AC-16 External App (org.karisyono.offlinenotes) Patched via Signed .aftarget ==="
           adb shell am start -W -n org.karisyono.offlinenotes/.NotesActivity
@@ -476,7 +481,7 @@ jobs:
             exit 1
           fi
 
-          echo "EMULATOR_UI_VERIFY_OK api=34 launcher=PASS offline_baseline_btn=PASS target_registry=PASS signed_aftarget_btn=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
+          echo "EMULATOR_UI_VERIFY_OK api=34 production_library=PASS import_apk_btn=PASS hidden_sandboxes=PASS nav_tabs_4=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
           EOF
           chmod +x run_emulator_verify.sh
 
