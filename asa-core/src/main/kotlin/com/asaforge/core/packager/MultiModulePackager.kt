@@ -122,10 +122,11 @@ object MultiModulePackager {
                 replaceByApk.getOrPut(apkKey) { LinkedHashMap() }[rep.destinationPath] = rep
             }
             for (rem in mod.effectiveRemovals()) {
-                if (rem.targetApk.isNullOrBlank()) {
+                val rawTarget = rem.targetApk
+                if (rawTarget.isNullOrBlank()) {
                     globalRemovals += rem.destinationPath
                 } else {
-                    val apkKey = resolveCanonicalTargetApk(rem.targetApk)
+                    val apkKey = resolveCanonicalTargetApk(rawTarget)
                     removeByApk.getOrPut(apkKey) { LinkedHashSet() } += rem.destinationPath
                 }
             }
