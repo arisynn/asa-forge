@@ -442,34 +442,56 @@ jobs:
           disable-animations: true
           script: |
             set -e
+            adb shell input keyevent 224 || true
+            adb shell wm dismiss-keyguard || true
+            adb shell input keyevent 82 || true
+            sleep 2
             adb install -r emu_artifacts/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
             adb install -r emu_artifacts/build/ci_afmod/out_external/signed/base.apk
             adb logcat -c
             adb shell am start -W -n com.asaforge.launcher/.MainActivity
-            sleep 4
+            sleep 5
             adb shell uiautomator dump /sdcard/launcher_ui.xml
             adb pull /sdcard/launcher_ui.xml launcher_ui.xml
-            grep -q "PILIH APLIKASI TARGET" launcher_ui.xml
-            grep -q "TARGET REGISTRY" launcher_ui.xml
+            echo "=== Launcher UI Texts (Top) ==="
+            grep -o 'text="[^"]*"' launcher_ui.xml | grep -v 'text=""' | head -n 40 || true
+            if ! grep -q "PILIH APLIKASI TARGET" launcher_ui.xml; then
+              echo "FATAL: Launcher UI missing PILIH APLIKASI TARGET! Logcat:"
+              adb logcat -d -s AndroidRuntime:E AsaForge:W *:E | tail -n 60 || true
+              exit 1
+            fi
+            adb shell input swipe 540 1900 540 600 300
+            sleep 2
+            adb shell uiautomator dump /sdcard/launcher_ui_scrolled.xml
+            adb pull /sdcard/launcher_ui_scrolled.xml launcher_ui_scrolled.xml
+            echo "=== Launcher UI Texts (Scrolled) ==="
+            grep -o 'text="[^"]*"' launcher_ui_scrolled.xml | grep -v 'text=""' | head -n 40 || true
+            grep -q "TARGET REGISTRY" launcher_ui_scrolled.xml
+            grep -q "Impor Target" launcher_ui_scrolled.xml
+
             adb shell am start -W -n org.karisyono.offlinenotes/.NotesActivity
-            sleep 4
+            sleep 5
             adb shell uiautomator dump /sdcard/notes_ui.xml
             adb pull /sdcard/notes_ui.xml notes_ui.xml
+            echo "=== AC-16 External App (Offline Notes) UI Texts ==="
+            grep -o 'text="[^"]*"' notes_ui.xml | grep -v 'text=""' | head -n 40 || true
             grep -q "Accessible Mode" notes_ui.xml
             grep -q "AF" notes_ui.xml
+
             if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
               echo "ERROR: Fatal crash detected in emulator logcat!"
               adb logcat -d -s AndroidRuntime:E
               exit 1
             fi
-            echo "EMULATOR_UI_VERIFY_OK api=34 launcher=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
+            echo "EMULATOR_UI_VERIFY_OK api=34 launcher=PASS target_registry=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
 
       - name: Upload Emulator Verification Report
-        if: steps.kvm.outputs.available == 'true'
+        if: always() && steps.kvm.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: asa-forge-v2.0.0-emulator-report
           path: |
             emulator_verify_report.txt
             launcher_ui.xml
+            launcher_ui_scrolled.xml
             notes_ui.xml
