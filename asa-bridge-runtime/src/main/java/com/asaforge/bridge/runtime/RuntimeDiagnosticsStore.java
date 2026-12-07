@@ -63,7 +63,12 @@ public final class RuntimeDiagnosticsStore {
             root.put("delegateSource", delegateSource != null ? delegateSource : "");
             root.put("delegateFactory", delegateFactory != null ? delegateFactory : "");
             root.put("nativeBridgeAvailable", nativeBridgeAvailable);
+            String nativeErr = AsaNativeBridge.getLastLoadError();
+            if (nativeErr != null && !nativeErr.isEmpty()) {
+                root.put("nativeBridgeError", nativeErr);
+            }
             root.put("safeModeActive", quarantinedModules != null && !quarantinedModules.isEmpty());
+            root.put("startupLifecycle", RuntimeStartupDiagnostics.toJsonObject());
 
             JSONObject conn = new JSONObject();
             conn.put("mode", "OFFLINE_LOCAL_BRIDGE");

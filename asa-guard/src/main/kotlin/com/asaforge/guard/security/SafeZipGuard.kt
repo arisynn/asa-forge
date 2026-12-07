@@ -188,6 +188,94 @@ object Elf16KbValidator {
             error = if (aligned) null else "PT_LOAD p_align=0x${minAlign.toString(16)} < 0x4000 (16 KB required for Android 16)."
         )
     }
+
+    /**
+     * Parses ELF64 PT_DYNAMIC + PT_LOAD headers to extract exact DT_NEEDED shared library dependencies.
+     * Returns empty list for synthetic minimal ELF stubs without a PT_DYNAMIC segment.
+     */
+    fun extractDtNeeded(elfBytes: ByteArray): List<String> {
+        if (elfBytes.size < 64) return emptyList()
+        if (elfBytes[0] != 0x7F.toByte() ||
+            elfBytes[1] != 'E'.code.toByte() ||
+            elfBytes[2] != 'L'.code.toByte() ||
+            elfBytes[3] != 'F'.code.toByte() ||
+            (elfBytes[4].toInt() and 0xFF) != EI_CLASS_64
+        ) {
+            return emptyList()
+        }
+        val buf = ByteBuffer.wrap(elfBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val ePhoff = buf.getLong(32).toInt()
+        val ePhentsize = buf.getShort(54).toInt() and 0xFFFF
+        val ePhnum = buf.getShort(56).toInt() and 0xFFFF
+        if (ePhoff <= 0 || ePhentsize < 56 || ePhnum <= 0 || ePhoff + ePhentsize * ePhnum > elfBytes.size) {
+            return emptyList()
+        }
+
+        data class LoadSeg(val pOffset: Long, val pVaddr: Long, val pFilesz: Long)
+        val loadSegs = mutableListOf<LoadSeg>()
+        var dynOffset = -1L
+        var dynSize = 0L
+
+        for (i in 0 until ePhnum) {
+            val ph = ePhoff + i * ePhentsize
+            val pType = buf.getInt(ph)
+            if (pType == PT_LOAD) {
+                loadSegs += LoadSeg(
+                    pOffset = buf.getLong(ph + 8),
+                    pVaddr = buf.getLong(ph + 16),
+                    pFilesz = buf.getLong(ph + 32)
+                )
+            } else if (pType == 2 /* PT_DYNAMIC */) {
+                dynOffset = buf.getLong(ph + 8)
+                dynSize = buf.getLong(ph + 32)
+            }
+        }
+        if (dynOffset < 0L || dynSize < 16L || dynOffset + dynSize > elfBytes.size) return emptyList()
+
+        val neededOffsets = mutableListOf<Long>()
+        var strtabVaddr = -1L
+        var strtabSize = 0L
+        var pos = dynOffset.toInt()
+        val end = (dynOffset + dynSize).toInt()
+        while (pos + 16 <= end) {
+            val dTag = buf.getLong(pos)
+            val dVal = buf.getLong(pos + 8)
+            when (dTag) {
+                0L /* DT_NULL */ -> break
+                1L /* DT_NEEDED */ -> neededOffsets += dVal
+                5L /* DT_STRTAB */ -> strtabVaddr = dVal
+                10L /* DT_STRSZ */ -> strtabSize = dVal
+            }
+            pos += 16
+        }
+        if (neededOffsets.isEmpty() || strtabVaddr < 0L) return emptyList()
+
+        // Map DT_STRTAB virtual address to file offset via PT_LOAD segments (or direct offset fallback)
+        var strtabFileOff = -1L
+        for (seg in loadSegs) {
+            if (strtabVaddr >= seg.pVaddr && strtabVaddr < seg.pVaddr + seg.pFilesz) {
+                strtabFileOff = seg.pOffset + (strtabVaddr - seg.pVaddr)
+                break
+            }
+        }
+        if (strtabFileOff < 0L && strtabVaddr < elfBytes.size) {
+            strtabFileOff = strtabVaddr
+        }
+        if (strtabFileOff < 0L || strtabFileOff >= elfBytes.size) return emptyList()
+
+        val maxEnd = if (strtabSize > 0L) minOf(elfBytes.size.toLong(), strtabFileOff + strtabSize).toInt() else elfBytes.size
+        val out = mutableListOf<String>()
+        for (off in neededOffsets) {
+            val start = (strtabFileOff + off).toInt()
+            if (start < strtabFileOff || start >= maxEnd) continue
+            var p = start
+            while (p < maxEnd && elfBytes[p] != 0.toByte()) p++
+            if (p > start) {
+                out += String(elfBytes, start, p - start, StandardCharsets.UTF_8)
+            }
+        }
+        return out
+    }
 }
 
 /**

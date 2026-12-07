@@ -199,19 +199,38 @@ object MultiModulePackager {
             val shaMap = linkedMapOf<String, String>()
             val signingSummaries = linkedMapOf<String, SigningInfoSummary>()
             var allVerified = true
+            val certMismatches = mutableListOf<String>()
             for (apk in workSignedSplitSet.allApks) {
                 shaMap[apk.name] = ApkInspector.sha256Hex(apk)
                 val sigInfo = ApkInspector.verifySigning(apk)
                 signingSummaries[apk.name] = sigInfo
                 if (!sigInfo.verified) allVerified = false
+                if (sigInfo.verified && !sigInfo.signerCertSha256.equals(signerSha256, ignoreCase = true)) {
+                    certMismatches += "${apk.name}(${sigInfo.signerCertSha256} != $signerSha256)"
+                }
+            }
+
+            // Post-repack manifest consistency verification on signed base.apk
+            val finalBaseManifest = ApkInspector.parseManifestFromApk(workSignedBase)
+            if (finalBaseManifest.packageName != baseManifest.packageName) {
+                throw IllegalStateException(
+                    "Manifest packageName mismatch after repack (rolled back): expected '${baseManifest.packageName}', got '${finalBaseManifest.packageName}'."
+                )
+            }
+            if (finalBaseManifest.appComponentFactory != ASA_BRIDGE_FACTORY_CLASS) {
+                throw IllegalStateException(
+                    "Manifest appComponentFactory verification failed after repack (rolled back): got '${finalBaseManifest.appComponentFactory}'."
+                )
             }
 
             val hashVerification = ApkInspector.verifyPatchedPayloadHashes(workSignedSplitSet)
-            if (!allVerified) {
+            if (!allVerified || certMismatches.isNotEmpty()) {
                 val failedApks = signingSummaries.filterValues { !it.verified }.entries.joinToString("; ") { (k, v) ->
                     "$k: ${v.errors.joinToString(",")}"
                 }
-                throw IllegalStateException("APK signature verification failed after re-signing (rolled back): $failedApks")
+                throw IllegalStateException(
+                    "APK signature verification failed after re-signing (rolled back): failed=[$failedApks] certMismatches=$certMismatches"
+                )
             }
             if (!hashVerification.allMatched) {
                 throw IllegalStateException(
@@ -497,8 +516,8 @@ object MultiModulePackager {
                     }
                 }
 
-                // 3. Inject canonical assets/asaforge/runtime-config.json
-                val prevFactory = editResult?.previousFactory ?: ""
+                // 3. Inject canonical assets/asaforge/runtime-config.json (normalize shorthand ".Factory" against packageName!)
+                val prevFactory = AxmlManifestEditor.normalizeComponentClassName(editResult?.previousFactory, packageName)
                 val runtimeConfigJson = buildRuntimeConfigJson(
                     packageName = packageName,
                     delegateFactory = prevFactory,
@@ -548,10 +567,12 @@ object MultiModulePackager {
             }
 
             val finalEdit = requireNotNull(editResult) { "AndroidManifest.xml missing in base.apk." }
+            val normalizedPrevFactory = AxmlManifestEditor.normalizeComponentClassName(finalEdit.previousFactory, packageName)
+                .ifBlank { null }
             val allAdded = (addedEntries + extraAddedEntries).sortedWith(compareBy({ it.targetApk }, { it.destinationPath }))
             val allReplaced = (replacedEntries + extraReplacedEntries).sortedWith(compareBy({ it.targetApk }, { it.destinationPath }))
             return BaseRepackMeta(
-                previousFactory = finalEdit.previousFactory,
+                previousFactory = normalizedPrevFactory,
                 bridgeDexName = bridgeDexName,
                 moduleDexById = moduleDexById,
                 injectedNativeLibs = injectedLibPaths.sorted(),

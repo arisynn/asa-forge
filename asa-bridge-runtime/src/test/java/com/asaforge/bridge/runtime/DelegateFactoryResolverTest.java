@@ -62,4 +62,20 @@ public class DelegateFactoryResolverTest {
         assertEquals(DelegateFactoryResolver.ResolutionSource.CONFIG_CLASSPATH_RESOURCE, fromCl.source);
         assertEquals("com.asaforge.sandbox.basic.SandboxBasicComponentFactory", fromCl.className);
     }
+
+    @Test
+    public void failsClosedOnMalformedJsonAndNonStringDelegateField() {
+        DelegateFactoryResolver.ResolutionResult rBroken = DelegateFactoryResolver.resolveFromJsonText("{not_valid_json");
+        assertEquals(DelegateFactoryResolver.ResolutionSource.CONFIG_MALFORMED, rBroken.source);
+        assertTrue(rBroken.isFailure());
+        assertNull(rBroken.className);
+
+        DelegateFactoryResolver.ResolutionResult rEmpty = DelegateFactoryResolver.resolveFromJsonText("   ");
+        assertEquals(DelegateFactoryResolver.ResolutionSource.CONFIG_MALFORMED, rEmpty.source);
+        assertTrue(rEmpty.isFailure());
+
+        DelegateFactoryResolver.ResolutionResult rWrongType = DelegateFactoryResolver.resolveFromJsonText("{\"delegateFactory\":123}");
+        assertEquals(DelegateFactoryResolver.ResolutionSource.CONFIG_MALFORMED, rWrongType.source);
+        assertTrue(rWrongType.isFailure());
+    }
 }

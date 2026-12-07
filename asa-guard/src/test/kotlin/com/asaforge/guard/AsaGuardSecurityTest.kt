@@ -168,6 +168,45 @@ class AsaGuardSecurityTest {
         assertFalse(bad.aligned16Kb)
     }
 
+    @Test
+    fun elfDependencyInspectorExtractsDtNeededEntries() {
+        // Build minimal ELF64 ARM64 with PT_LOAD + PT_DYNAMIC + DT_STRTAB + 2 DT_NEEDED entries
+        val strtabBytes = "\u0000liblog.so\u0000libc.so\u0000".toByteArray(StandardCharsets.UTF_8)
+        val bytes = ByteArray(512)
+        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        bytes[0] = 0x7F; bytes[1] = 'E'.code.toByte(); bytes[2] = 'L'.code.toByte(); bytes[3] = 'F'.code.toByte()
+        bytes[4] = 2 // ELF64
+        b.putShort(18, 183) // EM_AARCH64
+        b.putLong(32, 64L)  // e_phoff
+        b.putShort(54, 56)  // e_phentsize
+        b.putShort(56, 2)   // e_phnum = 2 (PT_LOAD + PT_DYNAMIC)
+
+        // Program header 0: PT_LOAD covering [0..512) at vaddr 0
+        b.putInt(64, 1)          // p_type = PT_LOAD
+        b.putLong(64 + 8, 0L)    // p_offset
+        b.putLong(64 + 16, 0L)   // p_vaddr
+        b.putLong(64 + 32, 512L) // p_filesz
+        b.putLong(64 + 48, 0x4000L) // p_align = 16 KB
+
+        // Program header 1: PT_DYNAMIC at offset 256, size 64 (4 entries * 16 bytes)
+        b.putInt(120, 2)         // p_type = PT_DYNAMIC
+        b.putLong(120 + 8, 256L) // p_offset
+        b.putLong(120 + 16, 256L)
+        b.putLong(120 + 32, 64L) // p_filesz
+
+        // Write DT_STRTAB at offset 384
+        System.arraycopy(strtabBytes, 0, bytes, 384, strtabBytes.size)
+
+        // Dynamic table at offset 256
+        b.putLong(256, 5L);  b.putLong(264, 384L) // DT_STRTAB = 384
+        b.putLong(272, 10L); b.putLong(280, strtabBytes.size.toLong()) // DT_STRSZ
+        b.putLong(288, 1L);  b.putLong(296, 1L)   // DT_NEEDED -> "liblog.so"
+        b.putLong(304, 1L);  b.putLong(312, 11L)  // DT_NEEDED -> "libc.so"
+
+        val deps = Elf16KbValidator.extractDtNeeded(bytes)
+        assertEquals(listOf("liblog.so", "libc.so"), deps)
+    }
+
     private fun buildSyntheticElf64Arm64(loadAlign: Long): ByteArray {
         val bytes = ByteArray(128)
         val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)

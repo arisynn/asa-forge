@@ -102,7 +102,44 @@ public final class AsaRuntimeCoordinator {
     private static final List<ActiveBinding> activeBindings = new ArrayList<>();
     private static final ConcurrentHashMap<Long, AsaCommandCallback> pendingCallbacks = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, AsaModulePreferences> prefsByModule = new ConcurrentHashMap<>();
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final java.util.Set<String> failedModulesThisSession = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static volatile Handler mainHandler = null;
+    private static volatile boolean startupCompleteRecorded = false;
+
+    private static Handler getMainHandler() {
+        Handler h = mainHandler;
+        if (h == null) {
+            Looper looper = Looper.getMainLooper();
+            if (looper != null) {
+                h = new Handler(looper);
+                mainHandler = h;
+            }
+        }
+        return h;
+    }
+
+    public static synchronized void resetForTesting() {
+        initialized = false;
+        hostApp = null;
+        safeModeGuard = null;
+        delegateFactoryName = "";
+        rawConfigJson = "";
+        currentHostInfo = null;
+        diagnosticsEnabled = true;
+        verifyHashesOnBoot = true;
+        healthyBootDelayMs = DEFAULT_HEALTHY_BOOT_DELAY_MS;
+        configuredLauncherPackage = "com.asaforge.launcher";
+        activityLifecycleEvents = 0;
+        lastIntegrityResult = null;
+        startupCompleteRecorded = false;
+        telemetryList.clear();
+        activeBindings.clear();
+        pendingCallbacks.clear();
+        prefsByModule.clear();
+        failedModulesThisSession.clear();
+        AsaNativeBridge.resetForTesting();
+        RuntimeStartupDiagnostics.resetForTesting();
+    }
 
     private AsaRuntimeCoordinator() {}
 
@@ -220,6 +257,11 @@ public final class AsaRuntimeCoordinator {
         initialized = true;
         hostApp = app;
 
+        RuntimeStartupDiagnostics.recordStage(
+            RuntimeStartupDiagnostics.Stage.CONTEXT_READY,
+            "package=" + app.getPackageName() + " baseContextReady=true"
+        );
+
         try {
             File asaRoot = new File(app.getFilesDir(), "asaforge");
             safeModeGuard = new SafeModeGuard(new File(asaRoot, "safemode"));
@@ -237,30 +279,69 @@ public final class AsaRuntimeCoordinator {
                     long delay = dc.optLong("healthyBootDelayMs", DEFAULT_HEALTHY_BOOT_DELAY_MS);
                     healthyBootDelayMs = Math.max(1000L, Math.min(30000L, delay));
                     configuredLauncherPackage = dc.optString("launcherPackage", "com.asaforge.launcher");
-                } catch (Throwable ignored) {}
+                } catch (Throwable diagErr) {
+                    Log.e(TAG, "Malformed assets/" + DIAGNOSTICS_CONFIG_PATH + "; using safe defaults", diagErr);
+                }
             }
 
             if (verifyHashesOnBoot) {
                 lastIntegrityResult = PayloadIntegrityVerifier.verifyApplication(app);
                 Log.i(TAG, "Payload integrity check: " + lastIntegrityResult.status + " (" + lastIntegrityResult.summary + ")");
+                if ("INTEGRITY_MISMATCH".equals(lastIntegrityResult.status) || "ERROR".equals(lastIntegrityResult.status)) {
+                    Log.e(TAG, "Payload integrity warning: missing=" + lastIntegrityResult.missingEntries
+                        + " mismatched=" + lastIntegrityResult.mismatchedEntries);
+                }
             }
 
             rawConfigJson = readAssetText(app, RUNTIME_CONFIG_PATH);
-            if (rawConfigJson == null) {
+            if (rawConfigJson == null || rawConfigJson.trim().isEmpty()) {
                 Log.w(TAG, "No assets/" + RUNTIME_CONFIG_PATH + " found; skipping module init.");
+                RuntimeStartupDiagnostics.recordStage(
+                    RuntimeStartupDiagnostics.Stage.MODULE_INITIALIZED,
+                    "0 modules (no runtime-config.json)"
+                );
                 return;
             }
             JSONObject root = new JSONObject(rawConfigJson);
             delegateFactoryName = root.optString("delegateFactory", "");
+            RuntimeStartupDiagnostics.recordStage(
+                RuntimeStartupDiagnostics.Stage.CONFIG_VALIDATED,
+                "schemaVersion=" + root.optInt("schemaVersion", 1) + " api=v" + root.optInt("asaApiVersion", 1)
+            );
 
             JSONArray bridgeLibs = root.optJSONArray("bridgeNativeLibs");
             if (bridgeLibs != null && bridgeLibs.length() > 0) {
-                AsaNativeBridge.ensureLoaded();
+                boolean nativeOk = AsaNativeBridge.ensureLoaded();
+                if (nativeOk) {
+                    RuntimeStartupDiagnostics.recordStage(
+                        RuntimeStartupDiagnostics.Stage.NATIVE_BRIDGE_LOADED,
+                        "libasa_bridge_native.so bound cleanly"
+                    );
+                } else {
+                    RuntimeStartupDiagnostics.recordFailure(
+                        RuntimeStartupDiagnostics.Stage.NATIVE_BRIDGE_LOADED,
+                        "Declared bridgeNativeLibs failed to load: " + AsaNativeBridge.getLastLoadError(),
+                        AsaNativeBridge.getLastLoadThrowable()
+                    );
+                }
+            } else {
+                RuntimeStartupDiagnostics.recordStage(
+                    RuntimeStartupDiagnostics.Stage.NATIVE_BRIDGE_LOADED,
+                    "not_required (pure JVM target)"
+                );
             }
 
             JSONArray modules = root.optJSONArray("modules");
-            if (modules == null) return;
+            if (modules == null) {
+                RuntimeStartupDiagnostics.recordStage(
+                    RuntimeStartupDiagnostics.Stage.MODULE_INITIALIZED,
+                    "0 modules declared"
+                );
+                return;
+            }
 
+            int activeCount = 0;
+            int failedCount = 0;
             for (int i = 0; i < modules.length(); i++) {
                 JSONObject m = modules.getJSONObject(i);
                 String moduleId = m.optString("moduleId", "unknown");
@@ -316,6 +397,7 @@ public final class AsaRuntimeCoordinator {
                     telemetryList.add(new ModuleTelemetry(
                         moduleId, name, version, negotiatedApi, "ACTIVE", contextReady, summary, ""
                     ));
+                    activeCount++;
                     Log.i(TAG, "Module ACTIVE: " + moduleId + " v" + version + " (api=v" + negotiatedApi + ") -> " + summary);
 
                     if (currentHostInfo != null) {
@@ -326,6 +408,8 @@ public final class AsaRuntimeCoordinator {
                         }
                     }
                 } catch (Throwable t) {
+                    failedCount++;
+                    failedModulesThisSession.add(moduleId);
                     String err = t.getClass().getSimpleName() + ": " + t.getMessage();
                     if (safeModeGuard != null) {
                         safeModeGuard.recordFailure(moduleId, "onModuleInit: " + err);
@@ -333,12 +417,27 @@ public final class AsaRuntimeCoordinator {
                     telemetryList.add(new ModuleTelemetry(
                         moduleId, name, version, negotiatedApi, "FAILED", contextReady, "failed", err
                     ));
+                    RuntimeStartupDiagnostics.recordFailure(
+                        RuntimeStartupDiagnostics.Stage.MODULE_INITIALIZED,
+                        "Module '" + moduleId + "' failed during onModuleInit: " + err,
+                        t
+                    );
                     Log.e(TAG, "Module FAILED (managed JVM exception): " + moduleId + " -> " + err, t);
                 }
             }
-            persistDiagnosticsSnapshot();
+            RuntimeStartupDiagnostics.recordStage(
+                RuntimeStartupDiagnostics.Stage.MODULE_INITIALIZED,
+                "active=" + activeCount + " failed=" + failedCount
+            );
         } catch (Throwable fatalCfg) {
+            RuntimeStartupDiagnostics.recordFailure(
+                RuntimeStartupDiagnostics.Stage.CONFIG_VALIDATED,
+                "Fatal error initializing AsaBridge runtime-config.json: " + fatalCfg.getMessage(),
+                fatalCfg
+            );
             Log.e(TAG, "Failed to parse AsaBridge runtime-config.json", fatalCfg);
+        } finally {
+            persistDiagnosticsSnapshot();
         }
     }
 
@@ -388,6 +487,10 @@ public final class AsaRuntimeCoordinator {
 
     public static void dispatchActivityCreated(Activity activity) {
         activityLifecycleEvents++;
+        RuntimeStartupDiagnostics.recordStage(
+            RuntimeStartupDiagnostics.Stage.ACTIVITY_CREATED,
+            "activity=" + (activity != null ? activity.getClass().getName() : "null")
+        );
         List<ActiveBinding> copy;
         synchronized (AsaRuntimeCoordinator.class) {
             copy = new ArrayList<>(activeBindings);
@@ -396,15 +499,22 @@ public final class AsaRuntimeCoordinator {
             try {
                 b.entry.onActivityCreated(activity, b.context);
             } catch (Throwable t) {
+                failedModulesThisSession.add(b.context.getModuleId());
                 if (safeModeGuard != null) {
                     safeModeGuard.recordFailure(b.context.getModuleId(), "onActivityCreated: " + t.getClass().getSimpleName() + ": " + t.getMessage());
                 }
+                RuntimeStartupDiagnostics.recordFailure(
+                    RuntimeStartupDiagnostics.Stage.ACTIVITY_CREATED,
+                    "onActivityCreated failed in " + b.context.getModuleId(),
+                    t
+                );
                 Log.e(TAG, "onActivityCreated failed in " + b.context.getModuleId(), t);
             }
         }
         if (!copy.isEmpty() || AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
             AsaDeclarativeOverlayHost.attachToActivity(activity);
         }
+        persistDiagnosticsSnapshot();
     }
 
     public static void dispatchActivityResumed(Activity activity) {
@@ -417,23 +527,38 @@ public final class AsaRuntimeCoordinator {
             try {
                 b.entry.onActivityResumed(activity, b.context);
             } catch (Throwable t) {
+                failedModulesThisSession.add(b.context.getModuleId());
+                if (safeModeGuard != null) {
+                    safeModeGuard.recordFailure(b.context.getModuleId(), "onActivityResumed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+                }
                 Log.e(TAG, "onActivityResumed failed in " + b.context.getModuleId(), t);
             }
         }
         if (!copy.isEmpty() || AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
             AsaDeclarativeOverlayHost.ensureAttached(activity);
         }
-        // Mark active modules healthy after steady-state window (clears Safe-Mode boot counter)
-        mainHandler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                markAllActiveModulesHealthy();
-            }
-        }, healthyBootDelayMs);
+        if (!startupCompleteRecorded) {
+            startupCompleteRecorded = true;
+            RuntimeStartupDiagnostics.recordStage(
+                RuntimeStartupDiagnostics.Stage.STARTUP_COMPLETE,
+                "activity=" + (activity != null ? activity.getClass().getName() : "null") + " activeModules=" + copy.size()
+            );
+            persistDiagnosticsSnapshot();
+        }
+        // Mark healthy modules after steady-state window (clears Safe-Mode boot counter ONLY for non-failing modules)
+        Handler h = getMainHandler();
+        if (h != null) {
+            h.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    markAllActiveModulesHealthy();
+                }
+            }, healthyBootDelayMs);
+        }
     }
 
     public static void dispatchActivityDestroyed(Activity activity) {
-        markAllActiveModulesHealthy();
+        // NOTE: Do NOT mark modules healthy in onActivityDestroyed — an early crash-destroy must keep Safe-Mode counter!
         AsaDeclarativeOverlayHost.detachFromActivity(activity);
         List<ActiveBinding> copy;
         synchronized (AsaRuntimeCoordinator.class) {
@@ -456,7 +581,10 @@ public final class AsaRuntimeCoordinator {
             copy = new ArrayList<>(activeBindings);
         }
         for (ActiveBinding b : copy) {
-            g.markHealthy(b.context.getModuleId());
+            String modId = b.context.getModuleId();
+            if (!failedModulesThisSession.contains(modId)) {
+                g.markHealthy(modId);
+            }
         }
     }
 
