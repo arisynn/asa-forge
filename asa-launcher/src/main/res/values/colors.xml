@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_primary">#7C3AED</color>
+    <color name="brand_secondary">#241A42</color>
+    <color name="brand_intro_stroke_a">#7C3AED</color>
+    <color name="brand_intro_stroke_f">#3B2A6E</color>
+</resources>

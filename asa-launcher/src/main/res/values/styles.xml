@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.AsaForge" parent="android:Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">#06050D</item>
-        <item name="android:statusBarColor">#06050D</item>
-        <item name="android:navigationBarColor">#06050D</item>
-        <item name="android:colorAccent">#8D38FC</item>
+    <style name="Theme.AsaForge" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">#F6F5FA</item>
+        <item name="android:statusBarColor">#F6F5FA</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#7C3AED</item>
     </style>
 </resources>

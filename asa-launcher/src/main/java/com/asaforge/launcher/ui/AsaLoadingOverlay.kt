@@ -76,9 +76,10 @@ class AsaLoadingOverlay(
 
     private fun createAndAttach() {
         val expoOut = PathInterpolator(0.16f, 1f, 0.3f, 1f)
+        val palette = AsaThemePalette.resolve(context)
 
         val scrim = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#D406050D"))
+            setBackgroundColor(palette.scrim)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -93,8 +94,8 @@ class AsaLoadingOverlay(
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(28), dp(28), dp(28), dp(24))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#131022"))
-                setStroke(dp(1), Color.parseColor("#352A58"))
+                setColor(palette.surfaceCard)
+                setStroke(dp(1), palette.strokeSubtle)
                 cornerRadius = dp(24).toFloat()
             }
             layoutParams = FrameLayout.LayoutParams(dp(292), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
@@ -112,7 +113,7 @@ class AsaLoadingOverlay(
                 shape = GradientDrawable.OVAL
                 gradientType = GradientDrawable.RADIAL_GRADIENT
                 gradientRadius = dp(52).toFloat()
-                colors = intArrayOf(Color.parseColor("#448D38FC"), Color.TRANSPARENT)
+                colors = intArrayOf(palette.splashGlowCenter, Color.TRANSPARENT)
             }
             layoutParams = FrameLayout.LayoutParams(dp(104), dp(104), Gravity.CENTER)
         }
@@ -121,14 +122,14 @@ class AsaLoadingOverlay(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.TRANSPARENT)
-                setStroke(dp(2), Color.parseColor("#261E40"))
+                setStroke(dp(2), palette.strokeSubtle)
             }
             layoutParams = FrameLayout.LayoutParams(dp(88), dp(88), Gravity.CENTER)
         }
 
         val spinnerArc = ImageView(context).apply {
             setImageResource(R.drawable.ic_loader_arc)
-            setColorFilter(Color.parseColor("#A855F7"))
+            setColorFilter(palette.violetGlow)
             layoutParams = FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER)
         }
 
@@ -145,21 +146,21 @@ class AsaLoadingOverlay(
         val titleTv = TextView(context).apply {
             textSize = 16.5f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F5E9FF"))
+            setTextColor(palette.textPrimary)
             gravity = Gravity.CENTER
             setPadding(0, dp(16), 0, dp(6))
         }
 
         val subTv = TextView(context).apply {
             textSize = 12.5f
-            setTextColor(Color.parseColor("#A99EC4"))
+            setTextColor(palette.textSecondary)
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(18))
         }
 
         val barTrack = FrameLayout(context).apply {
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#231D38"))
+                setColor(palette.surfaceElevated)
                 cornerRadius = dp(4).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
@@ -171,7 +172,7 @@ class AsaLoadingOverlay(
         val barFill = View(context).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(Color.parseColor("#8D38FC"), Color.parseColor("#DDBCFC"))
+                intArrayOf(palette.violetPrimary, palette.violetGlow)
             ).apply {
                 cornerRadius = dp(4).toFloat()
             }

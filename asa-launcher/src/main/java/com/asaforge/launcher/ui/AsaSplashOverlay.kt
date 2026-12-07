@@ -40,9 +40,10 @@ object AsaSplashOverlay {
         val density = context.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
         val expoOut = PathInterpolator(0.16f, 1f, 0.3f, 1f)
+        val palette = AsaThemePalette.resolve(context)
 
         val overlay = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#06050D"))
+            setBackgroundColor(palette.bg)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -58,8 +59,8 @@ object AsaSplashOverlay {
                 gradientType = GradientDrawable.RADIAL_GRADIENT
                 gradientRadius = dp(150).toFloat()
                 colors = intArrayOf(
-                    Color.parseColor("#388D38FC"),
-                    Color.parseColor("#12DDBCFC"),
+                    palette.splashGlowCenter,
+                    palette.splashGlowMid,
                     Color.TRANSPARENT
                 )
             }
@@ -77,7 +78,7 @@ object AsaSplashOverlay {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.TRANSPARENT)
-                setStroke(dp(1), Color.parseColor("#66C084FC"))
+                setStroke(dp(1), palette.splashRingStroke)
             }
             layoutParams = FrameLayout.LayoutParams(dp(180), dp(180), Gravity.CENTER).apply {
                 bottomMargin = dp(34)
@@ -108,7 +109,7 @@ object AsaSplashOverlay {
         // Crisp 40dp center-expanding hairline divider
         val accentLine = View(context).apply {
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#8D38FC"))
+                setColor(palette.violetPrimary)
                 cornerRadius = dp(2).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(dp(40), dp(2)).apply {
@@ -132,7 +133,7 @@ object AsaSplashOverlay {
             textSize = 10f
             letterSpacing = 0.34f
             setTypeface(null, Typeface.NORMAL)
-            setTextColor(Color.parseColor("#B6A8D6"))
+            setTextColor(palette.textSecondary)
             alpha = 0f
             translationY = dp(6).toFloat()
             setPadding(0, dp(10), 0, 0)
