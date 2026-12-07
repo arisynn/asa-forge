@@ -5,6 +5,7 @@
 package com.asaforge.core
 
 import com.asaforge.core.inspector.ApkInspectionReportExporter
+import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.inspector.DexQuickInspector
 import com.asaforge.core.inspector.InspectionExportFormat
 import com.asaforge.core.inspector.IntegritySignalScanner

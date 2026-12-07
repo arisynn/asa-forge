@@ -1342,7 +1342,7 @@ class MainActivity : Activity() {
         executor.execute {
             val res = runCatching {
                 val installedSplit = if (entry.isInstalled && entry.isPatchedByAsaForge) {
-                    InstalledPackageHelper.getInstalledSplitSet(this, pkg)
+                    InstalledPackageHelper.findInstalledSplitSet(this, pkg)
                 } else null
                 val candidateBase = installedSplit?.baseApk
                     ?: File(savedOutputDirFor(pkg), "signed/base.apk").takeIf { it.exists() }
@@ -1383,7 +1383,7 @@ class MainActivity : Activity() {
                         if (hv.allMatched) "Integritas Hash OK (${hv.matchedCount}/${hv.totalChecked} file)"
                         else "Cek Integritas selesai — lihat detail.",
                         if (hv.allMatched) palette.emeraldFg else palette.amberFg,
-                        if (hv.allMatched) R.drawable.ic_check_circle else R.drawable.ic_alert
+                        if (hv.allMatched) R.drawable.ic_check_circle else R.drawable.ic_info
                     )
                     AlertDialog.Builder(this)
                         .setTitle("Verifikasi Integritas Hash")
@@ -1391,7 +1391,7 @@ class MainActivity : Activity() {
                         .setPositiveButton("Tutup", null)
                         .show()
                 }.onFailure { err ->
-                    showBanner("Verifikasi gagal: ${err.message}", palette.roseFg, R.drawable.ic_alert)
+                    showBanner("Verifikasi gagal: ${err.message}", palette.roseFg, R.drawable.ic_info)
                 }
             }
         }
