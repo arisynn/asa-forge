@@ -135,3 +135,25 @@
   - Verified open **`ASA FORGE OVERLAY`** multi-module tabbed drawer (`Vitality` | `Forge Kit` + searchable `Item Spawner`) on `com.asaforge.sandbox.lua`.
   - Verified **AC-16 External Authorized App** live on Android 16 ARM64: registered `org.karisyono.offlinenotes` (`Offline Notes`) via `offline-notes.target.json`, patched with `mod-notes-accessibility-1.0.0.afmod` (inserting `android:appComponentFactory` into an ordinary app manifest with zero launcher rebuild), and verified **`Offline Notes • Accessible Mode`** high-contrast typography + **`AF • 1`** floating overlay pill + interactive note entry!
 - **GitHub Release**: [`v1.2.0`](https://github.com/arisynn/asa-forge/releases/tag/v1.2.0).
+
+---
+
+## Release Candidate — Asa Forge `v2.0.0-rc1` (Batches B1–B8 Full Platform Maturation)
+
+- **Status**: **AUTOMATED CI & EMULATOR VERIFIED — PENDING FINAL PHYSICAL ANDROID 16 ARM64 HARDWARE ACCEPTANCE TEST**
+- **Batches Implemented**:
+  - **Batch B1**: Offline `.apk`/`.apks`/`.xapk` bundle ingestion (`BundleArchiveExtractor` with ZipSlip/ZipBomb/duplicate guards + `CleanBaselineVault.importOfflineBundle`).
+  - **Batch B2**: `AsaBridge SDK v3` (`AsaApiVersion.V3 = 3`, additive `AsaModulePreferences` + atomic `FileBackedModulePreferences`, per-target `ModuleProfileStore`).
+  - **Batch B3**: Crash-Loop `SafeModeGuard` (2-strike automatic quarantine) & `RuntimeDiagnosticsStore` wired into `AsaRuntimeCoordinator`.
+  - **Batch B4**: Declarative Overlay SDK v2 (`AsaDeclarativeOverlayHost` preference auto-persistence + Reset Defaults, persistent magnetic edge-snap pill, panel opacity, automatic Landscape Dual-Pane layout, built-in `AF Info` diagnostics/safe-mode/history tab).
+  - **Batch B5**: Native Bridge v2 (`asa_native_abi.h` additive capabilities, Apache-2.0 header-only `asa_plugin_host_helper.hpp` non-Lua C++17 host adapter, 4-thread 50,000-command ASan+UBSan stress suite).
+  - **Batch B6**: Ed25519-signed `.aftarget` packs (`SignedTargetPack`) + `asa-cli v2` (`sign-target-pack`, `verify-target-pack`, `validate-target-descriptor`, `scaffold-module`, direct `.apks`/`.xapk`/`.aftarget` patching).
+  - **Batch B7**: Launcher `v2.0.0` UX (`versionCode=200`, offline `.apk`/`.apks`/`.xapk` baseline import, signed `.aftarget` import with trust confirmation, per-target module preset profiles, Modules tab search & filter chips, Robolectric UI tests).
+  - **Batch B8**: Extended CI with Android 14 (API 34 `x86_64`) KVM Emulator UI verification, full report & consolidated release candidate bundle.
+- **Official Release CI Run (`OFFICIAL_RELEASE`)**: **`#47733186419`** (`PASS`: `build-and-verify` `4m35s` + `emulator-ui-verify` `1m51s`)
+  - **JUnit & Robolectric Suite**: **41 / 41 PASS** across all 5 modules (`0` failures, `0` skipped)
+  - **Native C++17 ASan+UBSan 50k Stress**: **PASS** (`80,236 cmds/sec`, `623.16 ms`, `0` leaks, `0` UB)
+  - **Android 14 API 34 KVM Emulator UI Verification**: **PASS** (`EMULATOR_UI_VERIFY_OK`, Launcher v2.0.0 + AC-16 `org.karisyono.offlinenotes` `Accessible Mode` + `AF` pill, `0` crashes)
+- **Official Release Candidate APK**: `AsaForge-v2.0.0-rc1-official.apk` (`versionCode=200`, `versionName="2.0.0"`, `CN=Asa Forge Official`)
+  - **SHA-256 (Zero-Rebuild Verified)**: `5ba0c82b9cc2f13a70a2d1521d53127ff67e71715824c3aa2b6c938dd6c0aca2`
+- **Reports**: See [`docs/V2_TEST_AND_BENCHMARK_REPORT.md`](V2_TEST_AND_BENCHMARK_REPORT.md) and [`docs/KNOWN_ISSUES.md`](KNOWN_ISSUES.md).
