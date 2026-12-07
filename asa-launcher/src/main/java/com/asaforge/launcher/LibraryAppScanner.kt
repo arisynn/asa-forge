@@ -288,8 +288,8 @@ object LibraryAppScanner {
             val descriptor = targetRegistry.findDescriptor(pkg)
             val icon = loadArchiveIcon(pm, baseApk)
             val label = loadArchiveLabel(pm, baseApk) ?: descriptor?.displayName ?: pkg
-            val vName = inspection?.versionName.orEmpty()
-            val vCode = inspection?.versionCode ?: 0L
+            val vName = inspection?.manifest?.versionName.orEmpty()
+            val vCode = inspection?.manifest?.versionCode ?: 0L
             val lastMod = signedDir?.let { File(it, "base.apk").lastModified() } ?: baseApk.lastModified()
 
             val eval = TargetEligibilityEvaluator.evaluate(
