@@ -22,6 +22,8 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -69,8 +71,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.0.1"
-        private const val APP_VERSION_CODE = 214
+        private const val APP_VERSION = "2.0.2"
+        private const val APP_VERSION_CODE = 215
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -81,6 +83,7 @@ class MainActivity : Activity() {
         private const val STATE_ACTIVE_TAB = "state_active_tab"
         private const val STATE_SELECTED_PKG = "state_selected_pkg"
         private const val STATE_INSPECTING_PKG = "state_inspecting_pkg"
+        private const val STATE_PENDING_INSTALL_PKG = "state_pending_install_pkg"
 
         internal const val BANNER_AUTO_DISMISS_MS = 3500L
         internal const val BANNER_ERROR_DISMISS_MS = 5000L
@@ -121,6 +124,7 @@ class MainActivity : Activity() {
     private var activeTab: NavTab = NavTab.LIBRARY
     private var selectedLibraryPkg: String? = null
     private var inspectingLibraryPkg: String? = null
+    private var pendingInstallAfterUninstallPkg: String? = null
     private var historyFocusPkg: String? = null
     private var librarySearchQuery: String = ""
     private var libraryFilter: LibraryFilter = LibraryFilter.ALL
@@ -128,6 +132,10 @@ class MainActivity : Activity() {
     private var moduleSearchQuery: String = ""
     private var moduleFilterKey: String = "ALL"
     private var showTechnicalDetails: Boolean = false
+    @Volatile
+    private var hasCompletedInitialScan: Boolean = false
+    private var backInvokedCallbackRegistered: Boolean = false
+    private var backInvokedCallback: OnBackInvokedCallback? = null
 
     @Volatile
     private var libraryEntries: List<LibraryAppEntry> = emptyList()
@@ -152,6 +160,7 @@ class MainActivity : Activity() {
             }
             selectedLibraryPkg = savedInstanceState.getString(STATE_SELECTED_PKG)
             inspectingLibraryPkg = savedInstanceState.getString(STATE_INSPECTING_PKG)
+            pendingInstallAfterUninstallPkg = savedInstanceState.getString(STATE_PENDING_INSTALL_PKG)
         }
         palette = AsaThemePalette.resolve(this)
         applySystemBarsAppearance()
@@ -405,31 +414,99 @@ class MainActivity : Activity() {
         outState.putString(STATE_ACTIVE_TAB, activeTab.name)
         selectedLibraryPkg?.let { outState.putString(STATE_SELECTED_PKG, it) }
         inspectingLibraryPkg?.let { outState.putString(STATE_INSPECTING_PKG, it) }
+        pendingInstallAfterUninstallPkg?.let { outState.putString(STATE_PENDING_INSTALL_PKG, it) }
     }
 
     override fun onResume() {
         super.onResume()
+        selectedLibraryPkg?.let { LibraryAppScanner.clearCacheFor(it) }
         refreshLibrary(deepPkg = selectedLibraryPkg)
+        syncSystemBackCallback()
     }
 
-    @Deprecated("Standard Activity back handler")
-    override fun onBackPressed() {
+    internal fun canNavigateBackInApp(): Boolean {
+        if (activeTab == NavTab.LIBRARY) {
+            return inspectingLibraryPkg != null ||
+                selectedLibraryPkg != null ||
+                librarySearchQuery.isNotEmpty() ||
+                libraryFilter != LibraryFilter.ALL
+        }
+        return true
+    }
+
+    internal fun handleInAppBackNavigation(): Boolean {
         if (activeTab == NavTab.LIBRARY && inspectingLibraryPkg != null) {
             inspectingLibraryPkg = null
             renderActiveTab()
-            return
+            return true
         }
         if (activeTab == NavTab.LIBRARY && selectedLibraryPkg != null) {
             selectedLibraryPkg = null
             showTechnicalDetails = false
+            pendingInstallAfterUninstallPkg = null
             renderActiveTab()
-            return
+            return true
         }
+        if (activeTab == NavTab.LIBRARY && (librarySearchQuery.isNotEmpty() || libraryFilter != LibraryFilter.ALL)) {
+            librarySearchQuery = ""
+            libraryFilter = LibraryFilter.ALL
+            renderActiveTab()
+            return true
+        }
+        if (activeTab == NavTab.MODULES && (moduleSearchQuery.isNotEmpty() || moduleFilterKey != "ALL")) {
+            moduleSearchQuery = ""
+            moduleFilterKey = "ALL"
+            renderActiveTab()
+            return true
+        }
+        if (activeTab != NavTab.LIBRARY) {
+            activeTab = NavTab.LIBRARY
+            historyFocusPkg = null
+            renderActiveTab()
+            return true
+        }
+        return false
+    }
+
+    private fun syncSystemBackCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val shouldIntercept = canNavigateBackInApp()
+        if (shouldIntercept && !backInvokedCallbackRegistered) {
+            val cb = backInvokedCallback ?: OnBackInvokedCallback {
+                if (!handleInAppBackNavigation()) {
+                    finish()
+                }
+            }.also { backInvokedCallback = it }
+            runCatching {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    cb
+                )
+                backInvokedCallbackRegistered = true
+            }
+        } else if (!shouldIntercept && backInvokedCallbackRegistered) {
+            val cb = backInvokedCallback
+            if (cb != null) {
+                runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
+            }
+            backInvokedCallbackRegistered = false
+        }
+    }
+
+    @Deprecated("Standard Activity back handler")
+    override fun onBackPressed() {
+        if (handleInAppBackNavigation()) return
         @Suppress("DEPRECATION")
         super.onBackPressed()
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallbackRegistered) {
+            backInvokedCallback?.let { cb ->
+                runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
+            }
+            backInvokedCallbackRegistered = false
+        }
         statusBannerBox.removeCallbacks(hideBannerRunnable)
         InstallResultReceiver.onStatusMessage = null
         loadingOverlay.dismiss()
@@ -437,7 +514,8 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun savedOutputDirFor(pkg: String): File = File(filesDir, "patched_outputs/$pkg")
+    private fun patchedOutputsRootDir(): File = File(filesDir, "patched_outputs")
+    private fun savedOutputDirFor(pkg: String): File = File(patchedOutputsRootDir(), pkg)
     private fun targetMetaFor(pkg: String): TargetProfile = TargetAuthorizationPolicy.resolveProfile(pkg, targetRegistryStore)
     private fun displayNameForPkg(pkg: String): String =
         libraryEntries.firstOrNull { it.packageName == pkg }?.displayName
@@ -457,10 +535,29 @@ class MainActivity : Activity() {
                     baselineVaultRoot = baselineVaultRoot,
                     localTargetSignerSha = localTargetSignerSha,
                     includeSandboxes = devMode,
-                    deepInspectPackage = deepPkg
+                    deepInspectPackage = deepPkg,
+                    patchedOutputsRoot = patchedOutputsRootDir()
                 )
                 libraryEntries = scanned
-                runOnUiThread { renderActiveTab() }
+                hasCompletedInitialScan = true
+                runOnUiThread {
+                    val pendingPkg = pendingInstallAfterUninstallPkg
+                    if (pendingPkg != null) {
+                        val pendingEntry = scanned.firstOrNull { it.packageName == pendingPkg }
+                        if (pendingEntry != null && !pendingEntry.isInstalled && pendingEntry.hasReadyPatchedOutput) {
+                            pendingInstallAfterUninstallPkg = null
+                            selectedLibraryPkg = pendingPkg
+                            activeTab = NavTab.LIBRARY
+                            showBanner(
+                                "Versi asli dihapus — ketuk Install Hasil Patch untuk memasang ${pendingEntry.displayName}.",
+                                palette.emeraldFg,
+                                R.drawable.ic_check_circle,
+                                4500L
+                            )
+                        }
+                    }
+                    renderActiveTab()
+                }
             }.onFailure { err ->
                 logLine("Library scan warning: ${err.message}")
             }
@@ -489,6 +586,7 @@ class MainActivity : Activity() {
             NavTab.HISTORY -> renderHistoryTab()
             NavTab.SETTINGS -> renderSettingsTab()
         }
+        syncSystemBackCallback()
     }
 
     // ==================== TAB 1: APPLICATION LIBRARY ====================
@@ -499,7 +597,7 @@ class MainActivity : Activity() {
             if (entry != null) {
                 renderApkInspectorView(entry)
                 return
-            } else {
+            } else if (hasCompletedInitialScan) {
                 inspectingLibraryPkg = null
             }
         }
@@ -509,6 +607,15 @@ class MainActivity : Activity() {
             val entry = libraryEntries.firstOrNull { it.packageName == detailPkg }
             if (entry != null) {
                 renderLibraryAppDetail(entry)
+                return
+            } else if (!hasCompletedInitialScan) {
+                tabContentContainer.addView(makeCard().apply {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Memuat detail aplikasi..."
+                        textSize = 13f
+                        setTextColor(palette.textSecondary)
+                    })
+                })
                 return
             } else {
                 selectedLibraryPkg = null
@@ -573,6 +680,7 @@ class MainActivity : Activity() {
                         librarySearchQuery = q
                         clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                         populateLibraryList()
+                        syncSystemBackCallback()
                     }
                 }
             })
@@ -732,7 +840,9 @@ class MainActivity : Activity() {
                 addView(TextView(this@MainActivity).apply {
                     val tag = when {
                         entry.isBuiltInSandbox -> "  [Sandbox]"
+                        !entry.isInstalled && entry.hasReadyPatchedOutput -> "  [Siap Pasang]"
                         !entry.isInstalled && entry.isImportedOffline -> "  [Imported]"
+                        !entry.isInstalled && entry.hasCleanBaseline -> "  [Baseline]"
                         else -> ""
                     }
                     text = entry.displayName + tag
@@ -884,7 +994,10 @@ class MainActivity : Activity() {
                     val origin = when {
                         entry.isInstalled && entry.isImportedOffline -> "Terpasang + Paket Impor"
                         entry.isInstalled -> "Terpasang"
-                        else -> "Paket Impor (${entry.sourceFormat})"
+                        entry.hasReadyPatchedOutput -> "Siap Dipasang (Hasil Patch)"
+                        entry.isImportedOffline -> "Paket Impor (${entry.sourceFormat})"
+                        entry.hasCleanBaseline -> "Baseline Tersimpan"
+                        else -> "Paket (${entry.sourceFormat})"
                     }
                     val verShort = if (entry.versionName.isNotBlank()) "v${entry.versionName}" else "v?"
                     val splitShort = if (entry.splitCount > 1) "${entry.splitCount} splits" else "1 APK"
@@ -1082,6 +1195,7 @@ class MainActivity : Activity() {
                         iconRes = R.drawable.ic_trash,
                         accentColor = palette.roseFg
                     ) {
+                        pendingInstallAfterUninstallPkg = pkg
                         launchUninstall(pkg)
                     })
                 }
@@ -1089,8 +1203,23 @@ class MainActivity : Activity() {
                     label = if (needsUninstallFirst) "Langkah 2: Install Hasil Patch" else "Install Hasil Patch",
                     iconRes = R.drawable.ic_download
                 ) {
+                    pendingInstallAfterUninstallPkg = null
                     runInstallSaved(pkg)
                 })
+                if (!entry.isInstalled) {
+                    addView(secondaryActionButton(
+                        label = "Hapus Hasil Patch",
+                        iconRes = R.drawable.ic_trash,
+                        accentColor = palette.textSecondary
+                    ) {
+                        savedOutputDirFor(pkg).deleteRecursively()
+                        LibraryAppScanner.clearCacheFor(pkg)
+                        pendingInstallAfterUninstallPkg = null
+                        if (!entry.isImportedOffline && !entry.hasCleanBaseline) selectedLibraryPkg = null
+                        showBanner("Hasil patch ${entry.displayName} dihapus.", palette.textSecondary, R.drawable.ic_trash)
+                        refreshLibrary(deepPkg = selectedLibraryPkg)
+                    })
+                }
             }
 
             if (entry.isInstalled) {
@@ -1152,7 +1281,8 @@ class MainActivity : Activity() {
                     baselineVaultRoot = baselineVaultRoot,
                     localTargetSignerSha = localTargetSignerSha,
                     includeSandboxes = devMode,
-                    deepInspectPackage = entry.packageName
+                    deepInspectPackage = entry.packageName,
+                    patchedOutputsRoot = patchedOutputsRootDir()
                 )
                 libraryEntries = scanned
             }.onFailure { err ->
@@ -1712,6 +1842,7 @@ class MainActivity : Activity() {
                         moduleSearchQuery = q
                         clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                         populateModulesList(allRecords)
+                        syncSystemBackCallback()
                     }
                 }
             })

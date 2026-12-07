@@ -42,6 +42,7 @@ data class LibraryAppEntry(
     val isBuiltInSandbox: Boolean,
     val isPatchedByAsaForge: Boolean,
     val hasCleanBaseline: Boolean,
+    val hasReadyPatchedOutput: Boolean = false,
     val sourceFormat: String,
     val lastUpdatedMs: Long,
     val inspection: ApkInspectionReport?,
@@ -86,7 +87,8 @@ object LibraryAppScanner {
         baselineVaultRoot: File,
         localTargetSignerSha: String,
         includeSandboxes: Boolean,
-        deepInspectPackage: String? = null
+        deepInspectPackage: String? = null,
+        patchedOutputsRoot: File? = null
     ): List<LibraryAppEntry> {
         val pm = context.packageManager
         val allRecords = moduleRegistry.listRecords()
@@ -190,6 +192,7 @@ object LibraryAppScanner {
                 isBuiltInSandbox = isSandbox,
                 isPatchedByAsaForge = isPatched,
                 hasCleanBaseline = CleanBaselineVault.hasBaseline(pkg, baselineVaultRoot),
+                hasReadyPatchedOutput = patchedOutputsRoot != null && File(patchedOutputsRoot, "$pkg/signed/base.apk").exists(),
                 sourceFormat = if (splitCount > 1) "MULTI_SPLIT" else "APK",
                 lastUpdatedMs = lastUpdated,
                 inspection = inspection,
@@ -249,8 +252,83 @@ object LibraryAppScanner {
                 isBuiltInSandbox = isSandbox,
                 isPatchedByAsaForge = false,
                 hasCleanBaseline = CleanBaselineVault.hasBaseline(pkg, baselineVaultRoot),
+                hasReadyPatchedOutput = patchedOutputsRoot != null && File(patchedOutputsRoot, "$pkg/signed/base.apk").exists(),
                 sourceFormat = off.sourceFormat,
                 lastUpdatedMs = off.importedAtMs,
+                inspection = inspection,
+                evaluation = eval,
+                matchSummary = matchSummary
+            )
+        }
+
+        // 2.5. Preserve uninstalled targets that have a ready-to-install patched output or saved Clean Baseline
+        // so uninstalling the original app during "Langkah 1: Hapus Versi Asli" never kicks the user out of Patch!
+        val stagedPkgs = linkedSetOf<String>()
+        patchedOutputsRoot?.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+            if (File(dir, "signed/base.apk").exists()) stagedPkgs.add(dir.name)
+        }
+        baselineVaultRoot.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+            if (CleanBaselineVault.hasBaseline(dir.name, baselineVaultRoot)) stagedPkgs.add(dir.name)
+        }
+        for (pkg in stagedPkgs) {
+            val isSandbox = isBuiltInSandbox(pkg)
+            if (isSandbox && !includeSandboxes) continue
+            if (pkg in entriesByPkg) continue
+
+            val signedDir = patchedOutputsRoot?.let { File(it, "$pkg/signed") }?.takeIf { File(it, "base.apk").exists() }
+            val baselineDir = File(baselineVaultRoot, pkg).takeIf { CleanBaselineVault.hasBaseline(pkg, baselineVaultRoot) }
+            val inspectDir = baselineDir ?: signedDir ?: continue
+            val apks = inspectDir.listFiles()?.filter { it.isFile && it.name.endsWith(".apk", ignoreCase = true) }?.sortedBy { it.name }.orEmpty()
+            if (apks.isEmpty()) continue
+
+            val inspection = inspectSplitSetCached(pkg, apks)
+            val baseApk = apks.firstOrNull { it.name.equals("base.apk", ignoreCase = true) } ?: apks.first()
+            val signals = if (inspection != null) IntegritySignalScanner.scan(inspection) else emptyList()
+            val abis = inspection?.allAbis ?: emptySet()
+            val descriptor = targetRegistry.findDescriptor(pkg)
+            val icon = loadArchiveIcon(pm, baseApk)
+            val label = loadArchiveLabel(pm, baseApk) ?: descriptor?.displayName ?: pkg
+            val vName = inspection?.versionName.orEmpty()
+            val vCode = inspection?.versionCode ?: 0L
+            val lastMod = signedDir?.let { File(it, "base.apk").lastModified() } ?: baseApk.lastModified()
+
+            val eval = TargetEligibilityEvaluator.evaluate(
+                packageName = pkg,
+                targetVersionCode = vCode.takeIf { it > 0L },
+                targetAbis = abis,
+                descriptor = descriptor,
+                detectedSignals = signals,
+                runtimeTested = false
+            )
+            val matchSummary = ModuleMatcher.matchForTarget(
+                packageName = pkg,
+                targetVersionCode = vCode.takeIf { it > 0L },
+                targetAbis = abis,
+                deployedModuleVersions = emptyMap(),
+                descriptor = descriptor,
+                detectedSignals = signals,
+                candidates = moduleCandidates,
+                trustedFingerprints = trustedFps,
+                runtimeTested = false
+            )
+
+            entriesByPkg[pkg] = LibraryAppEntry(
+                packageName = pkg,
+                displayName = label,
+                icon = icon,
+                versionName = vName,
+                versionCode = vCode,
+                abis = abis,
+                splitCount = inspection?.splits?.size ?: apks.size,
+                isInstalled = false,
+                isImportedOffline = false,
+                isGame = false,
+                isBuiltInSandbox = isSandbox,
+                isPatchedByAsaForge = false,
+                hasCleanBaseline = baselineDir != null,
+                hasReadyPatchedOutput = signedDir != null,
+                sourceFormat = if (apks.size > 1) "MULTI_SPLIT" else "APK",
+                lastUpdatedMs = lastMod,
                 inspection = inspection,
                 evaluation = eval,
                 matchSummary = matchSummary

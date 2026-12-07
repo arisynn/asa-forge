@@ -7,8 +7,15 @@ package com.asaforge.launcher
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import com.asaforge.core.split.OfflineLibraryStore
+import com.asaforge.guard.policy.TargetRegistryStore
+import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.launcher.security.KeystorePassphraseVault
 import com.asaforge.launcher.ui.AsaThemePalette
+import com.asaforge.module.registry.ModuleRegistryStore
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,7 +69,7 @@ class MainActivityRobolectricTest {
         assertTrue("Expected Modules nav tab", initialText.contains("Modules"))
         assertTrue("Expected History nav tab", initialText.contains("History"))
         assertTrue("Expected Settings nav tab", initialText.contains("Settings"))
-        assertTrue("Expected v2.0.1 version label", initialText.contains("v2.0.1"))
+        assertTrue("Expected v2.0.2 version label", initialText.contains("v2.0.2"))
         assertFalse("Built-in sandboxes must be hidden by default when Developer Mode is OFF", initialText.contains("Asa Sandbox Basic"))
 
         // Verify status banner appears and auto-dismisses after its timer expires
@@ -111,6 +118,95 @@ class MainActivityRobolectricTest {
 
         val settingsText = collectAllText(root)
         assertTrue("Expected automatic light theme indicator", settingsText.contains("Otomatis (Terang)"))
+
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "night")
+    fun backNavigationReturnsFromTabsToLibraryRoot() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+            .create()
+            .start()
+            .resume()
+            .visible()
+        val activity = controller.get()
+        Shadows.shadowOf(activity.mainLooper).idle()
+
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)
+        assertFalse("At Library root, system back should allow exiting app", activity.canNavigateBackInApp())
+
+        // Go to Settings tab
+        (findViewWithText(root, "Settings")!!.parent as View).performClick()
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertTrue("On Settings tab, back must be intercepted to return to Library", activity.canNavigateBackInApp())
+        assertTrue(activity.handleInAppBackNavigation())
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertTrue("Expected return to APPLICATION LIBRARY", collectAllText(root).contains("APPLICATION LIBRARY"))
+        assertFalse("Back at Library root, back interception must release", activity.canNavigateBackInApp())
+
+        // Go to Modules tab -> back returns to Library
+        (findViewWithText(root, "Modules")!!.parent as View).performClick()
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertTrue(activity.canNavigateBackInApp())
+        assertTrue(activity.handleInAppBackNavigation())
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertTrue(collectAllText(root).contains("APPLICATION LIBRARY"))
+
+        // Go to History tab -> back returns to Library
+        (findViewWithText(root, "History")!!.parent as View).performClick()
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertTrue(activity.canNavigateBackInApp())
+        assertTrue(activity.handleInAppBackNavigation())
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertFalse(activity.canNavigateBackInApp())
+
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "night")
+    fun uninstalledTargetWithReadyPatchedOutputRemainsInLibrary() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java)
+            .create()
+            .start()
+            .resume()
+            .visible()
+        val activity = controller.get()
+        Shadows.shadowOf(activity.mainLooper).idle()
+
+        val pkg = "org.example.uninstalled_staged"
+        val signedDir = File(activity.filesDir, "patched_outputs/$pkg/signed").apply { mkdirs() }
+        val dummyApk = File(signedDir, "base.apk")
+        ZipOutputStream(dummyApk.outputStream()).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write(ByteArray(16))
+            zos.closeEntry()
+        }
+
+        val trustStore = PublisherTrustStore(File(activity.filesDir, "trust_test/pins.txt"))
+        val targetRegistry = TargetRegistryStore(File(activity.filesDir, "targets_test"), includeBuiltins = false)
+        val moduleRegistry = ModuleRegistryStore(File(activity.filesDir, "registry_test"), trustStore)
+        val offlineLibrary = OfflineLibraryStore(File(activity.filesDir, "offline_test"))
+        val baselineRoot = File(activity.filesDir, "baselines_test").apply { mkdirs() }
+
+        val entries = LibraryAppScanner.scanLibrary(
+            context = activity,
+            targetRegistry = targetRegistry,
+            moduleRegistry = moduleRegistry,
+            trustStore = trustStore,
+            offlineLibrary = offlineLibrary,
+            baselineVaultRoot = baselineRoot,
+            localTargetSignerSha = "",
+            includeSandboxes = false,
+            deepInspectPackage = pkg,
+            patchedOutputsRoot = File(activity.filesDir, "patched_outputs")
+        )
+
+        val staged = entries.firstOrNull { it.packageName == pkg }
+        assertNotNull("Uninstalled target with ready patched output must remain in Library", staged)
+        assertFalse(staged!!.isInstalled)
+        assertTrue(staged.hasReadyPatchedOutput)
 
         controller.pause().stop().destroy()
     }
