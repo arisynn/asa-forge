@@ -76,7 +76,7 @@ object SignedTargetPack {
     ): VerifiedTargetPack {
         val archiveSha = Sha256Util.hex(packBytes)
         val entries = SafeZipGuard.readValidatedEntries(
-            inputStream = ByteArrayInputStream(packBytes),
+            input = ByteArrayInputStream(packBytes),
             maxEntries = 8,
             maxTotalUncompressedBytes = MAX_PACK_BYTES
         )
