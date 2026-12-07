@@ -251,9 +251,9 @@ class AfmodFormatAndRegistryTest {
 
     @Test
     fun removeEntriesSupportsSafeAssetPathsAndRejectsProtectedOrCodePaths() {
-        val kp = PublisherTrustStore.generateEd25519KeyPair()
+        val kp = AfmodSignatureVerifier.generateEd25519KeyPair()
         val pubDer = kp.public.encoded
-        val fp = PublisherTrustStore.fingerprintOfPublicKeyDer(pubDer)
+        val fp = Sha256Util.colonHex(Sha256Util.digestBytes(pubDer))
 
         // 1. Valid asset/raw removals build, sign, and verify cleanly
         val validRemovals = listOf("assets/banners/promo.png", "res/raw/intro_video.mp4")
