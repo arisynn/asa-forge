@@ -238,6 +238,7 @@ object DexQuickInspector {
 
         val readability = when {
             totalOwned == 0 -> "Tidak ada class DEX khusus package aplikasi (kemungkinan native/engine)"
+            totalOwned < 15 -> "Permukaan JVM minimal ($totalOwned class; ${totalReadable * 100 / totalOwned}% readable — logika utama kemungkinan di binary native/engine)"
             totalReadable * 100 / totalOwned >= 80 -> "Readable / Unobfuscated (${totalReadable * 100 / totalOwned}%)"
             totalReadable * 100 / totalOwned >= 35 -> "Sebagian Ter-obfuscate (${totalReadable * 100 / totalOwned}% readable)"
             else -> "Ter-obfuscate R8/ProGuard (${totalReadable * 100 / totalOwned}% readable)"

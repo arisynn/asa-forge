@@ -2,7 +2,7 @@
   <img src="assets/branding/asa_forge_readme_banner.svg" alt="Asa Forge — Beyond the original." width="100%" />
 </p>
 
-# Asa Forge (`v2.0.0`)
+# Asa Forge (`v2.0.1`)
 
 > **Beyond the original.**  
 > Modular Android 16 ARM64 (`.afmod` / `.aftarget`) application platform — non-root, local-first, zero launcher rebuild.

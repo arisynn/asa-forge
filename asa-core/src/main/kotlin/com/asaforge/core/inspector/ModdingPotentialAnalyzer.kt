@@ -58,9 +58,23 @@ object ModdingPotentialAnalyzer {
         "com.google.firebase.firestore", "com.google.firebase.database", "com.google.firebase.auth",
         "com.google.android.gms.games", "com.photon", "org.java_websocket"
     )
+    private val DIRECT_AUTH_SYNC_PACKAGE_PREFIXES = listOf(
+        "com.google.firebase.auth", "com.google.firebase.firestore", "com.google.firebase.database",
+        "com.google.android.gms.games", "com.google.android.gms.auth", "com.photon", "io.grpc", "org.java_websocket"
+    )
     private val BILLING_PACKAGE_PREFIXES = listOf(
         "com.android.billingclient", "com.google.android.gms.ads", "com.applovin",
         "com.ironsource", "com.unity3d.ads", "com.unity3d.services.purchasing", "com.revenuecat"
+    )
+    private val EXCLUDED_ACTIVITY_PREFIXES = listOf(
+        "com.android.billingclient.", "com.applovin.", "com.ironsource.", "com.unity3d.ads.",
+        "com.unity3d.services.", "com.google.android.gms.ads.", "com.google.android.gms.auth.",
+        "com.google.android.gms.common.", "com.facebook.", "com.pairip.", "com.vungle.",
+        "com.mbridge.", "com.bytedance.sdk.openadsdk.", "com.chartboost.", "com.inmobi.",
+        "com.tapjoy.", "com.adcolony.", "io.bidmachine.", "com.fyber.", "com.pangle."
+    )
+    private val MAP_OR_SCENE_ASSET_HINTS = listOf(
+        ".nav.json", "navmaps/", "navmap/", "tilemap", "worldmap"
     )
     private val INTEGRITY_PACKAGE_PREFIXES = listOf(
         "com.google.android.play.core.integrity", "com.google.android.gms.safetynet",
@@ -110,7 +124,7 @@ object ModdingPotentialAnalyzer {
             category = ModdingCategory.LEVEL_EXP_STATS,
             classTokens = setOf("hero", "player", "character", "stats", "stat", "attribute", "attributes", "skill", "skills", "talent", "talents", "progression", "leveling"),
             memberTokens = setOf("exp", "experience", "earnexp", "lvl", "level", "levelup", "strength", "str", "dexterity", "agility", "intelligence", "attack", "defense", "stat", "stats", "skillpoints", "upgrade"),
-            assetTokens = setOf("hero", "player", "character", "stats", "level", "skill", "talent"),
+            assetTokens = setOf("stats", "leveling", "progression", "skilltree", "talent", "attributes"),
             baseDifficulty = DifficultyLevel.LOW,
             baseCrashRisk = RiskLevel.LOW,
             requiresRenderThreadHint = true
@@ -194,7 +208,13 @@ object ModdingPotentialAnalyzer {
             allAppClasses = allAppClasses
         )
 
-        val hasServerAuthSystem = excludedSystems.any { it.category == ExcludedSystemCategory.AUTHENTICATION_SERVER }
+        val hasDirectAuthOrSyncEvidence = allPackagesLower.any { pkg ->
+            DIRECT_AUTH_SYNC_PACKAGE_PREFIXES.any { pref -> pkg.startsWith(pref) }
+        } || allAppClasses.any { cls ->
+            tokenize(cls.className).any {
+                it in setOf("auth", "oauth", "login", "signin", "signup", "multiplayer", "pvp", "matchmaking", "cloudsave", "sync")
+            }
+        }
         val hasIntegritySystem = excludedSystems.any { it.category == ExcludedSystemCategory.INTEGRITY_DRM }
 
         // Filter out ANY app class that touches billing/monetization/auth/integrity so it NEVER leaks into local candidates
@@ -206,8 +226,9 @@ object ModdingPotentialAnalyzer {
             }
 
         // Determine engine & DEX readability characteristics (generic)
-        val readableRatio = if (moddingSurface != null && moddingSurface.appOwnedClassCount > 0) {
-            (moddingSurface.readableClassCount * 100) / moddingSurface.appOwnedClassCount
+        val appOwnedCount = moddingSurface?.appOwnedClassCount ?: 0
+        val readableRatio = if (moddingSurface != null && appOwnedCount > 0) {
+            (moddingSurface.readableClassCount * 100) / appOwnedCount
         } else {
             0
         }
@@ -217,8 +238,8 @@ object ModdingPotentialAnalyzer {
                 it.contains("Flutter", ignoreCase = true) ||
                 it.contains("Godot", ignoreCase = true)
         }
-        val isJvmReadable = readableRatio >= 70 && !isNativeClosedEngine
-        val isPartiallyObfuscated = readableRatio in 35..69 && !isNativeClosedEngine
+        val isJvmReadable = appOwnedCount >= 15 && readableRatio >= 70 && !isNativeClosedEngine
+        val isPartiallyObfuscated = appOwnedCount >= 15 && readableRatio in 35..69 && !isNativeClosedEngine
 
         val candidates = mutableListOf<ModdingCandidate>()
         for (rule in CATEGORY_RULES) {
@@ -262,7 +283,13 @@ object ModdingPotentialAnalyzer {
             }
 
             if (rule.assetTokens.isNotEmpty()) {
+                val isStatOrGameplayCategory = rule.category != ModdingCategory.LOCAL_GAMEPLAY_CONFIG &&
+                    rule.category != ModdingCategory.UI_THEME_ACCESSIBILITY
                 for (asset in allCandidateAssets) {
+                    val lowerPath = asset.lowercase(Locale.US)
+                    if (isStatOrGameplayCategory && MAP_OR_SCENE_ASSET_HINTS.any { lowerPath.contains(it) }) {
+                        continue
+                    }
                     val toks = tokenize(asset)
                     if (toks.any { it in rule.assetTokens }) {
                         matchedAssetHits++
@@ -273,10 +300,21 @@ object ModdingPotentialAnalyzer {
                 }
             }
 
-            // Special fallback for UI/Theme on standard Android Activities when no specific UI class matched
+            // Fallback for UI/Accessibility: strictly filter out billing, ad, auth, and protection Activities!
             if (rule.category == ModdingCategory.UI_THEME_ACCESSIBILITY && evidence.isEmpty() && manifest.activities.isNotEmpty()) {
-                val sampleActs = manifest.activities.take(3)
-                for (act in sampleActs) {
+                val nsPrefix = DexQuickInspector.resolveAppNamespacePrefix(manifest.packageName)
+                val cleanActivities = manifest.activities
+                    .filterNot { isExcludedActivity(it) }
+                    .sortedWith(
+                        compareByDescending<String> { act ->
+                            when {
+                                nsPrefix.isNotEmpty() && act.startsWith(nsPrefix) -> 3
+                                act.contains("UnityPlayer", ignoreCase = true) || act.contains("MainActivity", ignoreCase = true) -> 2
+                                else -> 1
+                            }
+                        }.thenBy { it }
+                    )
+                for (act in cleanActivities.take(3)) {
                     evidence += "manifest activity: $act"
                 }
             }
@@ -290,7 +328,7 @@ object ModdingPotentialAnalyzer {
                 category = rule.category,
                 hasInternet = hasInternet,
                 networkStackDetected = networkStackDetected,
-                hasServerAuthSystem = hasServerAuthSystem
+                hasDirectAuthOrSyncEvidence = hasDirectAuthOrSyncEvidence
             )
             val feasibility = computeFeasibility(
                 isJvmReadable = isJvmReadable,
@@ -303,7 +341,8 @@ object ModdingPotentialAnalyzer {
                 rule = rule,
                 detectedEngines = detectedEngines,
                 locality = locality,
-                hasIntegritySystem = hasIntegritySystem
+                hasIntegritySystem = hasIntegritySystem,
+                assetOnlyHit = (matchedClassHits == 0 && matchedAssetHits > 0)
             )
 
             candidates += ModdingCandidate(
@@ -398,6 +437,16 @@ object ModdingPotentialAnalyzer {
         return out
     }
 
+    private fun isExcludedActivity(activityName: String): Boolean {
+        val lower = activityName.lowercase(Locale.US)
+        if (EXCLUDED_ACTIVITY_PREFIXES.any { lower.startsWith(it) }) return true
+        val toks = tokenize(activityName)
+        return toks.any {
+            it in BILLING_MONETIZATION_TOKENS || it in INTEGRITY_DRM_TOKENS ||
+                it in setOf("adactivity", "adview", "ads", "billing", "purchase", "auth", "oauth", "login", "signin", "pairip")
+        }
+    }
+
     private fun isExcludedClass(cls: AppClassSurface): Boolean {
         val classToks = tokenize(cls.className)
         return classToks.any {
@@ -448,7 +497,7 @@ object ModdingPotentialAnalyzer {
         category: ModdingCategory,
         hasInternet: Boolean,
         networkStackDetected: Boolean,
-        hasServerAuthSystem: Boolean
+        hasDirectAuthOrSyncEvidence: Boolean
     ): LocalityStatus {
         val inherentlyClientSide = category in setOf(
             ModdingCategory.CAMERA_RENDERING_FPS_GRAPHICS,
@@ -457,7 +506,7 @@ object ModdingPotentialAnalyzer {
         )
         if (!hasInternet && !networkStackDetected) return LocalityStatus.LIKELY_LOCAL
         if (inherentlyClientSide) return LocalityStatus.LIKELY_LOCAL
-        if (hasServerAuthSystem && networkStackDetected) {
+        if (hasDirectAuthOrSyncEvidence) {
             return if (category in setOf(
                     ModdingCategory.NON_PREMIUM_CURRENCY,
                     ModdingCategory.ITEMS_INVENTORY_CRAFTING,
@@ -497,19 +546,23 @@ object ModdingPotentialAnalyzer {
         rule: CategoryRule,
         detectedEngines: List<String>,
         locality: LocalityStatus,
-        hasIntegritySystem: Boolean
+        hasIntegritySystem: Boolean,
+        assetOnlyHit: Boolean
     ): String {
         val parts = mutableListOf<String>()
         if (rule.requiresRenderThreadHint && detectedEngines.any { it.contains("libGDX", ignoreCase = true) }) {
             parts += "Mutasi state disarankan pada render/game thread."
         }
+        if (assetOnlyHit && rule.category == ModdingCategory.LOCAL_GAMEPLAY_CONFIG) {
+            parts += "Aset AFMOD ditempatkan di namespace modul (assets/asaforge/modules/<id>/), bukan menimpa file bawaan assets/ APK."
+        }
         if (locality == LocalityStatus.SERVER_DEPENDENT) {
-            parts += "Terdeteksi stack jaringan/akun; nilai mungkin divalidasi server."
+            parts += "Terdeteksi bukti statis autentikasi/sync/multiplayer; nilai mungkin divalidasi server."
         } else if (locality == LocalityStatus.UNKNOWN) {
-            parts += "Aplikasi memiliki izin/stack jaringan; status lokal vs server belum terbukti tanpa uji runtime."
+            parts += "Aplikasi memiliki izin/stack jaringan; lokasi penyimpanan atau validasi belum terbukti tanpa uji runtime."
         }
         if (hasIntegritySystem) {
-            parts += "Terdapat indikasi statis proteksi integritas (non-blokir)."
+            parts += "Terdapat indikasi statis proteksi integritas (non-blokir; dampak runtime belum diuji)."
         }
         return parts.joinToString(" ").ifEmpty { "Kandidat berdasarkan bukti statis; perlu verifikasi runtime." }
     }

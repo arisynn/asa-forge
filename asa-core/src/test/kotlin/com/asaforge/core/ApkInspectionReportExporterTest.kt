@@ -89,7 +89,8 @@ class ApkInspectionReportExporterTest {
             assetExtensionCounts = mapOf(".json" to 4, ".png" to 12),
             notableConfigAssets = listOf("assets/balance/items.json")
         )
-        assertTrue(surface.readabilityStatus.contains("Readable"))
+        assertTrue(surface.readabilityStatus.contains("Permukaan JVM minimal"))
+        assertTrue(surface.readabilityStatus.contains("100% readable"))
         val heroCls = surface.notableClasses.firstOrNull { it.className == "com.example.rpg.actors.Hero" }
         assertNotNull(heroCls)
         assertTrue(heroCls!!.fieldNames.contains("healthPoints"))
@@ -267,8 +268,8 @@ class ApkInspectionReportExporterTest {
         )
         val surface = ModdingSurfaceSummary(
             appNamespacePrefix = "com.example",
-            appOwnedClassCount = appClasses.size,
-            readableClassCount = appClasses.size,
+            appOwnedClassCount = 25,
+            readableClassCount = 25,
             obfuscatedClassCount = 0,
             readabilityStatus = "Readable / Unobfuscated (100%)",
             subpackageCounts = emptyList(),
@@ -340,6 +341,89 @@ class ApkInspectionReportExporterTest {
         val txtOut = ApkInspectionReportExporter.format(InspectionExportFormat.TEXT, "Adventure", fullReport)
         assertTrue(txtOut.contains("[3] ANALISIS POTENSI MOD (STATIS • READ-ONLY)"))
         assertTrue(txtOut.contains("Sistem Terpisah (Pembelian, Autentikasi, Monetisasi & Proteksi Integritas):"))
+    }
+
+    @Test
+    fun unityIl2CppWithBillingAdsAndNavMapAvoidsAllFalsePositives() {
+        val manifest = ManifestSummary(
+            packageName = "com.example.il2cppgame",
+            versionName = "1.88.0",
+            versionCode = 674L,
+            minSdk = 32,
+            targetSdk = 36,
+            appComponentFactory = "androidx.core.app.CoreComponentFactory",
+            splitName = null,
+            debuggable = false,
+            applicationClassName = "com.pairip.application.Application",
+            permissions = listOf(
+                "android.permission.INTERNET",
+                "com.android.vending.BILLING",
+                "com.android.vending.CHECK_LICENSE"
+            ),
+            activities = listOf(
+                "com.android.billingclient.api.ProxyBillingActivity",
+                "com.android.billingclient.api.ProxyBillingActivityV2",
+                "com.applovin.adview.AppLovinFullscreenActivity",
+                "com.unity3d.player.UnityPlayerActivity"
+            )
+        )
+        val split = ApkEntrySummary(
+            file = File("base.apk"),
+            fileName = "base.apk",
+            sizeBytes = 200_000_000L,
+            sha256 = "c".repeat(64),
+            isBase = true,
+            splitName = null,
+            dexEntries = listOf("classes.dex"),
+            nativeLibs = listOf("lib/arm64-v8a/libil2cpp.so", "lib/arm64-v8a/libpairipcore.so"),
+            abis = setOf("arm64-v8a"),
+            hasAsaRuntimeConfig = false
+        )
+        val wrapperClasses = listOf(
+            AppClassSurface("com.example.il2cppgame.anrfix.UnityANRFix", "anrfix", listOf("isInitialized"), listOf("initialize"))
+        )
+        val surface = ModdingSurfaceSummary(
+            appNamespacePrefix = "com.example",
+            appOwnedClassCount = 3,
+            readableClassCount = 3,
+            obfuscatedClassCount = 0,
+            readabilityStatus = "Permukaan JVM minimal (3 class; 100% readable — logika utama kemungkinan di binary native/engine)",
+            subpackageCounts = listOf(DexPackageCount("anrfix", 3)),
+            notableClasses = wrapperClasses,
+            assetExtensionCounts = mapOf(".json" to 102),
+            notableConfigAssets = listOf(
+                "assets/NavMaps/HiddenObject_RumahPlayer.nav.json",
+                "assets/NavMaps/BeachFront.nav.json"
+            )
+        )
+
+        val analysis = ModdingPotentialAnalyzer.analyze(
+            manifest = manifest,
+            splits = listOf(split),
+            detectedEngines = listOf("Unity (IL2CPP)"),
+            allDexPackages = listOf("com.example.il2cppgame", "okhttp3", "com.applovin.impl"),
+            allAppClasses = wrapperClasses,
+            moddingSurface = surface,
+            notableConfigAssets = surface.notableConfigAssets,
+            sampleAssets = surface.notableConfigAssets
+        )
+
+        // 1. Map asset with "Player" in filename must NOT trigger LEVEL_EXP_STATS
+        assertFalse(analysis.candidates.any { it.category == ModdingCategory.LEVEL_EXP_STATS })
+
+        // 2. UI fallback must filter out ProxyBillingActivity & AppLovinFullscreenActivity and pick UnityPlayerActivity
+        val uiCand = analysis.candidates.firstOrNull { it.category == ModdingCategory.UI_THEME_ACCESSIBILITY }
+        assertNotNull(uiCand)
+        val uiEvidence = uiCand!!.evidence.joinToString("\n")
+        assertFalse(uiEvidence.contains("ProxyBillingActivity"))
+        assertFalse(uiEvidence.contains("AppLovinFullscreenActivity"))
+        assertTrue(uiEvidence.contains("UnityPlayerActivity"))
+
+        // 3. LOCAL_GAMEPLAY_CONFIG from assets alone must note AFMOD namespace & UNKNOWN locality (not SERVER_DEPENDENT)
+        val cfgCand = analysis.candidates.firstOrNull { it.category == ModdingCategory.LOCAL_GAMEPLAY_CONFIG }
+        assertNotNull(cfgCand)
+        assertEquals(LocalityStatus.UNKNOWN, cfgCand!!.localityStatus)
+        assertTrue(cfgCand.notes.contains("namespace modul"))
     }
 
     private fun buildMinimalElf64(ptLoadAlign: Long): ByteArray {
