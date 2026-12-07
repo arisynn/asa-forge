@@ -13,8 +13,8 @@ import java.util.zip.ZipFile
 /**
  * Hardened streaming extractor for offline Android package bundles:
  * - Single .apk
- * - Google bundletool .apks (root *.apk or splits/*.apk)
- * - Standard .xapk (root/nested *.apk; rejects OBB-dependent archives cleanly rather than producing broken installs)
+ * - Google bundletool .apks (root or splits/ APK entries)
+ * - Standard .xapk (root or nested APK entries; rejects OBB-dependent archives cleanly)
  *
  * Enforces ZipSlip path validation, duplicate filename rejection, entry count cap, and total byte cap.
  */
