@@ -5,6 +5,7 @@
 package com.asaforge.core.packager
 
 import com.asaforge.core.inspector.ApkInspector
+import com.asaforge.core.model.ApkInspectionReport
 import com.asaforge.core.model.MultiModulePatchResult
 import com.asaforge.core.model.SplitSet
 import com.asaforge.core.signing.SigningManager
@@ -15,6 +16,10 @@ import com.asaforge.module.deps.DependencyResolver
 import com.asaforge.module.model.AsaModulePayload
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.zip.ZipFile
 
 /**
@@ -31,6 +36,9 @@ object MultiModulePackager {
 
     private val SIGNATURE_META_REGEX =
         Regex("^META-INF/(MANIFEST\\.MF|.+\\.(SF|RSA|DSA|EC)|stamp-cert-sha256)$", RegexOption.IGNORE_CASE)
+
+    private val UTC_FMT: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).withZone(ZoneOffset.UTC)
 
     fun patchAndSignMultiModule(
         cleanBaselineSplitSet: SplitSet,
@@ -86,7 +94,7 @@ object MultiModulePackager {
             bridgeRuntimeDexBytes = bridgeRuntimeDexBytes,
             bridgeNativeLibsArm64 = bridgeNativeLibsArm64,
             orderedModules = orderedModules,
-            packageName = baseManifest.packageName
+            baselineInspection = baselineInspection
         )
 
         val unsignedSplits = cleanBaselineSplitSet.splitApks.map { split ->
@@ -142,8 +150,9 @@ object MultiModulePackager {
         bridgeRuntimeDexBytes: ByteArray,
         bridgeNativeLibsArm64: Map<String, ByteArray>,
         orderedModules: List<AsaModulePayload>,
-        packageName: String
+        baselineInspection: ApkInspectionReport
     ): BaseRepackMeta {
+        val packageName = baselineInspection.manifest.packageName
         var editResult: AxmlManifestEditor.EditResult? = null
         var maxDexIndex = 1
 
@@ -169,6 +178,7 @@ object MultiModulePackager {
             var nextDexCounter = maxDexIndex + 1
             val bridgeDexName = "classes${nextDexCounter++}.dex"
             val moduleDexById = linkedMapOf<String, String>()
+            val payloadHashes = linkedMapOf<String, String>()
 
             AlignedApkZipWriter(outputUnsignedApk.outputStream().buffered()).use { writer ->
                 val e2 = zip.entries()
@@ -177,7 +187,10 @@ object MultiModulePackager {
                     val name = entry.name
                     if (entry.isDirectory) continue
                     if (SIGNATURE_META_REGEX.matches(name)) continue
-                    if (name == ApkInspector.RUNTIME_CONFIG_ASSET) continue
+                    if (name == ApkInspector.RUNTIME_CONFIG_ASSET ||
+                        name == ApkInspector.PATCH_MANIFEST_ASSET ||
+                        name == ApkInspector.DIAGNOSTICS_CONFIG_ASSET
+                    ) continue
 
                     // Never silently overwrite host native libraries; PrePackagingValidator already blocks collisions
                     if (name in injectedLibPaths) {
@@ -201,8 +214,11 @@ object MultiModulePackager {
 
                 // 1. Inject AsaBridge runtime DEX (uncompressed 4B aligned) & optional native bridge lib (16KB aligned)
                 writer.writeEntry(bridgeDexName, bridgeRuntimeDexBytes, storeUncompressed = true)
+                payloadHashes[bridgeDexName] = Sha256Util.hex(bridgeRuntimeDexBytes)
                 for ((libName, elfBytes) in bridgeNativeLibsArm64.toSortedMap()) {
-                    writer.writeEntry("lib/arm64-v8a/$libName", elfBytes, storeUncompressed = true)
+                    val libPath = "lib/arm64-v8a/$libName"
+                    writer.writeEntry(libPath, elfBytes, storeUncompressed = true)
+                    payloadHashes[libPath] = Sha256Util.hex(elfBytes)
                 }
 
                 // 2. Inject each enabled module's DEX, 16KB native libs, config, Lua scripts, and namespaced assets
@@ -210,29 +226,32 @@ object MultiModulePackager {
                     val dexName = "classes${nextDexCounter++}.dex"
                     moduleDexById[mod.moduleId] = dexName
                     writer.writeEntry(dexName, mod.dexBytes, storeUncompressed = true)
+                    payloadHashes[dexName] = Sha256Util.hex(mod.dexBytes)
 
                     for ((libName, elfBytes) in mod.nativeLibsArm64.toSortedMap()) {
-                        writer.writeEntry("lib/arm64-v8a/$libName", elfBytes, storeUncompressed = true)
+                        val libPath = "lib/arm64-v8a/$libName"
+                        writer.writeEntry(libPath, elfBytes, storeUncompressed = true)
+                        payloadHashes[libPath] = Sha256Util.hex(elfBytes)
                     }
 
                     val cfgJson = mod.defaultConfigJson
                     if (cfgJson != null) {
                         val cfgPath = "assets/asaforge/modules/${mod.moduleId}/defaults.json"
-                        writer.writeEntry(
-                            cfgPath,
-                            cfgJson.toByteArray(StandardCharsets.UTF_8),
-                            storeUncompressed = false
-                        )
+                        val cfgBytes = cfgJson.toByteArray(StandardCharsets.UTF_8)
+                        writer.writeEntry(cfgPath, cfgBytes, storeUncompressed = false)
+                        payloadHashes[cfgPath] = Sha256Util.hex(cfgBytes)
                     }
 
                     for ((relLua, scriptBytes) in mod.luaScripts.toSortedMap()) {
                         val luaPath = "assets/asaforge/modules/${mod.moduleId}/lua/$relLua"
                         writer.writeEntry(luaPath, scriptBytes, storeUncompressed = false)
+                        payloadHashes[luaPath] = Sha256Util.hex(scriptBytes)
                     }
 
                     for ((relAsset, assetBytes) in mod.moduleAssets.toSortedMap()) {
                         val assetPath = "assets/asaforge/modules/${mod.moduleId}/assets/$relAsset"
                         writer.writeEntry(assetPath, assetBytes, storeUncompressed = false)
+                        payloadHashes[assetPath] = Sha256Util.hex(assetBytes)
                     }
                 }
 
@@ -247,9 +266,35 @@ object MultiModulePackager {
                     orderedModules = orderedModules,
                     moduleDexById = moduleDexById
                 )
+                val runtimeConfigBytes = runtimeConfigJson.toByteArray(StandardCharsets.UTF_8)
                 writer.writeEntry(
                     ApkInspector.RUNTIME_CONFIG_ASSET,
-                    runtimeConfigJson.toByteArray(StandardCharsets.UTF_8),
+                    runtimeConfigBytes,
+                    storeUncompressed = false
+                )
+                payloadHashes[ApkInspector.RUNTIME_CONFIG_ASSET] = Sha256Util.hex(runtimeConfigBytes)
+
+                // 4. Inject assets/asaforge/diagnostics-config.json (offline diagnostics & launcher config)
+                val diagnosticsConfigBytes = buildDiagnosticsConfigJson(
+                    packageName = packageName
+                ).toByteArray(StandardCharsets.UTF_8)
+                writer.writeEntry(
+                    ApkInspector.DIAGNOSTICS_CONFIG_ASSET,
+                    diagnosticsConfigBytes,
+                    storeUncompressed = false
+                )
+                payloadHashes[ApkInspector.DIAGNOSTICS_CONFIG_ASSET] = Sha256Util.hex(diagnosticsConfigBytes)
+
+                // 5. Inject canonical assets/asaforge/patch-manifest.json (Android config, validation, signatures & SHA-256 hashes)
+                val patchManifestBytes = buildPatchManifestJson(
+                    baselineInspection = baselineInspection,
+                    previousFactory = prevFactory,
+                    orderedModules = orderedModules,
+                    payloadHashes = payloadHashes
+                ).toByteArray(StandardCharsets.UTF_8)
+                writer.writeEntry(
+                    ApkInspector.PATCH_MANIFEST_ASSET,
+                    patchManifestBytes,
                     storeUncompressed = false
                 )
             }
@@ -276,6 +321,87 @@ object MultiModulePackager {
                 }
             }
         }
+    }
+
+    private fun buildDiagnosticsConfigJson(packageName: String): String {
+        fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+        return """{
+  "schemaVersion": 1,
+  "launcherPackage": "com.asaforge.launcher",
+  "targetPackage": "${esc(packageName)}",
+  "diagnosticsEnabled": true,
+  "verifyPayloadHashesOnBoot": true,
+  "healthyBootDelayMs": 3000,
+  "safeModeCrashThreshold": 2,
+  "offlineOnly": true
+}
+"""
+    }
+
+    private fun buildPatchManifestJson(
+        baselineInspection: ApkInspectionReport,
+        previousFactory: String,
+        orderedModules: List<AsaModulePayload>,
+        payloadHashes: Map<String, String>
+    ): String {
+        fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+        val m = baselineInspection.manifest
+        val s = baselineInspection.signing
+        val abisJson = baselineInspection.allAbis.sorted().joinToString(",") { "\"${esc(it)}\"" }
+        val modSigsJson = orderedModules.joinToString(",\n") { mod ->
+            """      {
+        "moduleId": "${esc(mod.moduleId)}",
+        "version": "${esc(mod.version)}",
+        "versionCode": ${mod.versionCode},
+        "publisherKeySha256": "${esc(mod.publisherKeySha256)}",
+        "publisherTrustLevel": "${esc(mod.publisherTrustLevel)}"
+      }"""
+        }
+        val hashesJson = payloadHashes.entries.joinToString(",\n") { (path, sha) ->
+            """    "${esc(path)}": "${esc(sha)}""""
+        }
+        return """{
+  "schemaVersion": 1,
+  "patchedAtUtc": "${UTC_FMT.format(Instant.now())}",
+  "androidConfig": {
+    "packageName": "${esc(m.packageName)}",
+    "versionName": "${esc(m.versionName)}",
+    "versionCode": ${m.versionCode},
+    "minSdk": ${m.minSdk ?: -1},
+    "targetSdk": ${m.targetSdk ?: -1},
+    "abis": [$abisJson],
+    "splitCount": ${baselineInspection.splits.size},
+    "extractNativeLibs": ${m.extractNativeLibs?.toString() ?: "null"},
+    "previousFactory": "${esc(previousFactory)}",
+    "patchedFactory": "${esc(ASA_BRIDGE_FACTORY_CLASS)}"
+  },
+  "patchValidation": {
+    "elf16KbVerified": true,
+    "dexAligned4B": true,
+    "manifestFactoryDelegated": true,
+    "hostCollisionChecked": true,
+    "moduleCount": ${orderedModules.size}
+  },
+  "signatureVerification": {
+    "baseline": {
+      "verified": ${s.verified},
+      "v1Scheme": ${s.v1Scheme},
+      "v2Scheme": ${s.v2Scheme},
+      "v3Scheme": ${s.v3Scheme},
+      "signerSubjectDn": "${esc(s.signerSubjectDn ?: "")}",
+      "signerIssuerDn": "${esc(s.signerIssuerDn ?: "")}",
+      "certSerialHex": "${esc(s.certSerialHex ?: "")}",
+      "signerCertSha256": "${esc(s.signerCertSha256 ?: "")}"
+    },
+    "modules": [
+$modSigsJson
+    ]
+  },
+  "payloadSha256": {
+$hashesJson
+  }
+}
+"""
     }
 
     private fun buildRuntimeConfigJson(

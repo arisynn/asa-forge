@@ -208,11 +208,23 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("## 6. Tanda Tangan APK")
+        appendLine("## 6. Sertifikat & Verifikasi Tanda Tangan Digital")
         appendLine()
         appendLine("- **Terverifikasi:** `${s.verified}`")
         appendLine("- **Skema:** v1=`${s.v1Scheme}`, v2=`${s.v2Scheme}`, v3=`${s.v3Scheme}`")
-        appendLine("- **Signer DN:** `${s.signerSubjectDn ?: "n/a"}`")
+        appendLine("- **Subject DN:** `${s.signerSubjectDn ?: "n/a"}`")
+        if (!s.signerIssuerDn.isNullOrBlank()) {
+            appendLine("- **Issuer DN:** `${s.signerIssuerDn}`")
+        }
+        if (!s.certSerialHex.isNullOrBlank()) {
+            appendLine("- **Serial Number (Hex):** `${s.certSerialHex}`")
+        }
+        if (!s.certNotBeforeUtc.isNullOrBlank() || !s.certNotAfterUtc.isNullOrBlank()) {
+            appendLine("- **Masa Berlaku:** `${s.certNotBeforeUtc ?: "?"}` s/d `${s.certNotAfterUtc ?: "?"}`")
+        }
+        if (!s.publicKeyAlgorithm.isNullOrBlank() || !s.signatureAlgorithm.isNullOrBlank()) {
+            appendLine("- **Algoritma Kunci / Tanda Tangan:** `${s.publicKeyAlgorithm ?: "?"}` / `${s.signatureAlgorithm ?: "?"}`")
+        }
         appendLine("- **Signer SHA-256:** `${s.signerCertSha256 ?: "n/a"}`")
         if (s.errors.isNotEmpty()) {
             appendLine("- **Error Verifikasi:** ${s.errors.joinToString("; ")}")
@@ -316,6 +328,31 @@ object ApkInspectionReportExporter {
             appendLine("- **Modul `.afmod` di Library Lokal:**")
             for (line in matchedModuleSummaries) {
                 appendLine("  - $line")
+            }
+        }
+        report.patchManifest?.let { pm ->
+            appendLine()
+            appendLine("### Patch Manifest, Verifikasi Tanda Tangan & Integritas Hash")
+            appendLine()
+            appendLine("- **Patch Manifest Schema:** `v${pm.schemaVersion}` (dibuat `${pm.patchedAtUtc}`)")
+            appendLine("- **Validasi Packager:** 16 KB ELF=`${pm.elf16KbVerified}`, DEX 4B Aligned=`${pm.dexAligned4B}`, Host Collision Check=`${pm.hostCollisionChecked}`")
+            appendLine("- **Konfigurasi Diagnostik:** `${pm.hasDiagnosticsConfig}`")
+            appendLine("- **Verifikasi Tanda Tangan Baseline:** `${pm.baselineSignatureVerified}` (`${pm.baselineSignerSha256 ?: "n/a"}`)")
+            if (pm.moduleSignatures.isNotEmpty()) {
+                appendLine("- **Verifikasi Ed25519 Modul:**")
+                for (ms in pm.moduleSignatures) {
+                    appendLine("  - `${ms.moduleId}` v${ms.version} (vc${ms.versionCode}) — `${ms.publisherTrustLevel}` (`${ms.publisherKeySha256.take(23)}...`)")
+                }
+            }
+            report.payloadHashVerification?.let { hv ->
+                val statusStr = if (hv.allMatched) "INTEGRITY_OK" else "INTEGRITY_MISMATCH"
+                appendLine("- **Pemeriksaan Integritas Hash (SHA-256):** `$statusStr` (${hv.matchedCount}/${hv.totalChecked} file cocok)")
+                if (hv.missingEntries.isNotEmpty()) {
+                    appendLine("  - Hilang: ${hv.missingEntries.joinToString(", ") { "`$it`" }}")
+                }
+                if (hv.mismatchedEntries.isNotEmpty()) {
+                    appendLine("  - Tidak Cocok: ${hv.mismatchedEntries.joinToString(", ") { "`$it`" }}")
+                }
             }
         }
     }
@@ -450,9 +487,21 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("[6] TANDA TANGAN APK")
+        appendLine("[6] SERTIFIKAT & VERIFIKASI TANDA TANGAN DIGITAL")
         appendLine("  Terverifikasi       : ${s.verified} (v1=${s.v1Scheme}, v2=${s.v2Scheme}, v3=${s.v3Scheme})")
-        appendLine("  Signer DN           : ${s.signerSubjectDn ?: "n/a"}")
+        appendLine("  Subject DN          : ${s.signerSubjectDn ?: "n/a"}")
+        if (!s.signerIssuerDn.isNullOrBlank()) {
+            appendLine("  Issuer DN           : ${s.signerIssuerDn}")
+        }
+        if (!s.certSerialHex.isNullOrBlank()) {
+            appendLine("  Serial (Hex)        : ${s.certSerialHex}")
+        }
+        if (!s.certNotBeforeUtc.isNullOrBlank() || !s.certNotAfterUtc.isNullOrBlank()) {
+            appendLine("  Masa Berlaku        : ${s.certNotBeforeUtc ?: "?"} s/d ${s.certNotAfterUtc ?: "?"}")
+        }
+        if (!s.publicKeyAlgorithm.isNullOrBlank() || !s.signatureAlgorithm.isNullOrBlank()) {
+            appendLine("  Algoritma           : ${s.publicKeyAlgorithm ?: "?"} / ${s.signatureAlgorithm ?: "?"}")
+        }
         appendLine("  Signer SHA-256      : ${s.signerCertSha256 ?: "n/a"}")
         if (s.errors.isNotEmpty()) {
             appendLine("  Error               : ${s.errors.joinToString("; ")}")
@@ -531,6 +580,25 @@ object ApkInspectionReportExporter {
             appendLine("  Modul di Library:")
             for (line in matchedModuleSummaries) {
                 appendLine("    - $line")
+            }
+        }
+        report.patchManifest?.let { pm ->
+            appendLine("  Patch Manifest      : schema v${pm.schemaVersion} (${pm.patchedAtUtc})")
+            appendLine("  Validasi Packager   : 16KB=${pm.elf16KbVerified}, DEX4B=${pm.dexAligned4B}, CollisionCheck=${pm.hostCollisionChecked}")
+            appendLine("  Konfig Diagnostik   : ${pm.hasDiagnosticsConfig}")
+            appendLine("  Tanda Tangan Base   : verified=${pm.baselineSignatureVerified} (${pm.baselineSignerSha256 ?: "n/a"})")
+            for (ms in pm.moduleSignatures) {
+                appendLine("  Tanda Tangan Modul  : ${ms.moduleId} v${ms.version} (vc${ms.versionCode}) [${ms.publisherTrustLevel}]")
+            }
+            report.payloadHashVerification?.let { hv ->
+                val statusStr = if (hv.allMatched) "INTEGRITY_OK" else "INTEGRITY_MISMATCH"
+                appendLine("  Integritas Hash     : $statusStr (${hv.matchedCount}/${hv.totalChecked} cocok)")
+                if (hv.missingEntries.isNotEmpty()) {
+                    appendLine("    Hilang            : ${hv.missingEntries.joinToString(", ")}")
+                }
+                if (hv.mismatchedEntries.isNotEmpty()) {
+                    appendLine("    Tidak Cocok       : ${hv.mismatchedEntries.joinToString(", ")}")
+                }
             }
         }
     }

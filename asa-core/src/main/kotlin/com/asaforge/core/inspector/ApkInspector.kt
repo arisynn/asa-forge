@@ -8,13 +8,18 @@ import com.android.apksig.ApkVerifier
 import com.asaforge.core.model.ApkEntrySummary
 import com.asaforge.core.model.ApkInspectionReport
 import com.asaforge.core.model.ManifestSummary
+import com.asaforge.core.model.ModuleSignatureRecord
 import com.asaforge.core.model.NativeLibInfo
+import com.asaforge.core.model.PatchManifestSummary
+import com.asaforge.core.model.PayloadHashVerificationResult
 import com.asaforge.core.model.SigningInfoSummary
 import com.asaforge.core.model.SplitSet
 import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.security.StrictJsonParser
 import java.io.File
 import java.security.MessageDigest
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -25,7 +30,12 @@ import java.util.zip.ZipFile
  */
 object ApkInspector {
     const val RUNTIME_CONFIG_ASSET = "assets/asaforge/runtime-config.json"
+    const val PATCH_MANIFEST_ASSET = "assets/asaforge/patch-manifest.json"
+    const val DIAGNOSTICS_CONFIG_ASSET = "assets/asaforge/diagnostics-config.json"
     const val LEGACY_MODULE_MANIFEST_ASSET = "assets/patcher/module-manifest.json"
+
+    private val CERT_UTC_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US).withZone(ZoneOffset.UTC)
 
     private val CONFIG_AND_SCRIPT_EXTENSIONS = setOf(
         "json", "xml", "lua", "txt", "cfg", "ini", "yaml", "yml", "properties", "csv", "js", "toml", "sql", "db"
@@ -56,6 +66,12 @@ object ApkInspector {
         val hasRuntimeConfig = summaries.any { it.hasAsaRuntimeConfig }
         val deployedVersions = readDeployedModuleVersions(splitSet.baseApk)
         val deployedIds = deployedVersions.keys.toList()
+        val patchManifest = readPatchManifest(splitSet.baseApk)
+        val payloadHashVerification = if (patchManifest != null) {
+            verifyPatchedPayloadHashes(splitSet.baseApk)
+        } else {
+            null
+        }
         val topPackages = DexQuickInspector.mergeTopPackages(dexResults.map { it.packageCounts }, limit = 15)
         val engines = detectGenericEngines(summaries, topPackages.map { it.packagePrefix })
         val moddingSurface = DexQuickInspector.buildModdingSurface(
@@ -91,7 +107,9 @@ object ApkInspector {
             dexSummaries = dexResults.map { it.summary },
             topDexPackages = topPackages,
             moddingSurface = moddingSurface,
-            moddingPotential = moddingPotential
+            moddingPotential = moddingPotential,
+            patchManifest = patchManifest,
+            payloadHashVerification = payloadHashVerification
         )
     }
 
@@ -121,6 +139,102 @@ object ApkInspector {
                 map
             }
         }.getOrDefault(emptyMap())
+    }
+
+    fun readPatchManifest(baseApk: File): PatchManifestSummary? {
+        return runCatching {
+            ZipFile(baseApk).use { zip ->
+                val entry = zip.getEntry(PATCH_MANIFEST_ASSET) ?: return@use null
+                val raw = zip.getInputStream(entry).use { it.readBytes() }
+                val root = StrictJsonParser.parseObject(raw)
+                @Suppress("UNCHECKED_CAST")
+                val androidCfg = root["androidConfig"] as? Map<String, Any?> ?: emptyMap()
+                @Suppress("UNCHECKED_CAST")
+                val validation = root["patchValidation"] as? Map<String, Any?> ?: emptyMap()
+                @Suppress("UNCHECKED_CAST")
+                val sigVer = root["signatureVerification"] as? Map<String, Any?> ?: emptyMap()
+                @Suppress("UNCHECKED_CAST")
+                val baselineSig = sigVer["baseline"] as? Map<String, Any?> ?: emptyMap()
+                @Suppress("UNCHECKED_CAST")
+                val modSigsRaw = sigVer["modules"] as? List<Map<String, Any?>> ?: emptyList()
+                val modSigs = modSigsRaw.mapNotNull { m ->
+                    val id = m["moduleId"] as? String ?: return@mapNotNull null
+                    ModuleSignatureRecord(
+                        moduleId = id,
+                        version = m["version"] as? String ?: "",
+                        versionCode = (m["versionCode"] as? Number)?.toInt() ?: 0,
+                        publisherKeySha256 = m["publisherKeySha256"] as? String ?: "",
+                        publisherTrustLevel = m["publisherTrustLevel"] as? String ?: "UNKNOWN"
+                    )
+                }
+                @Suppress("UNCHECKED_CAST")
+                val hashesRaw = root["payloadSha256"] as? Map<String, Any?> ?: emptyMap()
+                val payloadHashes = linkedMapOf<String, String>()
+                for ((k, v) in hashesRaw) {
+                    if (v is String) payloadHashes[k] = v
+                }
+                PatchManifestSummary(
+                    schemaVersion = (root["schemaVersion"] as? Number)?.toInt() ?: 1,
+                    patchedAtUtc = root["patchedAtUtc"] as? String ?: "",
+                    targetPackage = androidCfg["packageName"] as? String ?: "",
+                    targetVersionName = androidCfg["versionName"] as? String ?: "",
+                    targetVersionCode = (androidCfg["versionCode"] as? Number)?.toLong() ?: 0L,
+                    splitCount = (androidCfg["splitCount"] as? Number)?.toInt() ?: 1,
+                    previousFactory = androidCfg["previousFactory"] as? String ?: "",
+                    patchedFactory = androidCfg["patchedFactory"] as? String ?: "",
+                    elf16KbVerified = validation["elf16KbVerified"] as? Boolean ?: false,
+                    dexAligned4B = validation["dexAligned4B"] as? Boolean ?: false,
+                    hostCollisionChecked = validation["hostCollisionChecked"] as? Boolean ?: false,
+                    baselineSignatureVerified = baselineSig["verified"] as? Boolean ?: false,
+                    baselineSignerSha256 = (baselineSig["signerCertSha256"] as? String)?.ifBlank { null },
+                    moduleSignatures = modSigs,
+                    payloadHashes = payloadHashes,
+                    hasDiagnosticsConfig = zip.getEntry(DIAGNOSTICS_CONFIG_ASSET) != null
+                )
+            }
+        }.getOrNull()
+    }
+
+    fun verifyPatchedPayloadHashes(baseApk: File): PayloadHashVerificationResult {
+        val manifest = readPatchManifest(baseApk)
+            ?: return PayloadHashVerificationResult(hasManifest = false, totalChecked = 0, matchedCount = 0)
+        if (manifest.payloadHashes.isEmpty()) {
+            return PayloadHashVerificationResult(hasManifest = true, totalChecked = 0, matchedCount = 0)
+        }
+        val missing = mutableListOf<String>()
+        val mismatched = mutableListOf<String>()
+        var matched = 0
+        ZipFile(baseApk).use { zip ->
+            for ((entryPath, expectedHex) in manifest.payloadHashes) {
+                val entry = zip.getEntry(entryPath)
+                if (entry == null) {
+                    missing += entryPath
+                    continue
+                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                zip.getInputStream(entry).use { input ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        digest.update(buf, 0, read)
+                    }
+                }
+                val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+                if (actualHex.equals(expectedHex, ignoreCase = true)) {
+                    matched++
+                } else {
+                    mismatched += entryPath
+                }
+            }
+        }
+        return PayloadHashVerificationResult(
+            hasManifest = true,
+            totalChecked = manifest.payloadHashes.size,
+            matchedCount = matched,
+            missingEntries = missing,
+            mismatchedEntries = mismatched
+        )
     }
 
     private fun inspectApkFile(
@@ -248,6 +362,8 @@ object ApkInspector {
                 .verify()
             val cert = result.signerCertificates.firstOrNull()
             val sha256Colon = cert?.encoded?.let { Sha256Util.colonHex(Sha256Util.digestBytes(it)) }
+            val notBeforeUtc = cert?.notBefore?.toInstant()?.let { CERT_UTC_FORMATTER.format(it) }
+            val notAfterUtc = cert?.notAfter?.toInstant()?.let { CERT_UTC_FORMATTER.format(it) }
             SigningInfoSummary(
                 verified = result.isVerified,
                 v1Scheme = result.isVerifiedUsingV1Scheme,
@@ -255,7 +371,13 @@ object ApkInspector {
                 v3Scheme = result.isVerifiedUsingV3Scheme,
                 signerSubjectDn = cert?.subjectX500Principal?.name,
                 signerCertSha256 = sha256Colon,
-                errors = result.allErrors.map { it.toString() }
+                errors = result.allErrors.map { it.toString() },
+                signerIssuerDn = cert?.issuerX500Principal?.name,
+                certSerialHex = cert?.serialNumber?.toString(16)?.uppercase(Locale.US),
+                certNotBeforeUtc = notBeforeUtc,
+                certNotAfterUtc = notAfterUtc,
+                publicKeyAlgorithm = cert?.publicKey?.algorithm,
+                signatureAlgorithm = cert?.sigAlgName
             )
         } catch (e: Exception) {
             SigningInfoSummary(

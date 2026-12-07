@@ -647,6 +647,78 @@ public final class AsaDeclarativeOverlayHost {
         opCard.addView(opBar);
         body.addView(opCard);
 
+        // Koneksi Bridge & Konfigurasi Diagnostik (Offline Local IPC)
+        LinearLayout connCard = makeSecCard(activity, d);
+        TextView connTitle = new TextView(activity);
+        connTitle.setText("Sistem Diagnostik & Koneksi (Offline)");
+        connTitle.setTextSize(11.5f);
+        connTitle.setTypeface(null, Typeface.BOLD);
+        connTitle.setTextColor(LILAC_SOFT);
+        connCard.addView(connTitle);
+
+        TextView connBody = new TextView(activity);
+        String nativeState = AsaRuntimeCoordinator.isNativeBridgeConnected() ? "Terhubung (libasa_bridge_native.so)" : "Tidak dimuat";
+        String facName = AsaRuntimeCoordinator.getDelegateFactoryName();
+        String facLabel = (facName != null && !facName.isEmpty()) ? facName : "(default Android factory)";
+        connBody.setText(
+            "• JVM Bridge: Aktif (" + AsaRuntimeCoordinator.getDelegateResolutionSource() + ")\n" +
+            "• Native Bridge: " + nativeState + "\n" +
+            "• Delegate Factory: " + facLabel + "\n" +
+            "• Lifecycle Events: " + AsaRuntimeCoordinator.getActivityLifecycleEvents() +
+            " • Boot Window: " + AsaRuntimeCoordinator.getHealthyBootDelayMs() + "ms\n" +
+            "• Launcher: " + AsaRuntimeCoordinator.getConfiguredLauncherPackage() + " (Offline Only)"
+        );
+        connBody.setTextSize(10f);
+        connBody.setTextColor(TEXT_PRIMARY);
+        connBody.setPadding(0, dp(d, 4), 0, 0);
+        connCard.addView(connBody);
+        body.addView(connCard);
+
+        // Pemeriksaan Integritas File via SHA-256 Hash
+        LinearLayout integCard = makeSecCard(activity, d);
+        TextView integTitle = new TextView(activity);
+        integTitle.setText("Integritas File & Hash (SHA-256)");
+        integTitle.setTextSize(11.5f);
+        integTitle.setTypeface(null, Typeface.BOLD);
+        integTitle.setTextColor(LILAC_SOFT);
+        integCard.addView(integTitle);
+
+        final TextView integStatus = new TextView(activity);
+        integStatus.setTextSize(10.5f);
+        integStatus.setPadding(0, dp(d, 4), 0, dp(d, 6));
+        com.asaforge.bridge.runtime.PayloadIntegrityVerifier.IntegrityCheckResult initInteg =
+            AsaRuntimeCoordinator.getLastIntegrityResult();
+        if (initInteg == null) {
+            integStatus.setText("Status: Belum diverifikasi");
+            integStatus.setTextColor(TEXT_SECONDARY);
+        } else {
+            integStatus.setText("Status: " + initInteg.status + " — " + initInteg.summary);
+            integStatus.setTextColor(initInteg.isOk() ? EMERALD_OK : ("NO_MANIFEST".equals(initInteg.status) ? AMBER_WARN : ROSE_ERR));
+        }
+        integCard.addView(integStatus);
+
+        TextView reverifyBtn = new TextView(activity);
+        reverifyBtn.setText("Verifikasi Ulang Hash SHA-256");
+        reverifyBtn.setTextSize(10.5f);
+        reverifyBtn.setTypeface(null, Typeface.BOLD);
+        reverifyBtn.setTextColor(TEXT_PRIMARY);
+        reverifyBtn.setGravity(Gravity.CENTER);
+        reverifyBtn.setPadding(dp(d, 10), dp(d, 6), dp(d, 10), dp(d, 6));
+        reverifyBtn.setBackground(pillBg(SURFACE_ELEVATED, VIOLET_PRIMARY, dp(d, 8)));
+        reverifyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                com.asaforge.bridge.runtime.PayloadIntegrityVerifier.IntegrityCheckResult res =
+                    AsaRuntimeCoordinator.verifyPayloadIntegrityNow();
+                integStatus.setText("Status: " + res.status + " — " + res.summary);
+                integStatus.setTextColor(res.isOk() ? EMERALD_OK : ("NO_MANIFEST".equals(res.status) ? AMBER_WARN : ROSE_ERR));
+                statusLine.setTextColor(res.isOk() ? EMERALD_OK : AMBER_WARN);
+                statusLine.setText("Integritas Hash: " + res.status + " (" + res.summary + ")");
+            }
+        });
+        integCard.addView(reverifyBtn);
+        body.addView(integCard);
+
         // Runtime & Safe-Mode Telemetry Card
         LinearLayout diagCard = makeSecCard(activity, d);
         TextView hdr = new TextView(activity);

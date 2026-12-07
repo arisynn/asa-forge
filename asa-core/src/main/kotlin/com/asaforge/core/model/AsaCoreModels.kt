@@ -92,8 +92,52 @@ data class SigningInfoSummary(
     val v3Scheme: Boolean,
     val signerSubjectDn: String?,
     val signerCertSha256: String?,
-    val errors: List<String>
+    val errors: List<String>,
+    val signerIssuerDn: String? = null,
+    val certSerialHex: String? = null,
+    val certNotBeforeUtc: String? = null,
+    val certNotAfterUtc: String? = null,
+    val publicKeyAlgorithm: String? = null,
+    val signatureAlgorithm: String? = null
 )
+
+data class ModuleSignatureRecord(
+    val moduleId: String,
+    val version: String,
+    val versionCode: Int,
+    val publisherKeySha256: String,
+    val publisherTrustLevel: String
+)
+
+data class PatchManifestSummary(
+    val schemaVersion: Int,
+    val patchedAtUtc: String,
+    val targetPackage: String,
+    val targetVersionName: String,
+    val targetVersionCode: Long,
+    val splitCount: Int,
+    val previousFactory: String,
+    val patchedFactory: String,
+    val elf16KbVerified: Boolean,
+    val dexAligned4B: Boolean,
+    val hostCollisionChecked: Boolean,
+    val baselineSignatureVerified: Boolean,
+    val baselineSignerSha256: String?,
+    val moduleSignatures: List<ModuleSignatureRecord>,
+    val payloadHashes: Map<String, String>,
+    val hasDiagnosticsConfig: Boolean = false
+)
+
+data class PayloadHashVerificationResult(
+    val hasManifest: Boolean,
+    val totalChecked: Int,
+    val matchedCount: Int,
+    val missingEntries: List<String> = emptyList(),
+    val mismatchedEntries: List<String> = emptyList()
+) {
+    val allMatched: Boolean
+        get() = hasManifest && totalChecked > 0 && missingEntries.isEmpty() && mismatchedEntries.isEmpty()
+}
 
 enum class ModdingCategory(val label: String) {
     ITEMS_INVENTORY_CRAFTING("Item, Inventory & Crafting"),
@@ -176,7 +220,9 @@ data class ApkInspectionReport(
     val dexSummaries: List<DexFileSummary> = emptyList(),
     val topDexPackages: List<DexPackageCount> = emptyList(),
     val moddingSurface: ModdingSurfaceSummary? = null,
-    val moddingPotential: ModdingPotentialAnalysis? = null
+    val moddingPotential: ModdingPotentialAnalysis? = null,
+    val patchManifest: PatchManifestSummary? = null,
+    val payloadHashVerification: PayloadHashVerificationResult? = null
 )
 
 data class SplitSet(

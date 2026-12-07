@@ -42,7 +42,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class AsaRuntimeCoordinator {
     private static final String TAG = "AsaBridge_Runtime";
     private static final String RUNTIME_CONFIG_PATH = "asaforge/runtime-config.json";
-    private static final long HEALTHY_BOOT_DELAY_MS = 3000L;
+    private static final String DIAGNOSTICS_CONFIG_PATH = "asaforge/diagnostics-config.json";
+    private static final long DEFAULT_HEALTHY_BOOT_DELAY_MS = 3000L;
 
     public static final class ModuleTelemetry {
         public final String moduleId;
@@ -91,6 +92,12 @@ public final class AsaRuntimeCoordinator {
     private static volatile String delegateFactoryName = "";
     private static volatile String rawConfigJson = "";
     private static volatile AsaHostInfo currentHostInfo = null;
+    private static volatile boolean diagnosticsEnabled = true;
+    private static volatile boolean verifyHashesOnBoot = true;
+    private static volatile long healthyBootDelayMs = DEFAULT_HEALTHY_BOOT_DELAY_MS;
+    private static volatile String configuredLauncherPackage = "com.asaforge.launcher";
+    private static volatile int activityLifecycleEvents = 0;
+    private static volatile PayloadIntegrityVerifier.IntegrityCheckResult lastIntegrityResult = null;
     private static final List<ModuleTelemetry> telemetryList = new ArrayList<>();
     private static final List<ActiveBinding> activeBindings = new ArrayList<>();
     private static final ConcurrentHashMap<Long, AsaCommandCallback> pendingCallbacks = new ConcurrentHashMap<>();
@@ -105,6 +112,29 @@ public final class AsaRuntimeCoordinator {
     public static String getRawConfigJson() { return rawConfigJson; }
     public static String getNativeQueueStatsJson() {
         return AsaNativeBridge.isAvailable() ? AsaNativeBridge.nativeGetStatsJson() : "{}";
+    }
+    public static boolean isNativeBridgeConnected() { return AsaNativeBridge.isAvailable(); }
+    public static int getActivityLifecycleEvents() { return activityLifecycleEvents; }
+    public static long getHealthyBootDelayMs() { return healthyBootDelayMs; }
+    public static boolean isDiagnosticsEnabled() { return diagnosticsEnabled; }
+    public static String getConfiguredLauncherPackage() { return configuredLauncherPackage; }
+
+    public static PayloadIntegrityVerifier.IntegrityCheckResult getLastIntegrityResult() {
+        return lastIntegrityResult;
+    }
+
+    public static PayloadIntegrityVerifier.IntegrityCheckResult verifyPayloadIntegrityNow() {
+        PayloadIntegrityVerifier.IntegrityCheckResult res = PayloadIntegrityVerifier.verifyApplication(hostApp);
+        lastIntegrityResult = res;
+        persistDiagnosticsSnapshot();
+        return res;
+    }
+
+    public static String getConnectionHealthSummary() {
+        String jvm = initialized ? "JVM OK" : "JVM Init";
+        String nat = AsaNativeBridge.isAvailable() ? "Native C++17 OK" : "Native N/A";
+        String fac = (delegateFactoryName != null && !delegateFactoryName.isEmpty()) ? "Delegate OK" : "Default Factory";
+        return jvm + " • " + nat + " • " + fac + " • Offline Local IPC";
     }
 
     public static boolean isSafeModeActive() {
@@ -143,13 +173,18 @@ public final class AsaRuntimeCoordinator {
             AsaNativeBridge.isAvailable(),
             getNativeQueueStatsJson(),
             g != null ? g.listQuarantinedModules() : Collections.<String>emptyList(),
-            getTelemetrySnapshot()
+            getTelemetrySnapshot(),
+            lastIntegrityResult,
+            activityLifecycleEvents,
+            verifyHashesOnBoot,
+            healthyBootDelayMs,
+            configuredLauncherPackage
         );
     }
 
     private static void persistDiagnosticsSnapshot() {
         Application app = hostApp;
-        if (app == null) return;
+        if (app == null || !diagnosticsEnabled) return;
         File out = new File(app.getFilesDir(), "asaforge/runtime-diagnostics.json");
         RuntimeDiagnosticsStore.writeSnapshot(out, buildRuntimeDiagnosticsJson());
     }
@@ -191,6 +226,24 @@ public final class AsaRuntimeCoordinator {
             AsaDeclarativeOverlayHost.setHostPreferences(
                 new FileBackedModulePreferences(new File(asaRoot, "prefs/_asa_overlay_host.json"))
             );
+
+            // Read optional diagnostics & launcher configuration (assets/asaforge/diagnostics-config.json)
+            String diagCfgRaw = readAssetText(app, DIAGNOSTICS_CONFIG_PATH);
+            if (diagCfgRaw != null && !diagCfgRaw.trim().isEmpty()) {
+                try {
+                    JSONObject dc = new JSONObject(diagCfgRaw);
+                    diagnosticsEnabled = dc.optBoolean("diagnosticsEnabled", true);
+                    verifyHashesOnBoot = dc.optBoolean("verifyPayloadHashesOnBoot", true);
+                    long delay = dc.optLong("healthyBootDelayMs", DEFAULT_HEALTHY_BOOT_DELAY_MS);
+                    healthyBootDelayMs = Math.max(1000L, Math.min(30000L, delay));
+                    configuredLauncherPackage = dc.optString("launcherPackage", "com.asaforge.launcher");
+                } catch (Throwable ignored) {}
+            }
+
+            if (verifyHashesOnBoot) {
+                lastIntegrityResult = PayloadIntegrityVerifier.verifyApplication(app);
+                Log.i(TAG, "Payload integrity check: " + lastIntegrityResult.status + " (" + lastIntegrityResult.summary + ")");
+            }
 
             rawConfigJson = readAssetText(app, RUNTIME_CONFIG_PATH);
             if (rawConfigJson == null) {
@@ -334,6 +387,7 @@ public final class AsaRuntimeCoordinator {
     }
 
     public static void dispatchActivityCreated(Activity activity) {
+        activityLifecycleEvents++;
         List<ActiveBinding> copy;
         synchronized (AsaRuntimeCoordinator.class) {
             copy = new ArrayList<>(activeBindings);
@@ -354,6 +408,7 @@ public final class AsaRuntimeCoordinator {
     }
 
     public static void dispatchActivityResumed(Activity activity) {
+        activityLifecycleEvents++;
         List<ActiveBinding> copy;
         synchronized (AsaRuntimeCoordinator.class) {
             copy = new ArrayList<>(activeBindings);
@@ -374,7 +429,7 @@ public final class AsaRuntimeCoordinator {
             public void run() {
                 markAllActiveModulesHealthy();
             }
-        }, HEALTHY_BOOT_DELAY_MS);
+        }, healthyBootDelayMs);
     }
 
     public static void dispatchActivityDestroyed(Activity activity) {

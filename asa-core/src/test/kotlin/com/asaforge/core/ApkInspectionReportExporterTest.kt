@@ -626,4 +626,134 @@ class ApkInspectionReportExporterTest {
         val txt = ApkInspectionReportExporter.format(InspectionExportFormat.TEXT, "NativeCheck", report)
         assertTrue(txt.contains("SIGN_CHECK_HINT="))
     }
+
+    @Test
+    fun verifiesPatchManifestPayloadHashesAndExportsEnrichedCertificateMetadata() {
+        val tmpZip = File.createTempFile("asa_patch_manifest_test_", ".apk")
+        val tmpTampered = File.createTempFile("asa_patch_manifest_tampered_", ".apk")
+        try {
+            val runtimeBytes = """{"schemaVersion":2,"modules":[]}""".toByteArray(Charsets.UTF_8)
+            val diagBytes = """{"schemaVersion":1,"diagnosticsEnabled":true}""".toByteArray(Charsets.UTF_8)
+            val rtSha = com.asaforge.guard.security.Sha256Util.hex(runtimeBytes)
+            val diagSha = com.asaforge.guard.security.Sha256Util.hex(diagBytes)
+            val patchManifestJson = """
+                {
+                  "schemaVersion": 1,
+                  "patchedAtUtc": "2026-12-07T11:00:00Z",
+                  "androidConfig": {
+                    "packageName": "org.example.game",
+                    "versionName": "1.0.0",
+                    "versionCode": 100,
+                    "splitCount": 1,
+                    "previousFactory": "",
+                    "patchedFactory": "com.asaforge.bridge.runtime.AsaBridgeComponentFactory"
+                  },
+                  "patchValidation": {
+                    "elf16KbVerified": true,
+                    "dexAligned4B": true,
+                    "hostCollisionChecked": true
+                  },
+                  "signatureVerification": {
+                    "baseline": {
+                      "verified": true,
+                      "signerCertSha256": "AA:BB:CC"
+                    },
+                    "modules": [
+                      {
+                        "moduleId": "org.example.mod",
+                        "version": "1.1.0",
+                        "versionCode": 110,
+                        "publisherKeySha256": "14:5D:BF:91",
+                        "publisherTrustLevel": "TRUSTED_BUILTIN"
+                      }
+                    ]
+                  },
+                  "payloadSha256": {
+                    "assets/asaforge/runtime-config.json": "$rtSha",
+                    "assets/asaforge/diagnostics-config.json": "$diagSha"
+                  }
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+
+            java.util.zip.ZipOutputStream(tmpZip.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry(ApkInspector.RUNTIME_CONFIG_ASSET))
+                zos.write(runtimeBytes)
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry(ApkInspector.DIAGNOSTICS_CONFIG_ASSET))
+                zos.write(diagBytes)
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry(ApkInspector.PATCH_MANIFEST_ASSET))
+                zos.write(patchManifestJson)
+                zos.closeEntry()
+            }
+
+            val parsed = ApkInspector.readPatchManifest(tmpZip)
+            assertNotNull(parsed)
+            assertEquals("org.example.game", parsed!!.targetPackage)
+            assertTrue(parsed.hasDiagnosticsConfig)
+            assertTrue(parsed.elf16KbVerified)
+            assertEquals(1, parsed.moduleSignatures.size)
+            assertEquals("TRUSTED_BUILTIN", parsed.moduleSignatures.first().publisherTrustLevel)
+
+            val okHash = ApkInspector.verifyPatchedPayloadHashes(tmpZip)
+            assertTrue("Expected all SHA-256 payload hashes to match", okHash.allMatched)
+            assertEquals(2, okHash.matchedCount)
+
+            // Write tampered copy where runtime-config.json differs
+            java.util.zip.ZipOutputStream(tmpTampered.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry(ApkInspector.RUNTIME_CONFIG_ASSET))
+                zos.write("""{"schemaVersion":2,"modules":["tampered"]}""".toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry(ApkInspector.DIAGNOSTICS_CONFIG_ASSET))
+                zos.write(diagBytes)
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry(ApkInspector.PATCH_MANIFEST_ASSET))
+                zos.write(patchManifestJson)
+                zos.closeEntry()
+            }
+            val badHash = ApkInspector.verifyPatchedPayloadHashes(tmpTampered)
+            assertFalse("Tampered payload must fail SHA-256 verification", badHash.allMatched)
+            assertTrue(badHash.mismatchedEntries.contains(ApkInspector.RUNTIME_CONFIG_ASSET))
+
+            // Verify enriched certificate & patch manifest export in Markdown & Text
+            val report = ApkInspectionReport(
+                manifest = ManifestSummary("org.example.game", "1.0.0", 100L, 28, 35, null, null, false),
+                splits = emptyList(),
+                signing = SigningInfoSummary(
+                    verified = true,
+                    v1Scheme = false,
+                    v2Scheme = true,
+                    v3Scheme = true,
+                    signerSubjectDn = "CN=Test Subject",
+                    signerCertSha256 = "AA:BB:CC",
+                    errors = emptyList(),
+                    signerIssuerDn = "CN=Test Issuer",
+                    certSerialHex = "1A2B3C",
+                    certNotBeforeUtc = "2026-01-01 00:00:00 UTC",
+                    certNotAfterUtc = "2050-01-01 00:00:00 UTC",
+                    publicKeyAlgorithm = "RSA",
+                    signatureAlgorithm = "SHA256withRSA"
+                ),
+                allAbis = setOf("arm64-v8a"),
+                totalSizeBytes = 1024L,
+                hasAsaRuntimeConfig = true,
+                deployedModuleIds = listOf("org.example.mod"),
+                patchManifest = parsed,
+                payloadHashVerification = okHash
+            )
+            val md = ApkInspectionReportExporter.format(InspectionExportFormat.MARKDOWN, "TestGame", report)
+            assertTrue(md.contains("CN=Test Issuer"))
+            assertTrue(md.contains("1A2B3C"))
+            assertTrue(md.contains("SHA256withRSA"))
+            assertTrue(md.contains("INTEGRITY_OK"))
+            assertTrue(md.contains("TRUSTED_BUILTIN"))
+
+            val txt = ApkInspectionReportExporter.format(InspectionExportFormat.TEXT, "TestGame", report)
+            assertTrue(txt.contains("Issuer DN"))
+            assertTrue(txt.contains("INTEGRITY_OK"))
+        } finally {
+            tmpZip.delete()
+            tmpTampered.delete()
+        }
+    }
 }

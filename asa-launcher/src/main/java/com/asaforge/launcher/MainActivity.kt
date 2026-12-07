@@ -74,8 +74,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.1.1"
-        private const val APP_VERSION_CODE = 217
+        private const val APP_VERSION = "2.2.0"
+        private const val APP_VERSION_CODE = 218
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -1160,10 +1160,49 @@ class MainActivity : Activity() {
 
         // 3. Actions Card
         val enabledRecs = registryStore.listRecords().filter { it.targetPackage == pkg && it.enabled }
+        val deployedVersions = insp?.deployedModuleVersions ?: emptyMap()
+        val updatableRecs = enabledRecs.filter { rec ->
+            val depVc = deployedVersions[rec.moduleId] ?: 0
+            depVc > 0 && rec.versionCode > depVc
+        }
         val savedSignedDir = File(savedOutputDirFor(pkg), "signed")
         val hasSavedReady = File(savedSignedDir, "base.apk").exists()
         val hasSourceToPatch = entry.isInstalled || entry.isImportedOffline || entry.hasCleanBaseline
         val signerMatchesLocal = insp?.signing?.signerCertSha256.equals(localTargetSignerSha, ignoreCase = true)
+
+        // Offline Module Updater Card (when local registry has newer .afmod version than deployed APK)
+        if (updatableRecs.isNotEmpty() && eval.canPatch && hasSourceToPatch) {
+            tabContentContainer.addView(sectionHeader("UPDATER MODUL LOKAL"))
+            tabContentContainer.addView(makeCard().apply {
+                addView(statusPill("Update Tersedia (${updatableRecs.size})", palette.emeraldFg, palette.emeraldBg).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                })
+                for (rec in updatableRecs) {
+                    val oldVc = deployedVersions[rec.moduleId] ?: 0
+                    addView(TextView(this@MainActivity).apply {
+                        text = "• ${rec.name}: vc$oldVc → v${rec.version} (vc${rec.versionCode})"
+                        textSize = 12f
+                        setTextColor(palette.textPrimary)
+                        setPadding(0, dp(2), 0, dp(2))
+                    })
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = "Versi modul terbaru sudah tersedia di penyimpanan lokal. Patch ulang untuk menerapkan pembaruan."
+                    textSize = 11f
+                    setTextColor(palette.textSecondary)
+                    setPadding(0, dp(4), 0, dp(8))
+                })
+                addView(primaryActionButton(
+                    label = "Update & Patch Ulang (${enabledRecs.size} Modul)",
+                    iconRes = R.drawable.ic_refresh
+                ) {
+                    runPatchForTarget(pkg)
+                })
+            })
+        }
 
         tabContentContainer.addView(sectionHeader("AKSI"))
         tabContentContainer.addView(makeCard().apply {
@@ -1250,6 +1289,15 @@ class MainActivity : Activity() {
                         startActivity(launchIntent)
                     })
                 }
+                if (entry.isPatchedByAsaForge || hasSavedReady) {
+                    addView(secondaryActionButton(
+                        label = "Verifikasi Hash Integritas (SHA-256)",
+                        iconRes = R.drawable.ic_check_circle,
+                        accentColor = palette.infoFg
+                    ) {
+                        runVerifyPayloadIntegrity(entry)
+                    })
+                }
                 if (entry.isPatchedByAsaForge && entry.hasCleanBaseline) {
                     addView(secondaryActionButton(
                         label = "Gagal dibuka? Pulihkan Versi Asli",
@@ -1282,6 +1330,71 @@ class MainActivity : Activity() {
                 })
             }
         })
+    }
+
+    private fun runVerifyPayloadIntegrity(entry: LibraryAppEntry) {
+        val pkg = entry.packageName
+        loadingOverlay.show(
+            title = "Memverifikasi Hash Integritas",
+            subtitle = "Menghitung SHA-256 payload pada ${entry.displayName}...",
+            progressFraction = 0.55f
+        )
+        executor.execute {
+            val res = runCatching {
+                val installedSplit = if (entry.isInstalled && entry.isPatchedByAsaForge) {
+                    InstalledPackageHelper.getInstalledSplitSet(this, pkg)
+                } else null
+                val candidateBase = installedSplit?.baseApk
+                    ?: File(savedOutputDirFor(pkg), "signed/base.apk").takeIf { it.exists() }
+                    ?: error("APK hasil patch tidak ditemukan untuk $pkg.")
+                val manifest = ApkInspector.readPatchManifest(candidateBase)
+                val hashResult = ApkInspector.verifyPatchedPayloadHashes(candidateBase)
+                Triple(candidateBase, manifest, hashResult)
+            }
+            runOnUiThread {
+                loadingOverlay.dismiss()
+                res.onSuccess { (apkFile, manifest, hv) ->
+                    val msg = buildString {
+                        appendLine("File: ${apkFile.name}")
+                        if (!hv.hasManifest || manifest == null) {
+                            appendLine("Status: patch-manifest.json tidak ditemukan (hasil patch versi lama).")
+                            appendLine("Patch ulang dengan Asa Forge v$APP_VERSION untuk menyertakan manifest hash SHA-256.")
+                        } else {
+                            val status = if (hv.allMatched) "INTEGRITY_OK" else "INTEGRITY_MISMATCH"
+                            appendLine("Status: $status (${hv.matchedCount}/${hv.totalChecked} file cocok)")
+                            appendLine("Waktu Patch: ${manifest.patchedAtUtc}")
+                            appendLine("Validasi: 16KB=${manifest.elf16KbVerified}, DEX4B=${manifest.dexAligned4B}, Collision=${manifest.hostCollisionChecked}")
+                            appendLine("Konfig Diagnostik: ${if (manifest.hasDiagnosticsConfig) "Ada" else "Tidak ada"}")
+                            if (manifest.moduleSignatures.isNotEmpty()) {
+                                appendLine("\nTanda Tangan Modul:")
+                                for (ms in manifest.moduleSignatures) {
+                                    appendLine("• ${ms.moduleId} v${ms.version} (vc${ms.versionCode}) [${ms.publisherTrustLevel}]")
+                                }
+                            }
+                            if (hv.missingEntries.isNotEmpty()) {
+                                appendLine("\nFile Hilang: ${hv.missingEntries.joinToString(", ")}")
+                            }
+                            if (hv.mismatchedEntries.isNotEmpty()) {
+                                appendLine("\nHash Tidak Cocok: ${hv.mismatchedEntries.joinToString(", ")}")
+                            }
+                        }
+                    }.trim()
+                    showBanner(
+                        if (hv.allMatched) "Integritas Hash OK (${hv.matchedCount}/${hv.totalChecked} file)"
+                        else "Cek Integritas selesai — lihat detail.",
+                        if (hv.allMatched) palette.emeraldFg else palette.amberFg,
+                        if (hv.allMatched) R.drawable.ic_check_circle else R.drawable.ic_alert
+                    )
+                    AlertDialog.Builder(this)
+                        .setTitle("Verifikasi Integritas Hash")
+                        .setMessage(msg)
+                        .setPositiveButton("Tutup", null)
+                        .show()
+                }.onFailure { err ->
+                    showBanner("Verifikasi gagal: ${err.message}", palette.roseFg, R.drawable.ic_alert)
+                }
+            }
+        }
     }
 
     private fun openApkInspectorFor(entry: LibraryAppEntry) {
@@ -1581,17 +1694,34 @@ class MainActivity : Activity() {
             }
         })
 
-        // 3. Split APK & Tanda Tangan
-        tabContentContainer.addView(sectionHeader("SPLIT APK (${insp.splits.size}) & TANDA TANGAN"))
+        // 3. Split APK & Sertifikat Tanda Tangan Digital
+        tabContentContainer.addView(sectionHeader("SPLIT APK (${insp.splits.size}) & SERTIFIKAT TANDA TANGAN"))
         tabContentContainer.addView(makeCard().apply {
             addView(infoRow("Signature Valid", "${s.verified} (v1=${s.v1Scheme}, v2=${s.v2Scheme}, v3=${s.v3Scheme})"))
             addView(infoRow("Signer SHA-256", s.signerCertSha256?.take(23)?.plus("...") ?: "n/a"))
+            if (!s.publicKeyAlgorithm.isNullOrBlank() || !s.signatureAlgorithm.isNullOrBlank()) {
+                addView(infoRow("Algoritma", "${s.publicKeyAlgorithm ?: "?"} / ${s.signatureAlgorithm ?: "?"}"))
+            }
+            if (!s.certSerialHex.isNullOrBlank()) {
+                addView(infoRow("Serial (Hex)", s.certSerialHex!!.take(24)))
+            }
+            if (!s.certNotBeforeUtc.isNullOrBlank() || !s.certNotAfterUtc.isNullOrBlank()) {
+                addView(infoRow("Masa Berlaku", "${s.certNotBeforeUtc?.take(10) ?: "?"} s/d ${s.certNotAfterUtc?.take(10) ?: "?"}"))
+            }
             s.signerSubjectDn?.let { dn ->
                 addView(TextView(this@MainActivity).apply {
-                    text = dn
+                    text = "Subject: $dn"
                     textSize = 10.5f
                     setTextColor(palette.textMuted)
-                    setPadding(0, dp(2), 0, dp(8))
+                    setPadding(0, dp(2), 0, dp(2))
+                })
+            }
+            s.signerIssuerDn?.let { dn ->
+                addView(TextView(this@MainActivity).apply {
+                    text = "Issuer: $dn"
+                    textSize = 10.5f
+                    setTextColor(palette.textMuted)
+                    setPadding(0, 0, 0, dp(8))
                 })
             }
             for (sp in insp.splits) {
@@ -1615,6 +1745,39 @@ class MainActivity : Activity() {
                 })
             }
         })
+
+        // 3b. Patch Manifest, Verifikasi Tanda Tangan & Pemeriksaan Integritas Hash
+        insp.patchManifest?.let { pm ->
+            val hv = insp.payloadHashVerification
+            tabContentContainer.addView(sectionHeader("PATCH MANIFEST & INTEGRITAS HASH"))
+            tabContentContainer.addView(makeCard().apply {
+                if (hv != null) {
+                    val (hLabel, hFg, hBg) = if (hv.allMatched) {
+                        Triple("INTEGRITY_OK (${hv.matchedCount}/${hv.totalChecked} Hash Cocok)", palette.emeraldFg, palette.emeraldBg)
+                    } else {
+                        Triple("INTEGRITY_MISMATCH (${hv.matchedCount}/${hv.totalChecked})", palette.roseFg, palette.roseBg)
+                    }
+                    addView(statusPill(hLabel, hFg, hBg).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(8) }
+                    })
+                }
+                addView(infoRow("Patch Manifest", "Schema v${pm.schemaVersion} • ${pm.patchedAtUtc}"))
+                addView(infoRow("Validasi Packager", "16KB=${pm.elf16KbVerified} • DEX4B=${pm.dexAligned4B} • Collision=${pm.hostCollisionChecked}"))
+                addView(infoRow("Konfig Diagnostik", if (pm.hasDiagnosticsConfig) "Aktif (diagnostics-config.json)" else "Tidak ada"))
+                addView(infoRow("Tanda Tangan Baseline", "${pm.baselineSignatureVerified} (${pm.baselineSignerSha256?.take(17) ?: "n/a"}...)"))
+                for (ms in pm.moduleSignatures) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "• Modul ${ms.moduleId} v${ms.version} (vc${ms.versionCode}) — ${ms.publisherTrustLevel}"
+                        textSize = 11f
+                        setTextColor(palette.textSecondary)
+                        setPadding(0, dp(3), 0, 0)
+                    })
+                }
+            })
+        }
 
         // 4. Native Libraries & 16 KB Alignment
         tabContentContainer.addView(sectionHeader("NATIVE LIBRARIES (${allNative.size})"))

@@ -27,6 +27,36 @@ public final class RuntimeDiagnosticsStore {
         List<String> quarantinedModules,
         List<AsaRuntimeCoordinator.ModuleTelemetry> telemetry
     ) {
+        return buildJson(
+            packageName,
+            delegateSource,
+            delegateFactory,
+            nativeBridgeAvailable,
+            nativeStatsJson,
+            quarantinedModules,
+            telemetry,
+            null,
+            0,
+            true,
+            3000L,
+            "com.asaforge.launcher"
+        );
+    }
+
+    public static String buildJson(
+        String packageName,
+        String delegateSource,
+        String delegateFactory,
+        boolean nativeBridgeAvailable,
+        String nativeStatsJson,
+        List<String> quarantinedModules,
+        List<AsaRuntimeCoordinator.ModuleTelemetry> telemetry,
+        PayloadIntegrityVerifier.IntegrityCheckResult integrityResult,
+        int activityLifecycleEvents,
+        boolean verifyHashesOnBoot,
+        long healthyBootDelayMs,
+        String launcherPackage
+    ) {
         try {
             JSONObject root = new JSONObject();
             root.put("packageName", packageName != null ? packageName : "");
@@ -34,6 +64,37 @@ public final class RuntimeDiagnosticsStore {
             root.put("delegateFactory", delegateFactory != null ? delegateFactory : "");
             root.put("nativeBridgeAvailable", nativeBridgeAvailable);
             root.put("safeModeActive", quarantinedModules != null && !quarantinedModules.isEmpty());
+
+            JSONObject conn = new JSONObject();
+            conn.put("mode", "OFFLINE_LOCAL_BRIDGE");
+            conn.put("jvmBridgeConnected", true);
+            conn.put("nativeBridgeConnected", nativeBridgeAvailable);
+            conn.put("delegateFactoryResolved", delegateFactory != null && !delegateFactory.isEmpty());
+            conn.put("activityLifecycleEvents", activityLifecycleEvents);
+            root.put("connectionHealth", conn);
+
+            JSONObject diagCfg = new JSONObject();
+            diagCfg.put("launcherPackage", launcherPackage != null ? launcherPackage : "com.asaforge.launcher");
+            diagCfg.put("healthyBootDelayMs", healthyBootDelayMs);
+            diagCfg.put("verifyPayloadHashesOnBoot", verifyHashesOnBoot);
+            diagCfg.put("offlineOnly", true);
+            root.put("diagnosticsConfig", diagCfg);
+
+            if (integrityResult != null) {
+                JSONObject integ = new JSONObject();
+                integ.put("status", integrityResult.status);
+                integ.put("matchedCount", integrityResult.matchedCount);
+                integ.put("checkedCount", integrityResult.checkedCount);
+                integ.put("summary", integrityResult.summary);
+                JSONArray miss = new JSONArray();
+                for (String m : integrityResult.missingEntries) miss.put(m);
+                integ.put("missingEntries", miss);
+                JSONArray mis = new JSONArray();
+                for (String m : integrityResult.mismatchedEntries) mis.put(m);
+                integ.put("mismatchedEntries", mis);
+                root.put("payloadIntegrity", integ);
+            }
+
             JSONArray qArr = new JSONArray();
             if (quarantinedModules != null) {
                 for (String q : quarantinedModules) qArr.put(q);

@@ -83,7 +83,14 @@ public final class SpdToolkitModule implements AsaModuleEntry {
     @Override
     public void onModuleInit(AsaBridgeContext ctx) {
         this.bridgeCtx = ctx;
-        ctx.logInfo("SpdToolkitModule initialized (api=v" + ctx.getAsaApiVersion() + ", pkg=" + ctx.getTargetPackageName() + ")");
+        boolean nativeOk = ctx.loadNativeLibrary("asa_spd_native");
+        SpdNativeCore.markLoaded(nativeOk);
+        ctx.logInfo(
+            "SpdToolkitModule v" + ctx.getModuleVersion() +
+            " initialized (api=v" + ctx.getAsaApiVersion() +
+            ", nativeCore=" + (nativeOk ? SpdNativeCore.getBanner() : "fallback") +
+            ", pkg=" + ctx.getTargetPackageName() + ")"
+        );
     }
 
     @Override
@@ -129,7 +136,8 @@ public final class SpdToolkitModule implements AsaModuleEntry {
 
     @Override
     public String getDiagnosticSummary() {
-        return "SPD Toolkit Ready | ops=" + dispatchedOps.get() + " | renderThreadBridge=true";
+        return "SPD Toolkit v1.1.0 | native=" + (SpdNativeCore.isLoaded() ? "C++17 OK" : "fallback") +
+            " | ops=" + dispatchedOps.get() + " | nativeOps=" + SpdNativeCore.getOpCount();
     }
 
     private View buildCustomMenuRoot(final Activity activity, final AsaBridgeContext ctx) {
@@ -511,15 +519,16 @@ public final class SpdToolkitModule implements AsaModuleEntry {
         speedCard.addView(brRow);
         body.addView(speedCard);
 
-        // Diagnostics Card
+        // Diagnostics & Native Mod Core Card
         LinearLayout infoCard = makeCard(activity, d);
         TextView infoTv = new TextView(activity);
         infoTv.setText(
-            "Asa Forge Runtime Diagnostics\n" +
+            "Asa Forge Runtime & Native Mod Core\n" +
             "• Module: " + ctx.getModuleId() + " v" + ctx.getModuleVersion() + "\n" +
+            "• Native Engine: " + SpdNativeCore.getBanner() + "\n" +
+            "• Native Ops: " + SpdNativeCore.getOpCount() + " | Render Ops: " + dispatchedOps.get() + "\n" +
             "• API Negotiated: v" + ctx.getAsaApiVersion() + " | SafeMode: " + ctx.isSafeModeActive() + "\n" +
             "• Host Target: " + ctx.getTargetPackageName() + "\n" +
-            "• Dispatched Render Ops: " + dispatchedOps.get() + "\n" +
             "• License: Clean-Room MPL-2.0 for GPL-3.0 Shattered PD"
         );
         infoTv.setTextSize(10.5f);
@@ -540,6 +549,7 @@ public final class SpdToolkitModule implements AsaModuleEntry {
                 public Object invoke(Object proxy, Method method, Object[] args) {
                     if ("call".equals(method.getName())) {
                         dispatchedOps.incrementAndGet();
+                        SpdNativeCore.recordAction(1);
                         action.run();
                     }
                     return null;
@@ -573,10 +583,12 @@ public final class SpdToolkitModule implements AsaModuleEntry {
             int depth = dungeonCls.getField("depth").getInt(null);
             int gold = dungeonCls.getField("gold").getInt(null);
             int energy = dungeonCls.getField("energy").getInt(null);
+            int combatIdx = SpdNativeCore.computeCombatIndex(hp, ht, str, depth, gold);
+            String nativeTag = SpdNativeCore.isLoaded() ? "C++17" : "JVM";
             return String.format(
                 Locale.US,
-                "Depth %d  |  HP: %d/%d  |  STR: %d\nGold: %d  |  Alchemical Energy: %d",
-                depth, hp, ht, str, gold, energy
+                "Depth %d  |  HP: %d/%d  |  STR: %d\nGold: %d  |  Alchemical Energy: %d\nCombat Readiness (%s): %d/100",
+                depth, hp, ht, str, gold, energy, nativeTag, combatIdx
             );
         } catch (Throwable t) {
             return "Waiting for dungeon session...";
@@ -678,9 +690,10 @@ public final class SpdToolkitModule implements AsaModuleEntry {
 
     private String setSpdTimeScale(ClassLoader cl, float scale) {
         try {
+            float safeScale = SpdNativeCore.clampTimeScale(scale);
             Class<?> gameCls = cl.loadClass("com.watabou.noosa.Game");
-            gameCls.getField("timeScale").setFloat(null, scale);
-            return String.format(Locale.US, "OK: Game.timeScale = %.2fx", scale);
+            gameCls.getField("timeScale").setFloat(null, safeScale);
+            return String.format(Locale.US, "OK: Game.timeScale = %.2fx (native-clamped)", safeScale);
         } catch (Throwable t) {
             return "ERR: " + t.getClass().getSimpleName();
         }
