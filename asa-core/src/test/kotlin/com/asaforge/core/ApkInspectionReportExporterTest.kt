@@ -21,6 +21,8 @@ import com.asaforge.core.model.ModdingCategory
 import com.asaforge.core.model.ModdingSurfaceSummary
 import com.asaforge.core.model.NativeLibInfo
 import com.asaforge.core.model.SigningInfoSummary
+import com.asaforge.guard.policy.EvidenceStage
+import com.asaforge.guard.policy.SignalConfidence
 import com.asaforge.guard.policy.TargetEligibilityEvaluator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -511,5 +513,117 @@ class ApkInspectionReportExporterTest {
             buf.putInt(off + 4, methodNameStart + i)
         }
         return buf.array()
+    }
+
+    @Test
+    fun nativeElfScannerDetectsBuiltInSignatureVerificationHintsWithoutFalsePositives() {
+        fun buildSyntheticElf64(payloadText: String): ByteArray {
+            val payload = payloadText.toByteArray(StandardCharsets.US_ASCII)
+            val total = 256 + payload.size
+            val buf = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+            buf.put(0, 0x7F.toByte())
+            buf.put(1, 'E'.code.toByte())
+            buf.put(2, 'L'.code.toByte())
+            buf.put(3, 'F'.code.toByte())
+            buf.put(4, 2.toByte()) // ELF64
+            buf.put(5, 1.toByte()) // Little endian
+            buf.putLong(32, 64L)   // e_phoff = 64
+            buf.putShort(54, 56)   // e_phentsize = 56
+            buf.putShort(56, 1)    // e_phnum = 1
+            buf.putInt(64, 1)      // PT_LOAD
+            buf.putLong(64 + 48, 16384L) // 16 KB alignment
+            buf.position(256)
+            buf.put(payload)
+            return buf.array()
+        }
+
+        val elfWithSigCheck = buildSyntheticElf64(
+            "some_engine_symbol\u0000android/content/pm/Signature\u0000META-INF/CERT.RSA\u0000CheckSignatureIntegrity\u0000"
+        )
+        val resDetected = DexQuickInspector.inspectElfNativeLibrary(ByteArrayInputStream(elfWithSigCheck))
+        assertTrue(resDetected.elf64)
+        assertEquals(true, resDetected.aligned16Kb)
+        assertTrue(resDetected.signatureCheckHints.any { it.contains("android/content/pm/Signature") })
+        assertTrue(resDetected.signatureCheckHints.any { it.contains("META-INF/CERT.RSA") })
+        assertTrue(resDetected.signatureCheckHints.any { it.contains("CheckSignatureIntegrity") })
+
+        val elfClean = buildSyntheticElf64("glDrawArrays\u0000alSourcePlay\u0000physicsStep\u0000")
+        val resClean = DexQuickInspector.inspectElfNativeLibrary(ByteArrayInputStream(elfClean))
+        assertTrue(resClean.elf64)
+        assertEquals(true, resClean.aligned16Kb)
+        assertTrue("Clean native library must have zero signature-check hints", resClean.signatureCheckHints.isEmpty())
+
+        // Verify IntegritySignalScanner, ModdingPotentialAnalyzer, and Exporter surface it honestly as STATIC_HEURISTIC
+        val manifest = ManifestSummary(
+            packageName = "com.example.nativecheck",
+            versionName = "1.0.0",
+            versionCode = 10L,
+            minSdk = 24,
+            targetSdk = 35,
+            appComponentFactory = null,
+            splitName = null,
+            debuggable = false
+        )
+        val libInfo = NativeLibInfo(
+            path = "lib/arm64-v8a/libengine.so",
+            abi = "arm64-v8a",
+            sizeBytes = elfWithSigCheck.size.toLong(),
+            compressed = false,
+            elf64 = true,
+            elfLoad16KbAligned = true,
+            signatureCheckHints = resDetected.signatureCheckHints
+        )
+        val split = ApkEntrySummary(
+            file = File("base.apk"),
+            fileName = "base.apk",
+            sizeBytes = 100_000L,
+            sha256 = "c".repeat(64),
+            isBase = true,
+            splitName = null,
+            dexEntries = listOf("classes.dex"),
+            nativeLibs = listOf(libInfo.path),
+            abis = setOf("arm64-v8a"),
+            hasAsaRuntimeConfig = false,
+            nativeLibInfos = listOf(libInfo)
+        )
+        val mp = ModdingPotentialAnalyzer.analyze(
+            manifest = manifest,
+            splits = listOf(split),
+            detectedEngines = listOf("Android JVM + Native C/C++"),
+            allDexPackages = emptyList(),
+            allAppClasses = emptyList(),
+            moddingSurface = null,
+            notableConfigAssets = emptyList(),
+            sampleAssets = emptyList()
+        )
+        assertTrue(
+            "Native signature-check hints must be separated under INTEGRITY_DRM",
+            mp.excludedSystems.any {
+                it.category == ExcludedSystemCategory.INTEGRITY_DRM &&
+                    it.evidence.any { ev -> ev.contains("libengine.so") }
+            }
+        )
+
+        val report = ApkInspectionReport(
+            manifest = manifest,
+            splits = listOf(split),
+            signing = SigningInfoSummary(true, false, true, true, "CN=Dev", "AA:BB", emptyList()),
+            allAbis = setOf("arm64-v8a"),
+            totalSizeBytes = 100_000L,
+            hasAsaRuntimeConfig = false,
+            deployedModuleIds = emptyList(),
+            moddingPotential = mp
+        )
+        val signals = IntegritySignalScanner.scan(report)
+        val sigSignal = signals.firstOrNull { it.code == "NATIVE_SIGNATURE_CHECK_INDICATION" }
+        assertNotNull("Expected NATIVE_SIGNATURE_CHECK_INDICATION signal", sigSignal)
+        assertEquals(SignalConfidence.INDICATION, sigSignal!!.confidence)
+        assertEquals(EvidenceStage.STATIC_HEURISTIC, sigSignal.stage)
+
+        val md = ApkInspectionReportExporter.format(InspectionExportFormat.MARKDOWN, "NativeCheck", report)
+        assertTrue(md.contains("Indikasi Sign-Check"))
+        assertTrue(md.contains("META-INF/CERT.RSA"))
+        val txt = ApkInspectionReportExporter.format(InspectionExportFormat.TEXT, "NativeCheck", report)
+        assertTrue(txt.contains("SIGN_CHECK_HINT="))
     }
 }

@@ -74,8 +74,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.1.0"
-        private const val APP_VERSION_CODE = 216
+        private const val APP_VERSION = "2.1.1"
+        private const val APP_VERSION_CODE = 217
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -1190,6 +1190,20 @@ class MainActivity : Activity() {
                 })
             }
 
+            val nativeSigCheckHint = eval.protectionIndications.firstOrNull {
+                it.code == "NATIVE_SIGNATURE_CHECK_INDICATION"
+            }
+            if (nativeSigCheckHint != null) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Catatan inspeksi: ${nativeSigCheckHint.summary}"
+                    textSize = 11.5f
+                    setTextColor(palette.amberFg)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = roundedBox(palette.amberBg, palette.strokeSubtle, 10)
+                    layoutParams = marginBottom(8)
+                })
+            }
+
             if (hasSavedReady) {
                 val needsUninstallFirst = entry.isInstalled && !signerMatchesLocal
                 if (needsUninstallFirst) {
@@ -1234,6 +1248,15 @@ class MainActivity : Activity() {
                         accentColor = palette.emeraldFg
                     ) {
                         startActivity(launchIntent)
+                    })
+                }
+                if (entry.isPatchedByAsaForge && entry.hasCleanBaseline) {
+                    addView(secondaryActionButton(
+                        label = "Gagal dibuka? Pulihkan Versi Asli",
+                        iconRes = R.drawable.ic_rotate_ccw,
+                        accentColor = palette.amberFg
+                    ) {
+                        confirmCleanBaselineRestore(pkg)
                     })
                 }
                 addView(secondaryActionButton(
@@ -1623,7 +1646,23 @@ class MainActivity : Activity() {
                                 textSize = 10.5f
                                 setTextColor(palette.textMuted)
                             })
+                            if (lib.signatureCheckHints.isNotEmpty()) {
+                                addView(TextView(this@MainActivity).apply {
+                                    text = "Indikasi sign-check: ${lib.signatureCheckHints.joinToString("; ")}"
+                                    textSize = 10f
+                                    setTextColor(palette.amberFg)
+                                    setPadding(0, dp(2), dp(6), 0)
+                                })
+                            }
                         })
+                        if (lib.signatureCheckHints.isNotEmpty()) {
+                            addView(statusPill("Sign-Check", palette.amberFg, palette.amberBg).apply {
+                                layoutParams = LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { marginEnd = dp(5) }
+                            })
+                        }
                         val (aText, aFg, aBg) = when (lib.elfLoad16KbAligned) {
                             true -> Triple("16 KB OK", palette.emeraldFg, palette.emeraldBg)
                             false -> Triple("Belum 16 KB", palette.amberFg, palette.amberBg)

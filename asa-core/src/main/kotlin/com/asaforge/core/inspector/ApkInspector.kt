@@ -171,16 +171,17 @@ object ApkInspector {
                         val parts = name.split('/')
                         val abi = if (parts.size >= 3) parts[1] else "unknown"
                         if (parts.size >= 3) abis += abi
-                        val (elf64, aligned16k) = runCatching {
-                            zip.getInputStream(entry).use { DexQuickInspector.inspectElf16KbAlignment(it) }
-                        }.getOrDefault(false to null)
+                        val elfResult = runCatching {
+                            zip.getInputStream(entry).use { DexQuickInspector.inspectElfNativeLibrary(it) }
+                        }.getOrDefault(DexQuickInspector.ElfInspectionResult(false, null, emptyList()))
                         nativeLibInfos += NativeLibInfo(
                             path = name,
                             abi = abi,
                             sizeBytes = entry.size.coerceAtLeast(0L),
                             compressed = entry.method != ZipEntry.STORED,
-                            elf64 = elf64,
-                            elfLoad16KbAligned = aligned16k
+                            elf64 = elfResult.elf64,
+                            elfLoad16KbAligned = elfResult.aligned16Kb,
+                            signatureCheckHints = elfResult.signatureCheckHints
                         )
                     }
                     name.startsWith("assets/") && !entry.isDirectory -> {

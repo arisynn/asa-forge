@@ -77,6 +77,22 @@ object IntegritySignalScanner {
                 )
             }
         }
+        val nativeSigHintsByLib = linkedMapOf<String, LinkedHashSet<String>>()
+        for (lib in report.splits.flatMap { it.nativeLibInfos }) {
+            if (lib.signatureCheckHints.isNotEmpty()) {
+                val libName = lib.path.substringAfterLast('/')
+                nativeSigHintsByLib.getOrPut(libName) { LinkedHashSet() }.addAll(lib.signatureCheckHints)
+            }
+        }
+        for ((libName, hints) in nativeSigHintsByLib) {
+            signals += IntegritySignal(
+                code = "NATIVE_SIGNATURE_CHECK_INDICATION",
+                confidence = SignalConfidence.INDICATION,
+                summary = "Indikasi statis pengecekan tanda tangan APK pada library native $libName (dampak runtime belum diuji; re-signing berpotensi menyebabkan gagal buka).",
+                evidence = "$libName: ${hints.joinToString("; ")}",
+                stage = EvidenceStage.STATIC_HEURISTIC
+            )
+        }
         if (allNativeLibs.isNotEmpty()) {
             signals += IntegritySignal(
                 code = "NATIVE_LIBRARIES_PRESENT",

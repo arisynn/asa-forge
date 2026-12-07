@@ -45,12 +45,114 @@ object DexQuickInspector {
         return if (twoSeg in BROAD_VENDOR_PREFIXES) clean else twoSeg
     }
 
+    data class ElfInspectionResult(
+        val elf64: Boolean,
+        val aligned16Kb: Boolean?,
+        val signatureCheckHints: List<String> = emptyList()
+    )
+
+    private val NATIVE_SIGNATURE_CHECK_MARKERS: List<Pair<String, String>> = listOf(
+        "android/content/pm/Signature" to "Android Signature API (android/content/pm/Signature)",
+        "android/content/pm/SigningInfo" to "Android SigningInfo API (android/content/pm/SigningInfo)",
+        "getApkContentsSigners" to "Android Signer API (getApkContentsSigners)",
+        "GET_SIGNING_CERTIFICATES" to "PackageManager Flag (GET_SIGNING_CERTIFICATES)",
+        "hasSigningCertificate" to "PackageManager API (hasSigningCertificate)",
+        "META-INF/CERT.RSA" to "APK Certificate File Check (META-INF/CERT.RSA)",
+        "META-INF/CERT.DSA" to "APK Certificate File Check (META-INF/CERT.DSA)",
+        "META-INF/CERT.EC" to "APK Certificate File Check (META-INF/CERT.EC)",
+        "APK Sig Block 42" to "APK Signature Scheme v2/v3 Block Check",
+        "CheckSignatureIntegrity" to "Simbol Verifikasi Tanda Tangan Native (CheckSignatureIntegrity)",
+        "checkSignatureIntegrity" to "Simbol Verifikasi Tanda Tangan Native (checkSignatureIntegrity)",
+        "verifyApkSignature" to "Simbol Verifikasi Tanda Tangan Native (verifyApkSignature)",
+        "checkApkSignature" to "Simbol Verifikasi Tanda Tangan Native (checkApkSignature)"
+    )
+
     /**
      * Checks ELF header & PT_LOAD p_align from the first bytes of a native .so file.
      * Returns Pair(isElf64, is16KbAlignedOrNull).
      */
     fun inspectElf16KbAlignment(stream: InputStream): Pair<Boolean, Boolean?> {
         val header = readUpTo(stream, 8192)
+        return parseElfHeaderAlignment(header)
+    }
+
+    /**
+     * Read-only streaming inspection of a native .so library:
+     * 1. ELF64 PT_LOAD 16 KB alignment check.
+     * 2. Generic static detection of built-in Android APK signature-verification API/certificate references.
+     * Emits high-level categorical hints only (zero binary offsets, zero modifications).
+     */
+    fun inspectElfNativeLibrary(stream: InputStream, maxScanBytes: Long = 48L * 1024L * 1024L): ElfInspectionResult {
+        val buf = ByteArray(64 * 1024)
+        val overlap = 64
+        var totalRead = 0L
+        var headerParsed = false
+        var elf64 = false
+        var aligned16Kb: Boolean? = null
+        var isElf = false
+        var carry = ByteArray(0)
+        val foundHints = LinkedHashSet<String>()
+        val headerAcc = java.io.ByteArrayOutputStream()
+
+        while (totalRead < maxScanBytes) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            totalRead += n
+
+            if (!headerParsed) {
+                val need = minOf(n, 8192 - headerAcc.size())
+                if (need > 0) headerAcc.write(buf, 0, need)
+                if (headerAcc.size() >= 64) {
+                    val hdr = headerAcc.toByteArray()
+                    isElf = hdr[0] == 0x7F.toByte() && hdr[1] == 'E'.code.toByte() &&
+                        hdr[2] == 'L'.code.toByte() && hdr[3] == 'F'.code.toByte()
+                    if (headerAcc.size() >= 8192 || !isElf) {
+                        val (e64, a16) = parseElfHeaderAlignment(hdr)
+                        elf64 = e64
+                        aligned16Kb = a16
+                        headerParsed = true
+                        if (!isElf) return ElfInspectionResult(false, null, emptyList())
+                    }
+                }
+            }
+
+            if (isElf || !headerParsed) {
+                val combined = if (carry.isEmpty()) {
+                    String(buf, 0, n, StandardCharsets.ISO_8859_1)
+                } else {
+                    val merged = ByteArray(carry.size + n)
+                    System.arraycopy(carry, 0, merged, 0, carry.size)
+                    System.arraycopy(buf, 0, merged, carry.size, n)
+                    String(merged, StandardCharsets.ISO_8859_1)
+                }
+                for ((needle, label) in NATIVE_SIGNATURE_CHECK_MARKERS) {
+                    if (label !in foundHints && combined.indexOf(needle) >= 0) {
+                        foundHints += label
+                    }
+                }
+                val keep = minOf(overlap, n)
+                carry = ByteArray(keep)
+                System.arraycopy(buf, n - keep, carry, 0, keep)
+            }
+        }
+
+        if (!headerParsed && headerAcc.size() >= 64) {
+            val hdr = headerAcc.toByteArray()
+            isElf = hdr[0] == 0x7F.toByte() && hdr[1] == 'E'.code.toByte() &&
+                hdr[2] == 'L'.code.toByte() && hdr[3] == 'F'.code.toByte()
+            val (e64, a16) = parseElfHeaderAlignment(hdr)
+            elf64 = e64
+            aligned16Kb = a16
+        }
+
+        return ElfInspectionResult(
+            elf64 = elf64,
+            aligned16Kb = aligned16Kb,
+            signatureCheckHints = if (isElf) foundHints.toList() else emptyList()
+        )
+    }
+
+    private fun parseElfHeaderAlignment(header: ByteArray): Pair<Boolean, Boolean?> {
         if (header.size < 64) return false to null
         if (header[0] != 0x7F.toByte() || header[1] != 'E'.code.toByte() ||
             header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()

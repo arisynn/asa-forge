@@ -203,6 +203,7 @@ object ModdingPotentialAnalyzer {
         // 1. Collect strictly separated Excluded Systems (Billing/Monetization, Auth/Server, Integrity/DRM)
         val excludedSystems = detectExcludedSystems(
             manifest = manifest,
+            splits = splits,
             allNativeFileNames = allNativeFileNames,
             allPackagesLower = allPackagesLower,
             allAppClasses = allAppClasses
@@ -369,6 +370,7 @@ object ModdingPotentialAnalyzer {
 
     private fun detectExcludedSystems(
         manifest: ManifestSummary,
+        splits: List<ApkEntrySummary>,
         allNativeFileNames: Set<String>,
         allPackagesLower: List<String>,
         allAppClasses: List<AppClassSurface>
@@ -420,6 +422,13 @@ object ModdingPotentialAnalyzer {
             .forEach { drmEv += "permission: $it" }
         allNativeFileNames.filter { it in INTEGRITY_NATIVE_LIBS }
             .forEach { drmEv += "native lib: $it" }
+        splits.flatMap { it.nativeLibInfos }
+            .filter { it.signatureCheckHints.isNotEmpty() }
+            .groupBy { it.path.substringAfterLast('/') }
+            .forEach { (libName, libs) ->
+                val hints = libs.flatMap { it.signatureCheckHints }.distinct().take(4)
+                drmEv += "native signature-check hint ($libName): ${hints.joinToString(", ")}"
+            }
         allPackagesLower.filter { pkg -> INTEGRITY_PACKAGE_PREFIXES.any { pkg.startsWith(it) } }
             .take(5).forEach { drmEv += "package: $it" }
         allAppClasses.filter { cls ->

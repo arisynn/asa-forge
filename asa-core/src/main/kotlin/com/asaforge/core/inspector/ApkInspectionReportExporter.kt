@@ -225,17 +225,22 @@ object ApkInspectionReportExporter {
         if (allNativeInfos.isEmpty()) {
             appendLine("Tidak ada native library (`.so`).")
         } else {
-            appendLine("| Library | ABI | Ukuran | Kompresi | ELF 16 KB |")
-            appendLine("|---|---|---:|---|---|")
+            appendLine("| Library | ABI | Ukuran | Kompresi | ELF 16 KB | Indikasi Sign-Check |")
+            appendLine("|---|---|---:|---|---|---|")
             for (lib in allNativeInfos) {
                 val alignStr = when (lib.elfLoad16KbAligned) {
                     true -> "OK (16 KB)"
                     false -> "Belum 16 KB"
                     null -> if (lib.elf64) "n/a" else "32-bit"
                 }
+                val sigHintStr = if (lib.signatureCheckHints.isEmpty()) {
+                    "-"
+                } else {
+                    escMd(lib.signatureCheckHints.joinToString("; "))
+                }
                 appendLine(
                     "| `${lib.path.substringAfterLast('/')}` | `${lib.abi}` | ${formatBytes(lib.sizeBytes)} | " +
-                        "${if (lib.compressed) "Compressed" else "Stored"} | $alignStr |"
+                        "${if (lib.compressed) "Compressed" else "Stored"} | $alignStr | $sigHintStr |"
                 )
             }
         }
@@ -465,9 +470,10 @@ object ApkInspectionReportExporter {
                     false -> "16KB=NO"
                     null -> if (lib.elf64) "16KB=n/a" else "32-bit"
                 }
+                val sigPart = if (lib.signatureCheckHints.isEmpty()) "" else " | SIGN_CHECK_HINT=[${lib.signatureCheckHints.joinToString("; ")}]"
                 appendLine(
                     "  - ${lib.path} | ${formatBytes(lib.sizeBytes)} | " +
-                        "${if (lib.compressed) "Compressed" else "Stored"} | $alignStr"
+                        "${if (lib.compressed) "Compressed" else "Stored"} | $alignStr$sigPart"
                 )
             }
         }

@@ -30,7 +30,8 @@ data class NativeLibInfo(
     val sizeBytes: Long,
     val compressed: Boolean,
     val elf64: Boolean,
-    val elfLoad16KbAligned: Boolean?
+    val elfLoad16KbAligned: Boolean?,
+    val signatureCheckHints: List<String> = emptyList()
 )
 
 data class DexFileSummary(
