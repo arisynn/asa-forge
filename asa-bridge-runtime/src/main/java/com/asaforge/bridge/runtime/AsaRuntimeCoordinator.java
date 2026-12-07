@@ -256,6 +256,7 @@ public final class AsaRuntimeCoordinator {
                     }
                     AsaModuleEntry entry = (AsaModuleEntry) obj;
                     entry.onModuleInit(ctx);
+                    AsaDeclarativeOverlayHost.registerModuleEntry(moduleId, name, entry, ctx);
                     String summary = entry.getDiagnosticSummary();
                     ActiveBinding binding = new ActiveBinding(entry, ctx);
                     activeBindings.add(binding);
@@ -347,7 +348,7 @@ public final class AsaRuntimeCoordinator {
                 Log.e(TAG, "onActivityCreated failed in " + b.context.getModuleId(), t);
             }
         }
-        if (AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
+        if (!copy.isEmpty() || AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
             AsaDeclarativeOverlayHost.attachToActivity(activity);
         }
     }
@@ -364,7 +365,7 @@ public final class AsaRuntimeCoordinator {
                 Log.e(TAG, "onActivityResumed failed in " + b.context.getModuleId(), t);
             }
         }
-        if (AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
+        if (!copy.isEmpty() || AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
             AsaDeclarativeOverlayHost.ensureAttached(activity);
         }
         // Mark active modules healthy after steady-state window (clears Safe-Mode boot counter)
@@ -503,6 +504,11 @@ public final class AsaRuntimeCoordinator {
             @Override
             public boolean isSafeModeActive() {
                 return AsaRuntimeCoordinator.isSafeModeActive();
+            }
+
+            @Override
+            public void dismissFloatingMenu() {
+                AsaDeclarativeOverlayHost.dismissMenu();
             }
         };
     }

@@ -5,6 +5,8 @@
 package com.asaforge.core.inspector
 
 import com.asaforge.core.model.ApkInspectionReport
+import com.asaforge.guard.policy.AuthorizationBasis
+import com.asaforge.guard.policy.AuthorizationStatus
 import com.asaforge.guard.policy.TargetEvaluationReport
 import java.time.Instant
 import java.time.ZoneOffset
@@ -82,7 +84,12 @@ object ApkInspectionReportExporter {
             appendLine("- **Status:** `${evaluation.status.name}` (${evaluation.status.labelId})")
             appendLine("- **Dapat Dipatch:** `${evaluation.canPatch}`")
             appendLine("- **Kebijakan:** `${evaluation.policy.decision.name}`")
-            appendLine("- **Otorisasi:** `${evaluation.authorization.status.name}` (`basis = ${evaluation.authorization.basis?.name ?: "NONE"}`)")
+            val authMd = if (
+                evaluation.authorization.status == AuthorizationStatus.AUTHORIZED &&
+                evaluation.authorization.basis != null &&
+                evaluation.authorization.basis != AuthorizationBasis.UNVERIFIED_THIRD_PARTY
+            ) "`${evaluation.authorization.basis!!.name}`" else "-"
+            appendLine("- **Otorisasi:** $authMd")
             appendLine("- **Teknis:** `${evaluation.technical.status.name}` (`runtimeTested = ${evaluation.technical.runtimeTested}`)")
             appendLine("- **Alasan:** ${evaluation.primaryReason}")
             if (evaluation.protectionIndications.isNotEmpty()) {
@@ -343,7 +350,12 @@ object ApkInspectionReportExporter {
             appendLine("  Status              : ${evaluation.status.name} (${evaluation.status.labelId})")
             appendLine("  Dapat Dipatch       : ${evaluation.canPatch}")
             appendLine("  Kebijakan           : ${evaluation.policy.decision.name}")
-            appendLine("  Otorisasi           : ${evaluation.authorization.status.name} (basis=${evaluation.authorization.basis?.name ?: "NONE"})")
+            val authTxt = if (
+                evaluation.authorization.status == AuthorizationStatus.AUTHORIZED &&
+                evaluation.authorization.basis != null &&
+                evaluation.authorization.basis != AuthorizationBasis.UNVERIFIED_THIRD_PARTY
+            ) evaluation.authorization.basis!!.name else "-"
+            appendLine("  Otorisasi           : $authTxt")
             appendLine("  Teknis              : ${evaluation.technical.status.name} (runtimeTested=${evaluation.technical.runtimeTested})")
             appendLine("  Alasan              : ${evaluation.primaryReason}")
             for (sig in evaluation.protectionIndications) {

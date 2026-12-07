@@ -43,8 +43,11 @@ import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
 import com.asaforge.core.split.OfflineLibraryStore
 import com.asaforge.core.split.SplitApkManager
+import com.asaforge.guard.policy.AuthorizationBasis
+import com.asaforge.guard.policy.AuthorizationStatus
 import com.asaforge.guard.policy.SignedTargetPack
 import com.asaforge.guard.policy.TargetAuthorizationPolicy
+import com.asaforge.guard.policy.TargetEvaluationReport
 import com.asaforge.guard.policy.TargetProfile
 import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.policy.TargetStatus
@@ -71,8 +74,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.0.2"
-        private const val APP_VERSION_CODE = 215
+        private const val APP_VERSION = "2.1.0"
+        private const val APP_VERSION_CODE = 216
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -1059,7 +1062,7 @@ class MainActivity : Activity() {
                 addView(infoRow("Baseline", if (entry.hasCleanBaseline) "Tersimpan" else "Belum ada"))
                 val rtText = if (eval.runtimeTested) "diuji" else "belum diuji"
                 addView(infoRow("Kebijakan", eval.policy.decision.name))
-                addView(infoRow("Otorisasi", "${eval.authorization.status.name} (${eval.authorization.basis?.name ?: "NONE"})"))
+                addView(infoRow("Otorisasi", formatAuthorizationLabel(eval)))
                 addView(infoRow("Teknis", "${eval.technical.status.name} ($rtText)"))
                 if (eval.protectionIndications.isNotEmpty()) {
                     addView(TextView(this@MainActivity).apply {
@@ -1535,7 +1538,7 @@ class MainActivity : Activity() {
                 ).apply { bottomMargin = dp(8) }
             })
             addView(infoRow("Kebijakan", eval.policy.decision.name))
-            addView(infoRow("Otorisasi", "${eval.authorization.status.name} (${eval.authorization.basis?.name ?: "NONE"})"))
+            addView(infoRow("Otorisasi", formatAuthorizationLabel(eval)))
             addView(infoRow("Teknis", eval.technical.status.name))
             if (eval.protectionIndications.isNotEmpty()) {
                 addView(TextView(this@MainActivity).apply {
@@ -2160,15 +2163,27 @@ class MainActivity : Activity() {
     }
 
     // ==================== TAB 4: SETTINGS ====================
+    private fun formatAuthorizationLabel(eval: TargetEvaluationReport): String {
+        if (eval.authorization.status != AuthorizationStatus.AUTHORIZED) return "-"
+        return when (eval.authorization.basis) {
+            AuthorizationBasis.SELF_OWNED_SANDBOX -> "Milik Sendiri"
+            AuthorizationBasis.OPEN_SOURCE_PERMISSIVE -> "Open-Source"
+            AuthorizationBasis.EXPLICIT_OWNER_AUTHORIZATION -> "Izin Pemilik"
+            else -> "-"
+        }
+    }
+
     private fun renderSettingsTab() {
-        // 1. Dynamic Target Registry
+        // 1. Dynamic Target Registry (compact summary + searchable manage dialog)
+        val externalDescs = targetRegistryStore.listAllDescriptors().filter { !it.builtIn }
         tabContentContainer.addView(sectionHeader("DYNAMIC TARGET REGISTRY"))
         tabContentContainer.addView(makeCard().apply {
+            addView(infoRow("Target Terdaftar", if (externalDescs.isEmpty()) "0 target" else "${externalDescs.size} target"))
             addView(TextView(this@MainActivity).apply {
                 text = "Impor file .aftarget atau .target.json untuk mendukung aplikasi baru."
-                textSize = 12f
+                textSize = 11.5f
                 setTextColor(palette.textSecondary)
-                setPadding(0, 0, 0, dp(10))
+                setPadding(0, dp(4), 0, dp(10))
             })
             addView(primaryActionButton(
                 label = "Impor Target (.aftarget / .target.json)",
@@ -2176,67 +2191,31 @@ class MainActivity : Activity() {
             ) {
                 launchTargetDescriptorPicker()
             })
-
-            val externalDescs = targetRegistryStore.listAllDescriptors().filter { !it.builtIn }
             if (externalDescs.isNotEmpty()) {
-                addView(TextView(this@MainActivity).apply {
-                    text = "Terdaftar (${externalDescs.size})"
-                    textSize = 11f
-                    setTypeface(null, Typeface.BOLD)
-                    setTextColor(palette.textMuted)
-                    setPadding(0, dp(8), 0, dp(5))
+                addView(secondaryActionButton(
+                    label = "Kelola Target Terdaftar (${externalDescs.size})",
+                    iconRes = R.drawable.ic_layers,
+                    accentColor = palette.infoFg
+                ) {
+                    showManageTargetsDialog()
                 })
-                for (d in externalDescs) {
-                    addView(LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                        background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 11)
-                        layoutParams = marginBottom(6)
-                        addView(LinearLayout(this@MainActivity).apply {
-                            orientation = LinearLayout.VERTICAL
-                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                            addView(TextView(this@MainActivity).apply {
-                                text = d.displayName
-                                textSize = 13f
-                                setTypeface(null, Typeface.BOLD)
-                                setTextColor(palette.textPrimary)
-                            })
-                            addView(TextView(this@MainActivity).apply {
-                                text = d.packageName
-                                textSize = 10.5f
-                                setTextColor(palette.textMuted)
-                            })
-                        })
-                        addView(iconChip("Hapus", R.drawable.ic_trash, palette.roseFg) {
-                            targetRegistryStore.removeUserDescriptor(d.packageName)
-                            LibraryAppScanner.clearCacheFor(d.packageName)
-                            showBanner("Target ${d.displayName} dihapus.", palette.textSecondary, R.drawable.ic_info)
-                            refreshLibrary(deepPkg = selectedLibraryPkg)
-                        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
-                    })
-                }
             }
         })
 
-        // 2. Trusted Publishers
+        // 2. Trusted Publishers (compact summary + scrollable manage dialog)
         val builtin = trustStore.getBuiltinFingerprints()
         val pinned = trustStore.getUserPinnedFingerprints()
         tabContentContainer.addView(sectionHeader("PENERBIT TEPERCAYA"))
         tabContentContainer.addView(makeCard().apply {
             addView(infoRow("Bawaan", "${builtin.size} kunci"))
             addView(infoRow("Disetujui Pengguna", "${pinned.size} kunci"))
-            for (fp in pinned) {
-                addView(secondaryActionButton(
-                    label = "Cabut ${fp.take(17)}...",
-                    iconRes = R.drawable.ic_trash,
-                    accentColor = palette.roseFg
-                ) {
-                    trustStore.unpinPublisherFingerprint(fp)
-                    logLine("Unpinned publisher $fp")
-                    refreshLibrary(deepPkg = selectedLibraryPkg)
-                })
-            }
+            addView(secondaryActionButton(
+                label = if (pinned.isEmpty()) "Lihat Kunci Penerbit (${builtin.size})" else "Kelola Penerbit (${builtin.size + pinned.size})",
+                iconRes = R.drawable.ic_shield_lock,
+                accentColor = palette.violetPrimary
+            ) {
+                showManagePublishersDialog()
+            })
         })
 
         // 3. About (clean & grounded)
@@ -2336,6 +2315,194 @@ class MainActivity : Activity() {
                 }
             }
         })
+    }
+
+    private fun showManageTargetsDialog() {
+        var dialogRef: AlertDialog? = null
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+        val searchBox = EditText(this).apply {
+            hint = "Cari target terdaftar..."
+            setHintTextColor(palette.textMuted)
+            setTextColor(palette.textPrimary)
+            textSize = 13f
+            isSingleLine = true
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 11)
+            layoutParams = marginBottom(10)
+        }
+        root.addView(searchBox)
+
+        val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.48f).toInt().coerceAtLeast(dp(220))
+            )
+            addView(listCol)
+        }
+        root.addView(scroll)
+
+        fun populate(query: String) {
+            listCol.removeAllViews()
+            val q = query.trim().lowercase()
+            val items = targetRegistryStore.listAllDescriptors()
+                .filter { !it.builtIn }
+                .filter { q.isEmpty() || it.displayName.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
+                .sortedBy { it.displayName.lowercase() }
+            if (items.isEmpty()) {
+                listCol.addView(TextView(this).apply {
+                    text = if (q.isEmpty()) "Belum ada target eksternal terdaftar." else "Tidak ada target cocok."
+                    textSize = 12.5f
+                    setTextColor(palette.textMuted)
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                })
+                return
+            }
+            for (d in items) {
+                listCol.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 11)
+                    layoutParams = marginBottom(6)
+                    addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        addView(TextView(this@MainActivity).apply {
+                            text = d.displayName
+                            textSize = 13f
+                            setTypeface(null, Typeface.BOLD)
+                            setTextColor(palette.textPrimary)
+                        })
+                        addView(TextView(this@MainActivity).apply {
+                            text = d.packageName
+                            textSize = 10.5f
+                            setTextColor(palette.textMuted)
+                        })
+                    })
+                    addView(iconChip("Hapus", R.drawable.ic_trash, palette.roseFg) {
+                        targetRegistryStore.removeUserDescriptor(d.packageName)
+                        LibraryAppScanner.clearCacheFor(d.packageName)
+                        showBanner("Target ${d.displayName} dihapus.", palette.textSecondary, R.drawable.ic_info)
+                        refreshLibrary(deepPkg = selectedLibraryPkg)
+                        populate(searchBox.text?.toString().orEmpty())
+                        if (targetRegistryStore.listAllDescriptors().none { !it.builtIn }) {
+                            dialogRef?.dismiss()
+                        }
+                    }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
+                })
+            }
+        }
+
+        populate("")
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) { populate(s?.toString().orEmpty()) }
+        })
+
+        dialogRef = AlertDialog.Builder(this)
+            .setTitle("Dynamic Target Registry")
+            .setView(root)
+            .setPositiveButton("Tutup", null)
+            .show()
+    }
+
+    private fun showManagePublishersDialog() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+        }
+        val listCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (resources.displayMetrics.heightPixels * 0.45f).toInt().coerceAtLeast(dp(200))
+            )
+            addView(listCol)
+        }
+        root.addView(scroll)
+
+        fun populate() {
+            listCol.removeAllViews()
+            val builtin = trustStore.getBuiltinFingerprints().sorted()
+            val pinned = trustStore.getUserPinnedFingerprints().sorted()
+
+            listCol.addView(TextView(this).apply {
+                text = "Penerbit Bawaan (${builtin.size})"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(palette.textMuted)
+                setPadding(0, dp(2), 0, dp(5))
+            })
+            for (fp in builtin) {
+                listCol.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 10)
+                    layoutParams = marginBottom(6)
+                    addView(TextView(this@MainActivity).apply {
+                        text = fp.take(26) + "..."
+                        textSize = 11f
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(palette.textPrimary)
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    addView(statusPill("Resmi", palette.emeraldFg, palette.emeraldBg))
+                })
+            }
+
+            listCol.addView(TextView(this).apply {
+                text = "Disetujui Pengguna (${pinned.size})"
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(palette.textMuted)
+                setPadding(0, dp(8), 0, dp(5))
+            })
+            if (pinned.isEmpty()) {
+                listCol.addView(TextView(this).apply {
+                    text = "Belum ada kunci penerbit tambahan."
+                    textSize = 12f
+                    setTextColor(palette.textMuted)
+                    setPadding(dp(2), dp(2), dp(2), dp(6))
+                })
+            } else {
+                for (fp in pinned) {
+                    listCol.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 10)
+                        layoutParams = marginBottom(6)
+                        addView(TextView(this@MainActivity).apply {
+                            text = fp.take(23) + "..."
+                            textSize = 11f
+                            typeface = Typeface.MONOSPACE
+                            setTextColor(palette.textPrimary)
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        })
+                        addView(iconChip("Cabut", R.drawable.ic_trash, palette.roseFg) {
+                            trustStore.unpinPublisherFingerprint(fp)
+                            logLine("Unpinned publisher $fp")
+                            showBanner("Kunci penerbit dicabut.", palette.textSecondary, R.drawable.ic_trash)
+                            refreshLibrary(deepPkg = selectedLibraryPkg)
+                            populate()
+                        }.apply { (layoutParams as LinearLayout.LayoutParams).marginEnd = 0 })
+                    })
+                }
+            }
+        }
+
+        populate()
+        AlertDialog.Builder(this)
+            .setTitle("Penerbit Tepercaya")
+            .setView(root)
+            .setPositiveButton("Tutup", null)
+            .show()
     }
 
     // ==================== CORE ACTIONS ====================

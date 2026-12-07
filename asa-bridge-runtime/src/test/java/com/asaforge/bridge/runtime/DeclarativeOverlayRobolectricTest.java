@@ -11,7 +11,9 @@ import android.widget.FrameLayout;
 import android.widget.Switch;
 
 import com.asaforge.bridge.runtime.overlay.AsaDeclarativeOverlayHost;
+import com.asaforge.bridge.runtime.overlay.AsaOfficialMarkView;
 import com.asaforge.bridge.sdk.AsaBridgeContext;
+import com.asaforge.bridge.sdk.AsaModuleEntry;
 import com.asaforge.bridge.sdk.AsaModulePreferences;
 
 import org.junit.Test;
@@ -76,6 +78,60 @@ public class DeclarativeOverlayRobolectricTest {
         AsaDeclarativeOverlayHost.detachFromActivity(activity);
         Shadows.shadowOf(activity.getMainLooper()).idle();
         assertTrue(content.getChildCount() < beforeDetach);
+    }
+
+    @Test
+    public void attachesOfficialAfMarkAndHostsCustomModderMenuView() throws Exception {
+        File tmpDir = Files.createTempDirectory("asa_custom_menu_robo").toFile();
+        AsaDeclarativeOverlayHost.setHostPreferences(new FileBackedModulePreferences(new File(tmpDir, "host.json")));
+
+        final Activity activity = Robolectric.buildActivity(Activity.class).create().start().resume().visible().get();
+        AsaBridgeContext fakeCtx = new AsaBridgeContext() {
+            @Override public int getAsaApiVersion() { return 3; }
+            @Override public String getModuleId() { return "com.asaforge.mod.custom_ui"; }
+            @Override public String getModuleVersion() { return "1.0.0"; }
+            @Override public String getTargetPackageName() { return "org.example.host"; }
+            @Override public Application getApplication() { return activity.getApplication(); }
+            @Override public String readDefaultConfigJson() { return "{}"; }
+            @Override public boolean loadNativeLibrary(String libBaseName) { return false; }
+            @Override public void logInfo(String message) {}
+            @Override public void logError(String message, Throwable error) {}
+        };
+        AsaModuleEntry customMod = new AsaModuleEntry() {
+            @Override public void onModuleInit(AsaBridgeContext context) {}
+            @Override public String getMenuTitle() { return "Custom Lab"; }
+            @Override
+            public android.view.View onCreateMenuView(Activity act, AsaBridgeContext ctx) {
+                android.widget.TextView tv = new android.widget.TextView(act);
+                tv.setTag("modder_custom_root");
+                tv.setText("MODDER_CUSTOM_MENU_OK");
+                return tv;
+            }
+        };
+
+        AsaDeclarativeOverlayHost.registerModuleEntry("com.asaforge.mod.custom_ui", "Custom Lab", customMod, fakeCtx);
+        AsaDeclarativeOverlayHost.attachToActivity(activity);
+        Shadows.shadowOf(activity.getMainLooper()).idle();
+
+        FrameLayout content = activity.findViewById(android.R.id.content);
+        AsaOfficialMarkView mark = findFirstOfficialMark(content);
+        assertNotNull("Official AF mark floating handle must be attached automatically", mark);
+        assertEquals("AF", mark.getContentDescription());
+
+        AsaDeclarativeOverlayHost.detachFromActivity(activity);
+        Shadows.shadowOf(activity.getMainLooper()).idle();
+    }
+
+    private static AsaOfficialMarkView findFirstOfficialMark(ViewGroup root) {
+        for (int i = 0; i < root.getChildCount(); i++) {
+            android.view.View child = root.getChildAt(i);
+            if (child instanceof AsaOfficialMarkView) return (AsaOfficialMarkView) child;
+            if (child instanceof ViewGroup) {
+                AsaOfficialMarkView found = findFirstOfficialMark((ViewGroup) child);
+                if (found != null) return found;
+            }
+        }
+        return null;
     }
 
     private static Switch findFirstSwitch(ViewGroup root) {

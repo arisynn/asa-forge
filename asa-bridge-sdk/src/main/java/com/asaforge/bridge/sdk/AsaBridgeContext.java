@@ -49,4 +49,7 @@ public interface AsaBridgeContext {
     default String getRuntimeDiagnosticsJson() { return "{}"; }
 
     default boolean isSafeModeActive() { return false; }
+
+    /** Minimizes the official AF floating menu back to the floating AF logo button. */
+    default void dismissFloatingMenu() {}
 }

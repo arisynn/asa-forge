@@ -77,7 +77,6 @@ public final class SpdToolkitModule implements AsaModuleEntry {
     };
 
     private volatile AsaBridgeContext bridgeCtx;
-    private volatile boolean expanded = false;
     private volatile int activeTab = 0; // 0=Hero, 1=Items, 2=Speed/Info
     private final AtomicInteger dispatchedOps = new AtomicInteger(0);
 
@@ -88,15 +87,24 @@ public final class SpdToolkitModule implements AsaModuleEntry {
     }
 
     @Override
+    public String getMenuTitle() {
+        return "Shattered PD";
+    }
+
+    @Override
+    public View onCreateMenuView(final Activity activity, final AsaBridgeContext ctx) {
+        this.bridgeCtx = ctx;
+        return buildCustomMenuRoot(activity, ctx);
+    }
+
+    @Override
     public void onActivityCreated(final Activity activity, final AsaBridgeContext ctx) {
         this.bridgeCtx = ctx;
-        attachOverlayPost(activity, ctx);
     }
 
     @Override
     public void onActivityResumed(final Activity activity, final AsaBridgeContext ctx) {
         this.bridgeCtx = ctx;
-        attachOverlayPost(activity, ctx);
         AsaModulePreferences prefs = ctx.getPreferences();
         if (prefs != null && prefs.getBoolean("auto_vitality", false)) {
             runOnSpdRenderThread(activity, new Runnable() {
@@ -124,248 +132,95 @@ public final class SpdToolkitModule implements AsaModuleEntry {
         return "SPD Toolkit Ready | ops=" + dispatchedOps.get() + " | renderThreadBridge=true";
     }
 
-    private void attachOverlayPost(final Activity activity, final AsaBridgeContext ctx) {
-        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
-        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
-        if (decor == null) return;
-        decor.post(new Runnable() {
+    private View buildCustomMenuRoot(final Activity activity, final AsaBridgeContext ctx) {
+        final float d = activity.getResources().getDisplayMetrics().density;
+
+        final LinearLayout panel = new LinearLayout(activity);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        // Live Status Line
+        final TextView statusLine = new TextView(activity);
+        statusLine.setText("Ready • Render-Thread Safe");
+        statusLine.setTextSize(10.5f);
+        statusLine.setTextColor(EMERALD_OK);
+        statusLine.setPadding(dp(d, 8), dp(d, 5), dp(d, 8), dp(d, 5));
+        statusLine.setBackground(pillBg(SURFACE_CARD, STROKE_SUBTLE, dp(d, 8)));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        slp.bottomMargin = dp(d, 8);
+        statusLine.setLayoutParams(slp);
+        panel.addView(statusLine);
+
+        // Tab Bar: Hero | Items | Speed & Info
+        final LinearLayout tabBar = new LinearLayout(activity);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        tlp.bottomMargin = dp(d, 8);
+        tabBar.setLayoutParams(tlp);
+        panel.addView(tabBar);
+
+        // Scrollable Body
+        final ScrollView bodyScroll = new ScrollView(activity);
+        bodyScroll.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ));
+        final LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.VERTICAL);
+        bodyScroll.addView(body);
+        panel.addView(bodyScroll);
+
+        final String[] tabTitles = new String[]{"Hero", "Items (13)", "Speed & Info"};
+        final Runnable[] renderRef = new Runnable[1];
+        renderRef[0] = new Runnable() {
             @Override
             public void run() {
-                attachOverlayNow(activity, ctx);
-            }
-        });
-    }
-
-    private void attachOverlayNow(final Activity activity, final AsaBridgeContext ctx) {
-        try {
-            if (activity.isFinishing() || activity.isDestroyed()) return;
-            ViewGroup root = activity.findViewById(android.R.id.content);
-            if (root == null) return;
-            View existing = root.findViewWithTag(OVERLAY_TAG);
-            if (existing != null) {
-                existing.bringToFront();
-                return;
-            }
-
-            final DisplayMetrics dm = activity.getResources().getDisplayMetrics();
-            final float d = dm.density;
-            final AsaModulePreferences prefs = ctx.getPreferences();
-
-            final FrameLayout container = new FrameLayout(activity);
-            container.setTag(OVERLAY_TAG);
-            container.setLayoutParams(new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            ));
-
-            // 1. Draggable Floating Pill (AF • SPD)
-            final TextView pill = new TextView(activity);
-            pill.setText("AF • SPD");
-            pill.setTextSize(11.5f);
-            pill.setTypeface(null, Typeface.BOLD);
-            pill.setTextColor(TEXT_PRIMARY);
-            pill.setGravity(Gravity.CENTER);
-            pill.setPadding(dp(d, 13), dp(d, 8), dp(d, 13), dp(d, 8));
-            pill.setBackground(pillBg(Color.parseColor("#E61A1230"), VIOLET_PRIMARY, dp(d, 22)));
-            final FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.START
-            );
-            int defLeft = Math.max(dp(d, 12), dm.widthPixels - dp(d, 108));
-            int defTop = dp(d, 56);
-            if (prefs != null && prefs.contains("pill_x") && prefs.contains("pill_y")) {
-                pillLp.leftMargin = clamp((int) prefs.getDouble("pill_x", defLeft), dp(d, 8), Math.max(dp(d, 8), dm.widthPixels - dp(d, 88)));
-                pillLp.topMargin = clamp((int) prefs.getDouble("pill_y", defTop), dp(d, 24), Math.max(dp(d, 24), dm.heightPixels - dp(d, 64)));
-            } else {
-                pillLp.leftMargin = defLeft;
-                pillLp.topMargin = defTop;
-            }
-            pill.setLayoutParams(pillLp);
-
-            // 2. Responsive Mod Panel
-            final boolean isLandscape = dm.widthPixels > dm.heightPixels;
-            int panelW = isLandscape ? Math.min(dp(d, 460), (int) (dm.widthPixels * 0.78f)) : Math.min(dp(d, 340), (int) (dm.widthPixels * 0.90f));
-            int panelH = isLandscape ? Math.min(dp(d, 310), (int) (dm.heightPixels * 0.86f)) : Math.min(dp(d, 480), (int) (dm.heightPixels * 0.76f));
-
-            final LinearLayout panel = new LinearLayout(activity);
-            panel.setOrientation(LinearLayout.VERTICAL);
-            panel.setBackground(pillBg(BG_OBSIDIAN, STROKE_SUBTLE, dp(d, 16)));
-            panel.setPadding(dp(d, 12), dp(d, 10), dp(d, 12), dp(d, 10));
-            panel.setLayoutParams(new FrameLayout.LayoutParams(panelW, panelH, Gravity.CENTER));
-            panel.setVisibility(expanded ? View.VISIBLE : View.GONE);
-            pill.setVisibility(expanded ? View.GONE : View.VISIBLE);
-
-            // Panel Header
-            LinearLayout hdr = new LinearLayout(activity);
-            hdr.setOrientation(LinearLayout.HORIZONTAL);
-            hdr.setGravity(Gravity.CENTER_VERTICAL);
-            hdr.setPadding(dp(d, 2), 0, dp(d, 2), dp(d, 6));
-
-            TextView title = new TextView(activity);
-            title.setText("ASA FORGE • SHATTERED PD");
-            title.setTextSize(11.5f);
-            title.setTypeface(null, Typeface.BOLD);
-            title.setLetterSpacing(0.06f);
-            title.setTextColor(LILAC_SOFT);
-            title.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            hdr.addView(title);
-
-            TextView minBtn = new TextView(activity);
-            minBtn.setText("Minimize");
-            minBtn.setTextSize(11f);
-            minBtn.setTypeface(null, Typeface.BOLD);
-            minBtn.setTextColor(TEXT_PRIMARY);
-            minBtn.setPadding(dp(d, 10), dp(d, 4), dp(d, 10), dp(d, 4));
-            minBtn.setBackground(pillBg(SURFACE_ELEVATED, STROKE_SUBTLE, dp(d, 10)));
-            minBtn.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    expanded = false;
-                    panel.setVisibility(View.GONE);
-                    pill.setVisibility(View.VISIBLE);
+                tabBar.removeAllViews();
+                for (int i = 0; i < tabTitles.length; i++) {
+                    final int idx = i;
+                    TextView tabBtn = new TextView(activity);
+                    tabBtn.setText(tabTitles[i]);
+                    tabBtn.setTextSize(11f);
+                    tabBtn.setTypeface(null, Typeface.BOLD);
+                    tabBtn.setGravity(Gravity.CENTER);
+                    tabBtn.setTextColor(idx == activeTab ? TEXT_PRIMARY : TEXT_SECONDARY);
+                    tabBtn.setPadding(dp(d, 8), dp(d, 6), dp(d, 8), dp(d, 6));
+                    tabBtn.setBackground(pillBg(
+                        idx == activeTab ? VIOLET_PRIMARY : SURFACE_CARD,
+                        idx == activeTab ? VIOLET_PRIMARY : STROKE_SUBTLE,
+                        dp(d, 10)
+                    ));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    if (i > 0) lp.leftMargin = dp(d, 6);
+                    tabBtn.setLayoutParams(lp);
+                    tabBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            activeTab = idx;
+                            renderRef[0].run();
+                        }
+                    });
+                    tabBar.addView(tabBtn);
                 }
-            });
-            hdr.addView(minBtn);
-            panel.addView(hdr);
 
-            // Live Status Line
-            final TextView statusLine = new TextView(activity);
-            statusLine.setText("Ready • Render-Thread Safe • 0 overlay permission");
-            statusLine.setTextSize(10.5f);
-            statusLine.setTextColor(EMERALD_OK);
-            statusLine.setPadding(dp(d, 8), dp(d, 5), dp(d, 8), dp(d, 5));
-            statusLine.setBackground(pillBg(SURFACE_CARD, STROKE_SUBTLE, dp(d, 8)));
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            slp.bottomMargin = dp(d, 8);
-            statusLine.setLayoutParams(slp);
-            panel.addView(statusLine);
-
-            // Tab Bar: Hero | Items | Speed & Info
-            final LinearLayout tabBar = new LinearLayout(activity);
-            tabBar.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            tlp.bottomMargin = dp(d, 8);
-            tabBar.setLayoutParams(tlp);
-            panel.addView(tabBar);
-
-            // Scrollable Body
-            final ScrollView bodyScroll = new ScrollView(activity);
-            bodyScroll.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            ));
-            final LinearLayout body = new LinearLayout(activity);
-            body.setOrientation(LinearLayout.VERTICAL);
-            bodyScroll.addView(body);
-            panel.addView(bodyScroll);
-
-            final String[] tabTitles = new String[]{"Hero", "Items (13)", "Speed & Info"};
-            final Runnable[] renderRef = new Runnable[1];
-            renderRef[0] = new Runnable() {
-                @Override
-                public void run() {
-                    tabBar.removeAllViews();
-                    for (int i = 0; i < tabTitles.length; i++) {
-                        final int idx = i;
-                        TextView tabBtn = new TextView(activity);
-                        tabBtn.setText(tabTitles[i]);
-                        tabBtn.setTextSize(11f);
-                        tabBtn.setTypeface(null, Typeface.BOLD);
-                        tabBtn.setGravity(Gravity.CENTER);
-                        tabBtn.setTextColor(idx == activeTab ? TEXT_PRIMARY : TEXT_SECONDARY);
-                        tabBtn.setPadding(dp(d, 8), dp(d, 6), dp(d, 8), dp(d, 6));
-                        tabBtn.setBackground(pillBg(
-                            idx == activeTab ? VIOLET_PRIMARY : SURFACE_CARD,
-                            idx == activeTab ? VIOLET_PRIMARY : STROKE_SUBTLE,
-                            dp(d, 10)
-                        ));
-                        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                        if (i > 0) lp.leftMargin = dp(d, 6);
-                        tabBtn.setLayoutParams(lp);
-                        tabBtn.setOnClickListener(new View.OnClickListener() {
-                            @Override
-                            public void onClick(View v) {
-                                activeTab = idx;
-                                renderRef[0].run();
-                            }
-                        });
-                        tabBar.addView(tabBtn);
-                    }
-
-                    body.removeAllViews();
-                    if (activeTab == 0) {
-                        renderHeroTab(activity, ctx, body, statusLine, d);
-                    } else if (activeTab == 1) {
-                        renderItemsTab(activity, body, statusLine, d);
-                    } else {
-                        renderSpeedAndInfoTab(activity, ctx, body, statusLine, d);
-                    }
+                body.removeAllViews();
+                if (activeTab == 0) {
+                    renderHeroTab(activity, ctx, body, statusLine, d);
+                } else if (activeTab == 1) {
+                    renderItemsTab(activity, body, statusLine, d);
+                } else {
+                    renderSpeedAndInfoTab(activity, ctx, body, statusLine, d);
                 }
-            };
-            renderRef[0].run();
-
-            // Drag & Tap Handler with Magnetic Edge Snap on Pill
-            pill.setOnTouchListener(new View.OnTouchListener() {
-                private float downRawX, downRawY;
-                private int startLeft, startTop;
-                private boolean dragging;
-
-                @Override
-                public boolean onTouch(View v, MotionEvent ev) {
-                    switch (ev.getActionMasked()) {
-                        case MotionEvent.ACTION_DOWN:
-                            downRawX = ev.getRawX();
-                            downRawY = ev.getRawY();
-                            startLeft = pillLp.leftMargin;
-                            startTop = pillLp.topMargin;
-                            dragging = false;
-                            return true;
-                        case MotionEvent.ACTION_MOVE:
-                            int dx = (int) (ev.getRawX() - downRawX);
-                            int dy = (int) (ev.getRawY() - downRawY);
-                            if (Math.abs(dx) > dp(d, 6) || Math.abs(dy) > dp(d, 6)) {
-                                dragging = true;
-                            }
-                            if (dragging) {
-                                int maxX = Math.max(dp(d, 8), dm.widthPixels - v.getWidth() - dp(d, 8));
-                                int maxY = Math.max(dp(d, 24), dm.heightPixels - v.getHeight() - dp(d, 24));
-                                pillLp.leftMargin = clamp(startLeft + dx, dp(d, 8), maxX);
-                                pillLp.topMargin = clamp(startTop + dy, dp(d, 24), maxY);
-                                v.setLayoutParams(pillLp);
-                            }
-                            return true;
-                        case MotionEvent.ACTION_UP:
-                            if (!dragging) {
-                                expanded = true;
-                                pill.setVisibility(View.GONE);
-                                panel.setVisibility(View.VISIBLE);
-                                renderRef[0].run();
-                            } else {
-                                int maxX = Math.max(dp(d, 8), dm.widthPixels - v.getWidth() - dp(d, 8));
-                                int snapX = (pillLp.leftMargin + v.getWidth() / 2 < dm.widthPixels / 2) ? dp(d, 8) : maxX;
-                                pillLp.leftMargin = snapX;
-                                v.setLayoutParams(pillLp);
-                                if (prefs != null) {
-                                    prefs.putDouble("pill_x", snapX);
-                                    prefs.putDouble("pill_y", pillLp.topMargin);
-                                }
-                            }
-                            return true;
-                    }
-                    return false;
-                }
-            });
-
-            container.addView(pill);
-            container.addView(panel);
-            root.addView(container);
-        } catch (Throwable t) {
-            ctx.logError("Failed to attach SPD overlay", t);
-        }
+            }
+        };
+        renderRef[0].run();
+        return panel;
     }
 
     // ==================== TAB 1: HERO VITALITY & RESOURCES ====================

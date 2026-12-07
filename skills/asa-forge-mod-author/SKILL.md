@@ -111,10 +111,13 @@ Confirm output shows `TargetStatus: SUPPORTED | CanPatch: true` before continuin
 Implement `com.asaforge.bridge.sdk.AsaModuleEntry` (compile against `asa-bridge-sdk` as `compileOnly`):
 
 - **`onModuleInit(AsaBridgeContext ctx)`**: lightweight state setup, read `ctx.getPreferences()` or `ctx.readDefaultConfigJson()`, never touch UI or block startup.
-- **`onActivityResumed(Activity activity, AsaBridgeContext ctx)`**:
-  - For `JVM_APP_COMPONENT_FACTORY` targets (`supportsLuaHost = false`): attach an Activity-scoped floating trigger/panel onto `activity.getWindow().getDecorView()` via `decorView.post(...)` (zero `SYSTEM_ALERT_WINDOW` permission required).
-  - For `LUA_HOST_ADAPTER` / `EXPLICIT_ASA_BRIDGE` targets (`supportsLuaHost = true`): register declarative overlays via `ctx.registerDeclarativeOverlay(json)` and send commands via `ctx.dispatchHostCommand(...)`.
-- **`onActivityDestroyed(Activity activity)`**: detach views and clear Activity references to prevent leaks.
+- **`onCreateMenuView(Activity activity, AsaBridgeContext ctx)` & `getMenuTitle()`**:
+  - Asa Forge automatically attaches the **official AF logo floating button** to every patched app (zero `SYSTEM_ALERT_WINDOW`, zero boilerplate pill needed).
+  - Return ANY custom Android `View` (custom layout, styling, tabs, controls, Canvas) from `onCreateMenuView(...)` to fully customize the floating menu content!
+  - Or return `null` and call `ctx.registerDeclarativeOverlay(json)` if you prefer schema-driven JSON controls.
+  - Call `ctx.dismissFloatingMenu()` anytime to collapse the menu back to the official AF logo button.
+- **`onActivityResumed(Activity activity, AsaBridgeContext ctx)`**: lightweight lifecycle sync (do NOT attach duplicate floating pills when implementing `onCreateMenuView`).
+- **`onActivityDestroyed(Activity activity)`**: clear Activity references and handlers to prevent leaks.
 - **Thread safety**: If mutating game-engine state (e.g., libGDX), dispatch mutations onto the engine's render/update thread (e.g., `Game.runOnRenderThread(Callback)` via dynamic `Proxy`) rather than mutating directly on the Android main UI thread.
 - **Fault isolation**: Wrap every reflective lookup and hook invocation in `try/catch (Throwable)` and report errors via `ctx.logError(...)`. Unhandled crashes trip **Safe Mode Recovery**.
 - **Native `.so` (optional)**: If shipping native ARM64 code, link with `-Wl,-z,max-page-size=16384` (16 KB ELF alignment required on Android 15/16) and ensure zero filename collision with existing target `.so` files or `libasa_bridge_native.so`.

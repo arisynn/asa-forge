@@ -30,6 +30,7 @@ import android.widget.TextView;
 import com.asaforge.bridge.runtime.AsaRuntimeCoordinator;
 import com.asaforge.bridge.sdk.AsaBridgeContext;
 import com.asaforge.bridge.sdk.AsaCommandCallback;
+import com.asaforge.bridge.sdk.AsaModuleEntry;
 import com.asaforge.bridge.sdk.AsaModulePreferences;
 
 import org.json.JSONArray;
@@ -71,18 +72,21 @@ public final class AsaDeclarativeOverlayHost {
         final String moduleId;
         final String title;
         final JSONObject schema;
+        final AsaModuleEntry moduleEntry;
         final AsaBridgeContext context;
 
-        RegisteredPanel(String moduleId, String title, JSONObject schema, AsaBridgeContext context) {
+        RegisteredPanel(String moduleId, String title, JSONObject schema, AsaModuleEntry moduleEntry, AsaBridgeContext context) {
             this.moduleId = moduleId;
             this.title = title;
             this.schema = schema;
+            this.moduleEntry = moduleEntry;
             this.context = context;
         }
     }
 
     private static final Map<String, RegisteredPanel> panels = new LinkedHashMap<>();
     private static final WeakHashMap<Activity, View> attachedRoots = new WeakHashMap<>();
+    private static final WeakHashMap<Activity, Runnable> dismissActions = new WeakHashMap<>();
     private static final LinkedList<String> commandHistory = new LinkedList<>();
     private static volatile AsaModulePreferences hostPrefs = null;
     private static volatile boolean panelExpanded = false;
@@ -99,11 +103,47 @@ public final class AsaDeclarativeOverlayHost {
         try {
             JSONObject obj = new JSONObject(schemaJson);
             String title = obj.optString("title", moduleId);
-            panels.put(moduleId, new RegisteredPanel(moduleId, title, obj, ctx));
+            RegisteredPanel prev = panels.get(moduleId);
+            AsaModuleEntry existingEntry = prev != null ? prev.moduleEntry : null;
+            panels.put(moduleId, new RegisteredPanel(moduleId, title, obj, existingEntry, ctx));
             return true;
         } catch (Throwable t) {
             ctx.logError("Invalid declarative overlay schema", t);
             return false;
+        }
+    }
+
+    public static synchronized void registerModuleEntry(
+        String moduleId,
+        String fallbackName,
+        AsaModuleEntry entry,
+        AsaBridgeContext ctx
+    ) {
+        if (moduleId == null || entry == null || ctx == null) return;
+        String customTitle = null;
+        try {
+            customTitle = entry.getMenuTitle();
+        } catch (Throwable ignored) {}
+        RegisteredPanel prev = panels.get(moduleId);
+        String resolvedTitle = (customTitle != null && !customTitle.trim().isEmpty())
+            ? customTitle.trim()
+            : (prev != null && prev.title != null && !prev.title.trim().isEmpty()
+                ? prev.title
+                : (fallbackName != null && !fallbackName.trim().isEmpty() ? fallbackName : moduleId));
+        JSONObject existingSchema = prev != null ? prev.schema : null;
+        panels.put(moduleId, new RegisteredPanel(moduleId, resolvedTitle, existingSchema, entry, ctx));
+    }
+
+    public static void dismissMenu() {
+        panelExpanded = false;
+        List<Runnable> actions;
+        synchronized (AsaDeclarativeOverlayHost.class) {
+            actions = new ArrayList<>(dismissActions.values());
+        }
+        for (Runnable r : actions) {
+            try {
+                r.run();
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -157,49 +197,41 @@ public final class AsaDeclarativeOverlayHost {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 ));
 
-                // 1. Draggable Minimized AF Pill Handle (restores saved coordinates + magnetic edge snap)
-                final TextView fab = new TextView(activity);
-                boolean safeMode = AsaRuntimeCoordinator.isSafeModeActive();
-                fab.setText(safeMode ? "AF • SAFE" : ("AF • " + snapshot.size()));
-                fab.setTextSize(11.5f);
-                fab.setTypeface(null, Typeface.BOLD);
-                fab.setTextColor(TEXT_PRIMARY);
-                fab.setGravity(Gravity.CENTER);
-                fab.setPadding(dp(d, 14), dp(d, 9), dp(d, 14), dp(d, 9));
-                fab.setBackground(pillBg(
-                    Color.parseColor("#E61A1230"),
-                    safeMode ? AMBER_WARN : VIOLET_PRIMARY,
-                    dp(d, 22)
-                ));
+                // 1. Official Asa Forge Logo Floating Button (pure AF monogram, zero text clutter)
+                final boolean safeMode = AsaRuntimeCoordinator.isSafeModeActive();
+                final AsaOfficialMarkView fab = new AsaOfficialMarkView(activity, true, safeMode);
+                fab.setContentDescription("AF");
+                fab.setElevation(dp(d, 10));
+                int fabSize = dp(d, 46);
                 final FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    fabSize,
+                    fabSize,
                     Gravity.TOP | Gravity.START
                 );
-                int defaultLeft = Math.max(dp(d, 12), dm.widthPixels - dp(d, 96));
-                int defaultTop = dp(d, 68);
+                int defaultLeft = Math.max(dp(d, 12), dm.widthPixels - fabSize - dp(d, 14));
+                int defaultTop = dp(d, 64);
                 AsaModulePreferences hp = hostPrefs;
                 if (hp != null && hp.contains("pill_x") && hp.contains("pill_y")) {
-                    fabLp.leftMargin = clamp((int) hp.getDouble("pill_x", defaultLeft), dp(d, 8), Math.max(dp(d, 8), dm.widthPixels - dp(d, 80)));
-                    fabLp.topMargin = clamp((int) hp.getDouble("pill_y", defaultTop), dp(d, 32), Math.max(dp(d, 32), dm.heightPixels - dp(d, 80)));
+                    fabLp.leftMargin = clamp((int) hp.getDouble("pill_x", defaultLeft), dp(d, 8), Math.max(dp(d, 8), dm.widthPixels - fabSize - dp(d, 8)));
+                    fabLp.topMargin = clamp((int) hp.getDouble("pill_y", defaultTop), dp(d, 28), Math.max(dp(d, 28), dm.heightPixels - fabSize - dp(d, 28)));
                 } else {
                     fabLp.leftMargin = defaultLeft;
                     fabLp.topMargin = defaultTop;
                 }
                 fab.setLayoutParams(fabLp);
 
-                // 2. Expandable Responsive Panel (Portrait Single-Column / Landscape Dual-Pane)
+                // 2. Expandable Responsive Floating Menu Container (100% customizable by modder)
                 final int maxPanelW = isLandscape
                     ? Math.min(dp(d, 540), (int) (dm.widthPixels * 0.86f))
-                    : Math.min(dp(d, 344), (int) (dm.widthPixels * 0.90f));
+                    : Math.min(dp(d, 348), (int) (dm.widthPixels * 0.92f));
                 final int maxPanelH = isLandscape
-                    ? Math.min(dp(d, 330), (int) (dm.heightPixels * 0.86f))
-                    : Math.min(dp(d, 480), (int) (dm.heightPixels * 0.78f));
+                    ? Math.min(dp(d, 340), (int) (dm.heightPixels * 0.88f))
+                    : Math.min(dp(d, 500), (int) (dm.heightPixels * 0.80f));
 
                 final LinearLayout panel = new LinearLayout(activity);
                 panel.setOrientation(LinearLayout.VERTICAL);
                 panel.setBackground(pillBg(BG_OBSIDIAN, STROKE_SUBTLE, dp(d, 18)));
-                panel.setPadding(dp(d, 12), dp(d, 12), dp(d, 12), dp(d, 12));
+                panel.setPadding(dp(d, 10), dp(d, 9), dp(d, 10), dp(d, 10));
                 double savedOpacity = (hp != null) ? hp.getDouble("panel_opacity", 0.96) : 0.96;
                 panel.setAlpha((float) Math.max(0.70, Math.min(1.0, savedOpacity)));
                 final FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
@@ -211,28 +243,65 @@ public final class AsaDeclarativeOverlayHost {
                 panel.setVisibility(panelExpanded ? View.VISIBLE : View.GONE);
                 fab.setVisibility(panelExpanded ? View.GONE : View.VISIBLE);
 
-                // Panel Header
+                final Runnable dismissLocal = new Runnable() {
+                    @Override
+                    public void run() {
+                        activity.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                panelExpanded = false;
+                                panel.setVisibility(View.GONE);
+                                fab.setVisibility(View.VISIBLE);
+                            }
+                        });
+                    }
+                };
+                synchronized (AsaDeclarativeOverlayHost.class) {
+                    dismissActions.put(activity, dismissLocal);
+                }
+
+                // Minimal Branded Header Bar: Official AF mini-mark + active title + Info + Minimize
                 final LinearLayout header = new LinearLayout(activity);
                 header.setOrientation(LinearLayout.HORIZONTAL);
                 header.setGravity(Gravity.CENTER_VERTICAL);
-                header.setPadding(dp(d, 4), 0, dp(d, 4), dp(d, 8));
+                header.setPadding(dp(d, 2), 0, dp(d, 2), dp(d, 6));
 
-                TextView brandTitle = new TextView(activity);
-                brandTitle.setText("ASA FORGE OVERLAY v2");
-                brandTitle.setTextSize(12f);
-                brandTitle.setTypeface(null, Typeface.BOLD);
-                brandTitle.setLetterSpacing(0.08f);
-                brandTitle.setTextColor(LILAC_SOFT);
-                brandTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                header.addView(brandTitle);
+                AsaOfficialMarkView miniMark = new AsaOfficialMarkView(activity, false, safeMode);
+                LinearLayout.LayoutParams markLp = new LinearLayout.LayoutParams(dp(d, 26), dp(d, 17));
+                markLp.rightMargin = dp(d, 8);
+                miniMark.setLayoutParams(markLp);
+                header.addView(miniMark);
+
+                final TextView headerTitle = new TextView(activity);
+                headerTitle.setText(snapshot.isEmpty() ? "Asa Forge" : snapshot.get(0).title);
+                headerTitle.setTextSize(12f);
+                headerTitle.setTypeface(null, Typeface.BOLD);
+                headerTitle.setTextColor(TEXT_PRIMARY);
+                headerTitle.setSingleLine(true);
+                headerTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                header.addView(headerTitle);
+
+                final TextView infoToggleBtn = new TextView(activity);
+                infoToggleBtn.setText("AF");
+                infoToggleBtn.setTextSize(10.5f);
+                infoToggleBtn.setTypeface(null, Typeface.BOLD);
+                infoToggleBtn.setTextColor(TEXT_SECONDARY);
+                infoToggleBtn.setPadding(dp(d, 9), dp(d, 4), dp(d, 9), dp(d, 4));
+                infoToggleBtn.setBackground(pillBg(SURFACE_ELEVATED, STROKE_SUBTLE, dp(d, 9)));
+                LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                infoLp.rightMargin = dp(d, 6);
+                infoToggleBtn.setLayoutParams(infoLp);
+                header.addView(infoToggleBtn);
 
                 TextView minBtn = new TextView(activity);
-                minBtn.setText("Minimize");
-                minBtn.setTextSize(11f);
+                minBtn.setText("✕");
+                minBtn.setTextSize(11.5f);
                 minBtn.setTypeface(null, Typeface.BOLD);
                 minBtn.setTextColor(TEXT_PRIMARY);
-                minBtn.setPadding(dp(d, 10), dp(d, 5), dp(d, 10), dp(d, 5));
-                minBtn.setBackground(pillBg(SURFACE_ELEVATED, STROKE_SUBTLE, dp(d, 10)));
+                minBtn.setPadding(dp(d, 9), dp(d, 3), dp(d, 9), dp(d, 3));
+                minBtn.setBackground(pillBg(SURFACE_ELEVATED, STROKE_SUBTLE, dp(d, 9)));
                 minBtn.setOnClickListener(new View.OnClickListener() {
                     @Override
                     public void onClick(View v) {
@@ -244,11 +313,11 @@ public final class AsaDeclarativeOverlayHost {
                 header.addView(minBtn);
                 panel.addView(header);
 
-                // Live Command Feedback Status Line
+                // Declarative feedback line (shown only for Declarative JSON & AF Info tabs; hidden when modder provides custom View)
                 final TextView statusLine = new TextView(activity);
                 statusLine.setText(safeMode
                     ? "SAFE MODE ACTIVE — Check AF tab to recover"
-                    : "Ready • Persistent Prefs • 0 overlay permission");
+                    : "Ready");
                 statusLine.setTextSize(10.5f);
                 statusLine.setTextColor(safeMode ? AMBER_WARN : TEXT_SECONDARY);
                 statusLine.setPadding(dp(d, 8), dp(d, 5), dp(d, 8), dp(d, 5));
@@ -257,89 +326,180 @@ public final class AsaDeclarativeOverlayHost {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 );
-                stLp.bottomMargin = dp(d, 8);
+                stLp.bottomMargin = dp(d, 7);
                 statusLine.setLayoutParams(stLp);
                 panel.addView(statusLine);
 
-                // Main Content Area: Portrait = top tab row + scroll; Landscape = left tab rail + right scroll
+                // Module Switcher Bar (shown cleanly ONLY when >1 module is registered)
                 final LinearLayout tabContainer = new LinearLayout(activity);
-                tabContainer.setOrientation(isLandscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+                tabContainer.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                );
+                trLp.bottomMargin = dp(d, 7);
+                tabContainer.setLayoutParams(trLp);
+                tabContainer.setVisibility(snapshot.size() > 1 ? View.VISIBLE : View.GONE);
+                panel.addView(tabContainer);
 
-                final LinearLayout bodyCol = new LinearLayout(activity);
-                bodyCol.setOrientation(LinearLayout.VERTICAL);
-                ScrollView scroll = new ScrollView(activity);
-                scroll.addView(bodyCol);
+                // Flexible Content Host: hosts either modder's 100% custom View OR scrollable Declarative/Info content
+                final FrameLayout contentHost = new FrameLayout(activity);
+                contentHost.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                ));
+                panel.addView(contentHost);
 
-                if (isLandscape) {
-                    LinearLayout split = new LinearLayout(activity);
-                    split.setOrientation(LinearLayout.HORIZONTAL);
-                    split.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-                    LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(dp(d, 114), ViewGroup.LayoutParams.MATCH_PARENT);
-                    railLp.rightMargin = dp(d, 8);
-                    tabContainer.setLayoutParams(railLp);
-                    scroll.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-                    split.addView(tabContainer);
-                    split.addView(scroll);
-                    panel.addView(split);
-                } else {
-                    LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                    );
-                    trLp.bottomMargin = dp(d, 8);
-                    tabContainer.setLayoutParams(trLp);
-                    scroll.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-                    panel.addView(tabContainer);
-                    panel.addView(scroll);
-                }
-
-                // Total tabs = registered module panels + 1 built-in "AF" Diagnostics/Safe-Mode tab
                 final int totalTabs = snapshot.size() + 1;
+                final int sysTabIdx = snapshot.size();
+                if (selectedTabIdx >= totalTabs) selectedTabIdx = 0;
+
                 final Runnable[] renderTabRef = new Runnable[1];
                 renderTabRef[0] = new Runnable() {
                     @Override
                     public void run() {
                         if (selectedTabIdx >= totalTabs) selectedTabIdx = 0;
-                        tabContainer.removeAllViews();
-                        for (int i = 0; i < totalTabs; i++) {
-                            final int idx = i;
-                            boolean isSysTab = (i == snapshot.size());
-                            String title = isSysTab ? "AF Info" : snapshot.get(i).title;
-                            TextView tab = new TextView(activity);
-                            tab.setText(title);
-                            tab.setTextSize(10.5f);
-                            tab.setTypeface(null, Typeface.BOLD);
-                            tab.setGravity(Gravity.CENTER);
-                            boolean sel = (i == selectedTabIdx);
-                            tab.setTextColor(sel ? TEXT_PRIMARY : TEXT_SECONDARY);
-                            tab.setPadding(dp(d, 7), dp(d, 6), dp(d, 7), dp(d, 6));
-                            tab.setBackground(pillBg(
-                                sel ? VIOLET_PRIMARY : SURFACE_CARD,
-                                sel ? VIOLET_PRIMARY : STROKE_SUBTLE,
-                                dp(d, 9)
-                            ));
-                            LinearLayout.LayoutParams tlp = isLandscape
-                                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                            if (isLandscape) tlp.bottomMargin = dp(d, 5);
-                            else if (i < totalTabs - 1) tlp.rightMargin = dp(d, 5);
-                            tab.setLayoutParams(tlp);
-                            tab.setOnClickListener(new View.OnClickListener() {
-                                @Override
-                                public void onClick(View v) {
-                                    selectedTabIdx = idx;
-                                    renderTabRef[0].run();
-                                }
-                            });
-                            tabContainer.addView(tab);
-                        }
-                        bodyCol.removeAllViews();
-                        if (selectedTabIdx == snapshot.size()) {
-                            renderSystemDiagnosticsTab(activity, bodyCol, panel, statusLine, d);
+                        boolean viewingSys = (selectedTabIdx == sysTabIdx);
+                        infoToggleBtn.setTextColor(viewingSys ? TEXT_PRIMARY : TEXT_SECONDARY);
+                        infoToggleBtn.setBackground(pillBg(
+                            viewingSys ? VIOLET_PRIMARY : SURFACE_ELEVATED,
+                            viewingSys ? VIOLET_PRIMARY : STROKE_SUBTLE,
+                            dp(d, 9)
+                        ));
+
+                        if (snapshot.size() > 1) {
+                            tabContainer.setVisibility(View.VISIBLE);
+                            tabContainer.removeAllViews();
+                            for (int i = 0; i < snapshot.size(); i++) {
+                                final int idx = i;
+                                TextView tab = new TextView(activity);
+                                tab.setText(snapshot.get(i).title);
+                                tab.setTextSize(10.5f);
+                                tab.setTypeface(null, Typeface.BOLD);
+                                tab.setGravity(Gravity.CENTER);
+                                tab.setSingleLine(true);
+                                boolean sel = (i == selectedTabIdx);
+                                tab.setTextColor(sel ? TEXT_PRIMARY : TEXT_SECONDARY);
+                                tab.setPadding(dp(d, 7), dp(d, 5), dp(d, 7), dp(d, 5));
+                                tab.setBackground(pillBg(
+                                    sel ? VIOLET_PRIMARY : SURFACE_CARD,
+                                    sel ? VIOLET_PRIMARY : STROKE_SUBTLE,
+                                    dp(d, 9)
+                                ));
+                                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                                if (i < snapshot.size() - 1) tlp.rightMargin = dp(d, 5);
+                                tab.setLayoutParams(tlp);
+                                tab.setOnClickListener(new View.OnClickListener() {
+                                    @Override
+                                    public void onClick(View v) {
+                                        selectedTabIdx = idx;
+                                        renderTabRef[0].run();
+                                    }
+                                });
+                                tabContainer.addView(tab);
+                            }
                         } else {
-                            renderSchemaControls(activity, snapshot.get(selectedTabIdx), bodyCol, statusLine, d, renderTabRef[0]);
+                            tabContainer.setVisibility(View.GONE);
                         }
+
+                        contentHost.removeAllViews();
+                        if (viewingSys || snapshot.isEmpty()) {
+                            headerTitle.setText("Asa Forge • Runtime");
+                            statusLine.setVisibility(safeMode ? View.VISIBLE : View.GONE);
+                            ScrollView sv = new ScrollView(activity);
+                            sv.setLayoutParams(new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                            ));
+                            LinearLayout bodyCol = new LinearLayout(activity);
+                            bodyCol.setOrientation(LinearLayout.VERTICAL);
+                            sv.addView(bodyCol);
+                            renderSystemDiagnosticsTab(activity, bodyCol, panel, statusLine, d);
+                            contentHost.addView(sv);
+                            return;
+                        }
+
+                        RegisteredPanel rp = snapshot.get(selectedTabIdx);
+                        headerTitle.setText(rp.title);
+
+                        // 1. Modder Custom View (100% customizable menu content!)
+                        View customView = null;
+                        if (rp.moduleEntry != null) {
+                            try {
+                                customView = rp.moduleEntry.onCreateMenuView(activity, rp.context);
+                            } catch (Throwable t) {
+                                rp.context.logError("onCreateMenuView failed for " + rp.moduleId, t);
+                                TextView errTv = new TextView(activity);
+                                errTv.setText("Menu modul gagal dimuat: " + t.getClass().getSimpleName());
+                                errTv.setTextColor(ROSE_ERR);
+                                errTv.setTextSize(11.5f);
+                                errTv.setPadding(dp(d, 8), dp(d, 8), dp(d, 8), dp(d, 8));
+                                customView = errTv;
+                            }
+                        }
+
+                        if (customView != null) {
+                            statusLine.setVisibility(View.GONE);
+                            if (customView.getParent() instanceof ViewGroup) {
+                                ((ViewGroup) customView.getParent()).removeView(customView);
+                            }
+                            if (customView.getLayoutParams() == null) {
+                                customView.setLayoutParams(new FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                                ));
+                            }
+                            contentHost.addView(customView);
+                            return;
+                        }
+
+                        // 2. Declarative JSON Schema Panel (v2/v3 backward compatibility)
+                        if (rp.schema != null) {
+                            statusLine.setVisibility(View.VISIBLE);
+                            ScrollView sv = new ScrollView(activity);
+                            sv.setLayoutParams(new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                            ));
+                            LinearLayout bodyCol = new LinearLayout(activity);
+                            bodyCol.setOrientation(LinearLayout.VERTICAL);
+                            sv.addView(bodyCol);
+                            renderSchemaControls(activity, rp, bodyCol, statusLine, d, renderTabRef[0]);
+                            contentHost.addView(sv);
+                            return;
+                        }
+
+                        // 3. Headless / background module fallback card
+                        statusLine.setVisibility(View.GONE);
+                        ScrollView sv = new ScrollView(activity);
+                        sv.setLayoutParams(new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                        ));
+                        LinearLayout bodyCol = new LinearLayout(activity);
+                        bodyCol.setOrientation(LinearLayout.VERTICAL);
+                        sv.addView(bodyCol);
+                        LinearLayout card = makeSecCard(activity, d);
+                        TextView tv = new TextView(activity);
+                        String summary = "";
+                        try {
+                            summary = rp.moduleEntry != null ? rp.moduleEntry.getDiagnosticSummary() : "active";
+                        } catch (Throwable ignored) {}
+                        tv.setText(rp.title + "\n" + rp.moduleId + " v" + rp.context.getModuleVersion() + "\nStatus: " + summary);
+                        tv.setTextSize(11.5f);
+                        tv.setTextColor(TEXT_PRIMARY);
+                        card.addView(tv);
+                        bodyCol.addView(card);
+                        contentHost.addView(sv);
                     }
                 };
+
+                infoToggleBtn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (selectedTabIdx == sysTabIdx && !snapshot.isEmpty()) {
+                            selectedTabIdx = 0;
+                        } else {
+                            selectedTabIdx = sysTabIdx;
+                        }
+                        renderTabRef[0].run();
+                    }
+                });
+
                 renderTabRef[0].run();
 
                 // Draggable touch handler on floating pill with Magnetic Left/Right Edge Snap & saved coordinates
@@ -378,6 +538,7 @@ public final class AsaDeclarativeOverlayHost {
                                     panelExpanded = true;
                                     fab.setVisibility(View.GONE);
                                     panel.setVisibility(View.VISIBLE);
+                                    renderTabRef[0].run();
                                 } else {
                                     // Magnetic edge snap to nearest left or right viewport margin
                                     int maxX = Math.max(dp(d, 8), overlayLayer.getWidth() - v.getWidth() - dp(d, 8));
@@ -440,6 +601,7 @@ public final class AsaDeclarativeOverlayHost {
         View existing;
         synchronized (AsaDeclarativeOverlayHost.class) {
             existing = attachedRoots.remove(activity);
+            dismissActions.remove(activity);
         }
         if (existing != null && existing.getParent() instanceof ViewGroup) {
             ((ViewGroup) existing.getParent()).removeView(existing);
