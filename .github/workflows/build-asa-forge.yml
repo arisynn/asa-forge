@@ -262,7 +262,7 @@ jobs:
           gradle :asa-core:runCli --args="build-afmod-v2 --scopes UI_CUSTOMIZATION,ACCESSIBILITY,OFFLINE_QOL org.karisyono.mod.notes_accessibility Notes_Accessible_Reader 1.0.0 100 org.karisyono.offlinenotes org.karisyono.mod.notes_accessibility.NotesAccessibilityModule ${ROOT}/build/ci_afmod/raw/notes_accessibility.dex - - - ${ROOT}/external-demo/mod-notes-accessibility/afmod_assets OVERLAY_UI,ASSETS ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-notes-accessibility-1.0.0.afmod"
 
           # Real Open-Source Game Module: Shattered Pixel Dungeon (GPL-3.0, com.shatteredpixel.shatteredpixeldungeon — ZERO hardcode, ZERO launcher rebuild!)
-          gradle :asa-core:runCli --args="build-afmod-v2 --scopes LOCAL_GAMEPLAY,LOCAL_ITEMS_INVENTORY,UI_CUSTOMIZATION,PERFORMANCE_OPTIMIZATION,OFFLINE_QOL org.karisyono.mod.spd_toolkit Shattered_PD_Toolkit 1.0.0 100 com.shatteredpixel.shatteredpixeldungeon org.karisyono.mod.spd.SpdToolkitModule ${ROOT}/build/ci_afmod/raw/spd_toolkit.dex - - - - OVERLAY_UI ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-spd-toolkit-1.0.0.afmod"
+          gradle :asa-core:runCli --args="build-afmod-v2 --compat-versions any --scopes LOCAL_GAMEPLAY,LOCAL_ITEMS_INVENTORY,UI_CUSTOMIZATION,PERFORMANCE_OPTIMIZATION,OFFLINE_QOL org.karisyono.mod.spd_toolkit Shattered_PD_Toolkit 1.0.0 100 com.shatteredpixel.shatteredpixeldungeon org.karisyono.mod.spd.SpdToolkitModule ${ROOT}/build/ci_afmod/raw/spd_toolkit.dex - - - - OVERLAY_UI ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-spd-toolkit-1.0.0.afmod"
 
           for af in "${ROOT}/build/ci_afmod/dist/"*.afmod; do
             gradle :asa-core:runCli --args="verify-afmod ${CLI_TRUST_FLAG} ${af}"

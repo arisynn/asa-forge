@@ -189,6 +189,8 @@ fun main(args: Array<String>) {
 
         "build-afmod-v2" -> {
             var scopes = emptyList<String>()
+            var compatVersions: List<Long> = listOf(1L, 2L)
+            var maxApi = 3
             val positional = mutableListOf<String>()
             var idx = 1
             while (idx < args.size) {
@@ -196,6 +198,19 @@ fun main(args: Array<String>) {
                     "--scopes" -> {
                         require(idx + 1 < args.size) { "--scopes requires CSV value" }
                         scopes = args[++idx].split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    }
+                    "--compat-versions" -> {
+                        require(idx + 1 < args.size) { "--compat-versions requires CSV or 'any'" }
+                        val raw = args[++idx].trim()
+                        compatVersions = if (raw.equals("any", ignoreCase = true) || raw == "*") {
+                            emptyList()
+                        } else {
+                            raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.map { it.toLong() }
+                        }
+                    }
+                    "--max-api" -> {
+                        require(idx + 1 < args.size) { "--max-api requires integer" }
+                        maxApi = args[++idx].toInt()
                     }
                     else -> positional += args[idx]
                 }
@@ -232,7 +247,7 @@ fun main(args: Array<String>) {
                 publisherId = "asaforge-official",
                 description = "Official signed .afmod v2 module ($moduleId v$version).",
                 targetPackage = targetPkg,
-                compatibleVersionCodes = listOf(1L, 2L),
+                compatibleVersionCodes = compatVersions,
                 entryClass = entryClass,
                 dexBytes = dexBytes,
                 nativeLibsArm64 = nativeLibs,
@@ -242,7 +257,7 @@ fun main(args: Array<String>) {
                 requestedCapabilities = caps,
                 modificationScopes = scopes,
                 minAsaApiVersion = 2,
-                maxAsaApiVersion = 2,
+                maxAsaApiVersion = maxApi,
                 schemaVersion = 2,
                 publisherPrivateKey = privKey,
                 publisherPublicKeyDer = pubKeyDer
