@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "packageName": "com.shatteredpixel.shatteredpixeldungeon",
+  "displayName": "Shattered Pixel Dungeon",
+  "shortName": "Shattered PD",
+  "kindLabel": "Open-Source Game",
+  "engineFamily": "LIBGDX_JAVA_ANDROID",
+  "hostContract": "JVM_APP_COMPONENT_FACTORY",
+  "distributionChannel": "PLAY_STORE",
+  "commercial": false,
+  "authorization": {
+    "basis": "OPEN_SOURCE_PERMISSIVE",
+    "reference": "GPL-3.0 open-source roguelike by Evan Debenham (https://github.com/00-Evan/shattered-pixel-dungeon)"
+  },
+  "technicalProfile": {
+    "requiredAbis": ["arm64-v8a"],
+    "minTargetVersionCode": 800,
+    "maxTargetVersionCode": 1500,
+    "multiSplitSupported": true,
+    "supportsLuaHost": false,
+    "requiresNativeBridge": false
+  },
+  "allowedScopes": [
+    "LOCAL_GAMEPLAY",
+    "LOCAL_ITEMS_INVENTORY",
+    "UI_CUSTOMIZATION",
+    "PERFORMANCE_OPTIMIZATION",
+    "ACCESSIBILITY",
+    "OFFLINE_QOL"
+  ],
+  "verifiedBarriers": [],
+  "description": "Open-source (GPL-3.0) multi-split Android roguelike game integrated via Dynamic Target Registry with zero launcher hardcoding.",
+  "showInLauncherSwitcher": true
+}

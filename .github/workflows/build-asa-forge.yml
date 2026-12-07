@@ -180,6 +180,7 @@ jobs:
             :sample-modules:mod-lua-vitality:assembleRelease \
             :external-demo:offline-notes:assembleDebug \
             :external-demo:mod-notes-accessibility:assembleRelease \
+            :external-demo:mod-spd-toolkit:assembleRelease \
             --stacktrace
 
           mkdir -p "${ROOT}/build/ci_afmod/raw" "${ROOT}/build/ci_afmod/dist" \
@@ -238,6 +239,10 @@ jobs:
           extract_dex("external-demo/mod-notes-accessibility/build/outputs/apk/release/mod-notes-accessibility-release-unsigned.apk",
                       b"Lorg/karisyono/mod/notes_accessibility/NotesAccessibilityModule;",
                       "build/ci_afmod/raw/notes_accessibility.dex")
+
+          extract_dex("external-demo/mod-spd-toolkit/build/outputs/apk/release/mod-spd-toolkit-release-unsigned.apk",
+                      b"Lorg/karisyono/mod/spd/SpdToolkitModule;",
+                      "build/ci_afmod/raw/spd_toolkit.dex")
           PY
 
           PRIV="${RUNNER_TEMP}/asa_keys/pub_priv.pkcs8.der"
@@ -255,6 +260,9 @@ jobs:
 
           # AC-16: External Authorized App Module (org.karisyono.offlinenotes — ZERO hardcode, ZERO launcher rebuild!)
           gradle :asa-core:runCli --args="build-afmod-v2 --scopes UI_CUSTOMIZATION,ACCESSIBILITY,OFFLINE_QOL org.karisyono.mod.notes_accessibility Notes_Accessible_Reader 1.0.0 100 org.karisyono.offlinenotes org.karisyono.mod.notes_accessibility.NotesAccessibilityModule ${ROOT}/build/ci_afmod/raw/notes_accessibility.dex - - - ${ROOT}/external-demo/mod-notes-accessibility/afmod_assets OVERLAY_UI,ASSETS ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-notes-accessibility-1.0.0.afmod"
+
+          # Real Open-Source Game Module: Shattered Pixel Dungeon (GPL-3.0, com.shatteredpixel.shatteredpixeldungeon — ZERO hardcode, ZERO launcher rebuild!)
+          gradle :asa-core:runCli --args="build-afmod-v2 --scopes LOCAL_GAMEPLAY,LOCAL_ITEMS_INVENTORY,UI_CUSTOMIZATION,PERFORMANCE_OPTIMIZATION,OFFLINE_QOL org.karisyono.mod.spd_toolkit Shattered_PD_Toolkit 1.0.0 100 com.shatteredpixel.shatteredpixeldungeon org.karisyono.mod.spd.SpdToolkitModule ${ROOT}/build/ci_afmod/raw/spd_toolkit.dex - - - - OVERLAY_UI ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-spd-toolkit-1.0.0.afmod"
 
           for af in "${ROOT}/build/ci_afmod/dist/"*.afmod; do
             gradle :asa-core:runCli --args="verify-afmod ${CLI_TRUST_FLAG} ${af}"
@@ -284,6 +292,10 @@ jobs:
           gradle :asa-core:runCli --args="validate-target-descriptor ${ROOT}/external-demo/offline-notes.target.json"
           gradle :asa-core:runCli --args="sign-target-pack ${ROOT}/external-demo/offline-notes.target.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/offline-notes.aftarget"
           gradle :asa-core:runCli --args="verify-target-pack ${CLI_TRUST_FLAG} ${ROOT}/build/ci_afmod/dist/offline-notes.aftarget"
+
+          gradle :asa-core:runCli --args="validate-target-descriptor ${ROOT}/external-demo/shattered-pixel-dungeon.target.json"
+          gradle :asa-core:runCli --args="sign-target-pack ${ROOT}/external-demo/shattered-pixel-dungeon.target.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/shattered-pixel-dungeon.aftarget"
+          gradle :asa-core:runCli --args="verify-target-pack ${CLI_TRUST_FLAG} ${ROOT}/build/ci_afmod/dist/shattered-pixel-dungeon.aftarget"
           gradle :asa-core:runCli --args="scaffold-module org.example.starter org.karisyono.offlinenotes ${ROOT}/build/ci_afmod/scaffold_test"
           test -f "${ROOT}/build/ci_afmod/scaffold_test/src/main/java/org/example/starter/StarterModuleEntry.java"
 
@@ -386,6 +398,7 @@ jobs:
             targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk
             external-demo/offline-notes/build/outputs/apk/debug/offline-notes-debug.apk
             external-demo/offline-notes.target.json
+            external-demo/shattered-pixel-dungeon.target.json
             build/ci_split/sandbox-split-unpatched.apks
             build/ci_afmod/out_lua/signed/base.apk
             build/ci_afmod/out_external/signed/base.apk
