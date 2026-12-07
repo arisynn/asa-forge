@@ -592,11 +592,13 @@ jobs:
           grep -q "AF" notes_ui.xml
 
           echo "=== Verifying 9-Stage AsaBridge Startup Diagnostics in Emulator Logcat (x86_64 API 34) ==="
-          adb logcat -d -s AsaBridge_Startup:I AsaBridge_Startup:E AsaBridge_Factory:I AsaBridge_Factory:E AsaBridge_Runtime:I AsaBridge_Runtime:E | tee startup_diagnostics_logcat.txt
+          adb logcat -d -s AsaBridge_Startup:I AsaBridge_Factory:I AsaBridge_Runtime:I AsaBridge_Native:I | tee startup_diagnostics_logcat.txt
           grep -q "BOOTSTRAP_START" startup_diagnostics_logcat.txt
+          grep -q "CONFIG_VALIDATED" startup_diagnostics_logcat.txt
           grep -q "FACTORY_RESOLVED" startup_diagnostics_logcat.txt
           grep -q "APPLICATION_CREATED" startup_diagnostics_logcat.txt
           grep -q "CONTEXT_READY" startup_diagnostics_logcat.txt
+          grep -q "NATIVE_BRIDGE_LOADED" startup_diagnostics_logcat.txt
           grep -q "MODULE_INITIALIZED" startup_diagnostics_logcat.txt
           grep -q "ACTIVITY_CREATED" startup_diagnostics_logcat.txt
           grep -q "STARTUP_COMPLETE" startup_diagnostics_logcat.txt
