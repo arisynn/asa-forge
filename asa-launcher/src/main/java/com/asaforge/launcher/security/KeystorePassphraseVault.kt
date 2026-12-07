@@ -24,8 +24,11 @@ object KeystorePassphraseVault {
 
     data class VaultResult(val passphrase: String, val hardwareWrapped: Boolean)
 
+    @Volatile
+    internal var testWrapKeyOverride: SecretKey? = null
+
     fun loadOrCreatePassphrase(passphraseFile: File): VaultResult {
-        val secretKey = getOrCreateWrapKey()
+        val secretKey = testWrapKeyOverride ?: getOrCreateWrapKey()
         if (passphraseFile.exists() && passphraseFile.length() > 12L) {
             val raw = passphraseFile.readBytes()
             val iv = raw.copyOfRange(0, 12)
