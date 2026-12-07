@@ -11,11 +11,12 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 
 /**
- * Clean-room binary Android XML (AXML) editor supporting safe updates of
+ * Clean-room binary Android XML (AXML) editor supporting safe replacement AND insertion of
  * <application android:appComponentFactory="..."> in UTF-8 and UTF-16 string pools.
  */
 object AxmlManifestEditor {
     private const val SORTED_FLAG = 1 shl 0
+    private const val ANDROID_NS_URI = "http://schemas.android.com/apk/res/android"
 
     data class EditResult(
         val patchedBytes: ByteArray,
@@ -35,7 +36,13 @@ object AxmlManifestEditor {
 
         var stringPoolPos = -1
         var stringPoolSize = 0
+        var resMapPos = -1
+        var resMapHeaderSize = 8
+        var resMapSize = 0
         var resIds = IntArray(0)
+        var appElemPos = -1
+        var appElemHeaderSize = 0
+        var appElemSize = 0
         var targetAttrFileOffset = -1
         var previousFactory: String? = null
         var parsedPool: AxmlManifestParser.StringPool? = null
@@ -55,6 +62,9 @@ object AxmlManifestEditor {
                     parsedPool = AxmlManifestParser.parseStringPool(axmlBytes, pos, chunkSize)
                 }
                 AxmlManifestParser.RES_XML_RESOURCE_MAP_TYPE -> {
+                    resMapPos = pos
+                    resMapHeaderSize = chunkHeaderSize
+                    resMapSize = chunkSize
                     val count = (chunkSize - chunkHeaderSize) / 4
                     resIds = IntArray(count) { i ->
                         AxmlManifestParser.readI32(axmlBytes, pos + chunkHeaderSize + i * 4)
@@ -65,7 +75,10 @@ object AxmlManifestEditor {
                     if (pool != null) {
                         val nameIdx = AxmlManifestParser.readI32(axmlBytes, pos + 20)
                         val elemName = pool.strings.getOrNull(nameIdx) ?: ""
-                        if (elemName == "application") {
+                        if (elemName == "application" && appElemPos < 0) {
+                            appElemPos = pos
+                            appElemHeaderSize = chunkHeaderSize
+                            appElemSize = chunkSize
                             val attrStart = AxmlManifestParser.readU16(axmlBytes, pos + 24)
                             val attrSize = AxmlManifestParser.readU16(axmlBytes, pos + 26)
                             val attrCount = AxmlManifestParser.readU16(axmlBytes, pos + 28)
@@ -95,12 +108,58 @@ object AxmlManifestEditor {
 
         val pool = requireNotNull(parsedPool) { "String pool chunk missing in AndroidManifest.xml." }
         require(stringPoolPos == rootHeaderSize) { "Unexpected string pool chunk position: $stringPoolPos" }
-        require(targetAttrFileOffset >= 0) {
-            "Target <application> element does not declare android:appComponentFactory."
+        require(appElemPos >= 0) { "Target AndroidManifest.xml does not contain an <application> element." }
+
+        // Fast path: replace existing android:appComponentFactory attribute in place
+        if (targetAttrFileOffset >= 0) {
+            val updatedStrings = pool.strings.toMutableList()
+            val newStringIdx = updatedStrings.size
+            updatedStrings.add(newFactoryClassName)
+
+            val newStringPoolChunk = buildStringPoolChunk(
+                strings = updatedStrings,
+                isUtf8 = pool.isUtf8,
+                originalFlags = pool.flags and SORTED_FLAG.inv(),
+                styleCount = pool.styleCount,
+                styleOffsets = pool.styleOffsets,
+                stylesRawBytes = pool.stylesRawBytes
+            )
+
+            val tailStart = stringPoolPos + stringPoolSize
+            val tailBytes = axmlBytes.copyOfRange(tailStart, limit)
+
+            val relativeAttrOff = targetAttrFileOffset - tailStart
+            writeI32(tailBytes, relativeAttrOff + 8, newStringIdx)
+            writeU16(tailBytes, relativeAttrOff + 12, 8)
+            tailBytes[relativeAttrOff + 14] = 0
+            tailBytes[relativeAttrOff + 15] = AxmlManifestParser.TYPE_STRING.toByte()
+            writeI32(tailBytes, relativeAttrOff + 16, newStringIdx)
+
+            val newTotalSize = rootHeaderSize + newStringPoolChunk.size + tailBytes.size
+            val out = ByteArray(newTotalSize)
+            writeU16(out, 0, AxmlManifestParser.RES_XML_TYPE)
+            writeU16(out, 2, rootHeaderSize)
+            writeI32(out, 4, newTotalSize)
+            System.arraycopy(newStringPoolChunk, 0, out, rootHeaderSize, newStringPoolChunk.size)
+            System.arraycopy(tailBytes, 0, out, rootHeaderSize + newStringPoolChunk.size, tailBytes.size)
+
+            return EditResult(
+                patchedBytes = out,
+                previousFactory = previousFactory,
+                newFactory = newFactoryClassName
+            )
+        }
+
+        // Insertion path: ordinary Android app whose <application> does not declare android:appComponentFactory yet
+        val androidNsIdx = pool.strings.indexOf(ANDROID_NS_URI)
+        require(androidNsIdx >= 0) {
+            "Android XML namespace '$ANDROID_NS_URI' not found in target AndroidManifest.xml."
         }
 
         val updatedStrings = pool.strings.toMutableList()
-        val newStringIdx = updatedStrings.size
+        val attrNameIdx = updatedStrings.size
+        updatedStrings.add("appComponentFactory")
+        val newValueIdx = updatedStrings.size
         updatedStrings.add(newFactoryClassName)
 
         val newStringPoolChunk = buildStringPoolChunk(
@@ -112,29 +171,109 @@ object AxmlManifestEditor {
             stylesRawBytes = pool.stylesRawBytes
         )
 
-        val tailStart = stringPoolPos + stringPoolSize
-        val tailBytes = axmlBytes.copyOfRange(tailStart, limit)
+        // Extend RES_XML_RESOURCE_MAP_TYPE to bind attrNameIdx -> ATTR_APP_COMPONENT_FACTORY (0x0101057a)
+        // Zero-entries between old resIds.size and attrNameIdx signify non-resource strings per AOSP ResXMLTree.
+        val expandedResIds = IntArray(attrNameIdx + 1)
+        System.arraycopy(resIds, 0, expandedResIds, 0, minOf(resIds.size, expandedResIds.size))
+        expandedResIds[attrNameIdx] = AxmlManifestParser.ATTR_APP_COMPONENT_FACTORY
+        val newResMapChunk = buildResourceMapChunk(expandedResIds)
 
-        val relativeAttrOff = targetAttrFileOffset - tailStart
-        writeI32(tailBytes, relativeAttrOff + 8, newStringIdx)
-        writeU16(tailBytes, relativeAttrOff + 12, 8)
-        tailBytes[relativeAttrOff + 14] = 0
-        tailBytes[relativeAttrOff + 15] = AxmlManifestParser.TYPE_STRING.toByte()
-        writeI32(tailBytes, relativeAttrOff + 16, newStringIdx)
+        // Expand <application> start-element chunk by inserting a 20-byte ResXMLTree_attribute in resId order
+        val attrStart = AxmlManifestParser.readU16(axmlBytes, appElemPos + 24)
+        val attrSize = AxmlManifestParser.readU16(axmlBytes, appElemPos + 26)
+        val attrCount = AxmlManifestParser.readU16(axmlBytes, appElemPos + 28)
+        require(attrSize == 20) { "Unsupported AXML attribute size: $attrSize" }
+        val attrsRelBase = appElemHeaderSize + attrStart
 
-        val newTotalSize = rootHeaderSize + newStringPoolChunk.size + tailBytes.size
+        var insertIndex = attrCount
+        for (i in 0 until attrCount) {
+            val attrOff = appElemPos + attrsRelBase + i * attrSize
+            val existingNameIdx = AxmlManifestParser.readI32(axmlBytes, attrOff + 4)
+            val existingResId = if (existingNameIdx in resIds.indices) resIds[existingNameIdx] else 0
+            if (existingResId == 0 || Integer.compareUnsigned(existingResId, AxmlManifestParser.ATTR_APP_COMPONENT_FACTORY) > 0) {
+                insertIndex = i
+                break
+            }
+        }
+
+        val newAttrBytes = ByteArray(20)
+        writeI32(newAttrBytes, 0, androidNsIdx)
+        writeI32(newAttrBytes, 4, attrNameIdx)
+        writeI32(newAttrBytes, 8, newValueIdx)
+        writeU16(newAttrBytes, 12, 8)
+        newAttrBytes[14] = 0
+        newAttrBytes[15] = AxmlManifestParser.TYPE_STRING.toByte()
+        writeI32(newAttrBytes, 16, newValueIdx)
+
+        val insertRelOff = attrsRelBase + insertIndex * attrSize
+        val newAppElemChunk = ByteArray(appElemSize + 20)
+        System.arraycopy(axmlBytes, appElemPos, newAppElemChunk, 0, insertRelOff)
+        System.arraycopy(newAttrBytes, 0, newAppElemChunk, insertRelOff, 20)
+        System.arraycopy(
+            axmlBytes,
+            appElemPos + insertRelOff,
+            newAppElemChunk,
+            insertRelOff + 20,
+            appElemSize - insertRelOff
+        )
+        writeI32(newAppElemChunk, 4, appElemSize + 20)
+        writeU16(newAppElemChunk, 28, attrCount + 1)
+        // Adjust 1-based idIndex / classIndex / styleIndex if shifted by insertion
+        for (idxOff in intArrayOf(30, 32, 34)) {
+            val oneBased = AxmlManifestParser.readU16(newAppElemChunk, idxOff)
+            if (oneBased > 0 && oneBased - 1 >= insertIndex) {
+                writeU16(newAppElemChunk, idxOff, oneBased + 1)
+            }
+        }
+
+        // Reassemble full AXML binary cleanly
+        val bodyOut = ByteArrayOutputStream()
+        bodyOut.write(newStringPoolChunk)
+
+        val afterPool = stringPoolPos + stringPoolSize
+        if (resMapPos >= 0) {
+            // Preserve any chunks between string pool and resMap (normally 0 bytes)
+            if (resMapPos > afterPool) {
+                bodyOut.write(axmlBytes, afterPool, resMapPos - afterPool)
+            }
+            bodyOut.write(newResMapChunk)
+            val afterResMap = resMapPos + resMapSize
+            bodyOut.write(axmlBytes, afterResMap, appElemPos - afterResMap)
+        } else {
+            // Manifest had no resource map chunk at all; emit immediately after string pool
+            bodyOut.write(newResMapChunk)
+            bodyOut.write(axmlBytes, afterPool, appElemPos - afterPool)
+        }
+        bodyOut.write(newAppElemChunk)
+        val afterAppElem = appElemPos + appElemSize
+        if (afterAppElem < limit) {
+            bodyOut.write(axmlBytes, afterAppElem, limit - afterAppElem)
+        }
+
+        val bodyBytes = bodyOut.toByteArray()
+        val newTotalSize = rootHeaderSize + bodyBytes.size
         val out = ByteArray(newTotalSize)
         writeU16(out, 0, AxmlManifestParser.RES_XML_TYPE)
         writeU16(out, 2, rootHeaderSize)
         writeI32(out, 4, newTotalSize)
-        System.arraycopy(newStringPoolChunk, 0, out, rootHeaderSize, newStringPoolChunk.size)
-        System.arraycopy(tailBytes, 0, out, rootHeaderSize + newStringPoolChunk.size, tailBytes.size)
+        System.arraycopy(bodyBytes, 0, out, rootHeaderSize, bodyBytes.size)
 
         return EditResult(
             patchedBytes = out,
-            previousFactory = previousFactory,
+            previousFactory = null,
             newFactory = newFactoryClassName
         )
+    }
+
+    private fun buildResourceMapChunk(resIds: IntArray): ByteArray {
+        val headerSize = 8
+        val totalSize = headerSize + resIds.size * 4
+        val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(AxmlManifestParser.RES_XML_RESOURCE_MAP_TYPE.toShort())
+        buf.putShort(headerSize.toShort())
+        buf.putInt(totalSize)
+        for (id in resIds) buf.putInt(id)
+        return buf.array()
     }
 
     private fun buildStringPoolChunk(
