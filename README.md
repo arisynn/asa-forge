@@ -12,7 +12,7 @@
 ## What's New in v2.0.0
 
 - **Production Application Library**: Discovers installed apps and games with authentic app icons, live search, filter/sort, and direct import of uninstalled `.apk`, `.apks`, `.xapk`, and multi-split APK bundles.
-- **Built-In Generic APK Inspector (`.md` / `.txt` Export)**: Read-only analysis of Manifest, Engine/Stack, Split APK integrity, APK v1/v2/v3 signatures, native `.so` 16 KB ELF alignment, DEX readability (obfuscation check), app-owned classes (`Fields` & `Methods`), and `assets/` config/script breakdown — exportable to Markdown or Plain Text.
+- **Built-In Generic APK Inspector & Modding Potential Analysis (`.md` / `.txt` Export)**: Read-only analysis of Manifest, Engine/Stack, Split APK integrity, APK v1/v2/v3 signatures, native `.so` 16 KB ELF alignment, DEX readability (obfuscation check), app-owned classes (`Fields` & `Methods`), static modding candidates across 9 local gameplay/UX categories (strictly separated from billing, auth, monetization, and integrity systems), and `assets/` config/script breakdown — exportable to Markdown or Plain Text.
 - **Dynamic Target Registry (`.aftarget` / `.target.json`)**: Zero hardcoded third-party apps or games in core source code. Add new authorized targets dynamically with zero launcher rebuild.
 - **Dynamic AFMOD Matching & Verification**: Automatic module matching (`Active`, `Compatible`, `Update Available`, `Incompatible`, `Blocked`) with Ed25519 signature verification and API v1–v3 backward compatibility.
 - **AsaGuard 4-Axis Evaluator**: Clearly separates Policy, Authorization, Technical Compatibility, and non-blocking Static Indications.

@@ -33,6 +33,9 @@ import android.widget.TextView
 import com.asaforge.core.inspector.ApkInspectionReportExporter
 import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.inspector.InspectionExportFormat
+import com.asaforge.core.model.ConfidenceLevel
+import com.asaforge.core.model.LocalityStatus
+import com.asaforge.core.model.RiskLevel
 import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
@@ -67,7 +70,7 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
         private const val APP_VERSION = "2.0.0"
-        private const val APP_VERSION_CODE = 212
+        private const val APP_VERSION_CODE = 213
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -1224,7 +1227,115 @@ class MainActivity : Activity() {
             addView(infoRow("Debuggable / extractLibs", "${m.debuggable} / ${m.extractNativeLibs?.toString() ?: "default"}"))
         })
 
-        // 2. Permukaan Mod (Generic DEX & Asset Surface Discovery)
+        // 2. Analisis Potensi Mod (Statis • Read-Only)
+        insp.moddingPotential?.let { mp ->
+            tabContentContainer.addView(sectionHeader("ANALISIS POTENSI MOD (${mp.candidates.size} KANDIDAT)"))
+            tabContentContainer.addView(makeCard().apply {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Analisis statis (read-only) — bukan jaminan fitur pasti bisa dimod tanpa uji runtime."
+                    textSize = 11f
+                    setTextColor(palette.textMuted)
+                    setPadding(0, 0, 0, dp(8))
+                })
+                if (mp.candidates.isEmpty()) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Belum ada kandidat gameplay lokal terdeteksi secara statis."
+                        textSize = 12f
+                        setTextColor(palette.textSecondary)
+                    })
+                } else {
+                    for (c in mp.candidates) {
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(11), dp(9), dp(11), dp(9))
+                            background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 11)
+                            layoutParams = marginBottom(8)
+
+                            addView(TextView(this@MainActivity).apply {
+                                text = c.category.label
+                                textSize = 12.5f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(palette.textPrimary)
+                            })
+
+                            // Compact badges: Confidence | Locality | Risk
+                            addView(LinearLayout(this@MainActivity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                setPadding(0, dp(5), 0, dp(5))
+                                val (confFg, confBg) = when (c.confidence) {
+                                    ConfidenceLevel.HIGH -> palette.emeraldFg to palette.emeraldBg
+                                    ConfidenceLevel.MEDIUM -> palette.infoFg to palette.infoBg
+                                    ConfidenceLevel.LOW -> palette.amberFg to palette.amberBg
+                                }
+                                addView(statusPill("Keyakinan: ${c.confidence.label}", confFg, confBg).apply {
+                                    layoutParams = LinearLayout.LayoutParams(
+                                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                                        LinearLayout.LayoutParams.WRAP_CONTENT
+                                    ).apply { marginEnd = dp(5) }
+                                })
+                                val (locFg, locBg) = when (c.localityStatus) {
+                                    LocalityStatus.LIKELY_LOCAL -> palette.emeraldFg to palette.emeraldBg
+                                    LocalityStatus.SERVER_DEPENDENT -> palette.roseFg to palette.roseBg
+                                    LocalityStatus.UNKNOWN -> palette.neutralPillFg to palette.neutralPillBg
+                                }
+                                addView(statusPill(c.localityStatus.label, locFg, locBg))
+                            })
+
+                            addView(TextView(this@MainActivity).apply {
+                                text = "Kesulitan: ${c.difficulty.label} • Risiko Crash: ${c.crashRisk.label}\n${c.supportedPathFeasibility}"
+                                textSize = 11f
+                                setTextColor(palette.textSecondary)
+                            })
+
+                            if (c.evidence.isNotEmpty()) {
+                                addView(TextView(this@MainActivity).apply {
+                                    text = c.evidence.take(3).joinToString("\n") { "• $it" } +
+                                        if (c.evidence.size > 3) "\n• +${c.evidence.size - 3} bukti lainnya di ekspor .md/.txt" else ""
+                                    textSize = 10.5f
+                                    typeface = Typeface.MONOSPACE
+                                    setTextColor(if (c.crashRisk == RiskLevel.HIGH) palette.amberFg else palette.infoFg)
+                                    setPadding(0, dp(5), 0, 0)
+                                })
+                            }
+                        })
+                    }
+                }
+            })
+
+            if (mp.excludedSystems.isNotEmpty()) {
+                tabContentContainer.addView(sectionHeader("SISTEM TERPISAH (DI LUAR KANDIDAT LOKAL)"))
+                tabContentContainer.addView(makeCard().apply {
+                    for (ex in mp.excludedSystems) {
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(10), dp(8), dp(10), dp(8))
+                            background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 10)
+                            layoutParams = marginBottom(6)
+                            addView(TextView(this@MainActivity).apply {
+                                text = ex.category.label
+                                textSize = 12f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(palette.amberFg)
+                            })
+                            addView(TextView(this@MainActivity).apply {
+                                text = ex.separationNote
+                                textSize = 10.5f
+                                setTextColor(palette.textSecondary)
+                                setPadding(0, dp(2), 0, dp(3))
+                            })
+                            addView(TextView(this@MainActivity).apply {
+                                text = ex.evidence.take(4).joinToString("\n") { "• $it" }
+                                textSize = 10f
+                                typeface = Typeface.MONOSPACE
+                                setTextColor(palette.textMuted)
+                            })
+                        })
+                    }
+                })
+            }
+        }
+
+        // 3. Permukaan Mod (Generic DEX & Asset Surface Discovery)
         insp.moddingSurface?.let { ms ->
             tabContentContainer.addView(sectionHeader("PERMUKAAN MOD (DEX & ASET)"))
             tabContentContainer.addView(makeCard().apply {

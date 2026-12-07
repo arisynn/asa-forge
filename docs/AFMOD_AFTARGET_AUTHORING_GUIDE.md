@@ -89,7 +89,8 @@ Dari laporan `target_inspect.md`, catat 6 data kunci ini:
 3. `Engine / Stack` (mis. `Android JVM / DEX`, `libGDX`, `Unity (IL2CPP)`, `Flutter`, dll.)
 4. `AppComponentFactory` (kosong, `CoreComponentFactory`, atau custom — Asa Forge otomatis melakukan *chaining*)
 5. **Keterbacaan DEX** (`Readable / Unobfuscated` vs `Ter-obfuscate R8/ProGuard`)
-6. **Class Utama, Fields & Methods** milik package aplikasi (bahan langsung untuk menentukan *hook* yang aman!)
+6. **Analisis Potensi Mod (Statis)** — kandidat per kategori (item/inventory/crafting, mata uang non-premium, level/EXP/stats, HP/stamina/kesulitan, kecepatan permainan, kamera/grafis/FPS, kontrol/gamepad, config lokal, UI/tema/aksesibilitas) beserta bukti class/field/method, kesulitan, risiko crash, keyakinan, status lokal/server, dan pemisahan sistem pembelian/autentikasi/integritas.
+7. **Class Utama, Fields & Methods** milik package aplikasi (bahan langsung untuk menentukan *hook* yang aman!)
 
 ---
 

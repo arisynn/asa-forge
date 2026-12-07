@@ -8,12 +8,16 @@ import com.asaforge.core.inspector.ApkInspectionReportExporter
 import com.asaforge.core.inspector.DexQuickInspector
 import com.asaforge.core.inspector.InspectionExportFormat
 import com.asaforge.core.inspector.IntegritySignalScanner
+import com.asaforge.core.inspector.ModdingPotentialAnalyzer
 import com.asaforge.core.model.ApkEntrySummary
 import com.asaforge.core.model.ApkInspectionReport
 import com.asaforge.core.model.AppClassSurface
 import com.asaforge.core.model.DexFileSummary
 import com.asaforge.core.model.DexPackageCount
+import com.asaforge.core.model.ExcludedSystemCategory
+import com.asaforge.core.model.LocalityStatus
 import com.asaforge.core.model.ManifestSummary
+import com.asaforge.core.model.ModdingCategory
 import com.asaforge.core.model.ModdingSurfaceSummary
 import com.asaforge.core.model.NativeLibInfo
 import com.asaforge.core.model.SigningInfoSummary
@@ -196,7 +200,7 @@ class ApkInspectionReportExporterTest {
             evaluation = eval,
             exportedAtUtc = "2026-12-07 05:00:00 UTC"
         )
-        assertTrue(md.contains("## 3. Permukaan Mod & Struktur Class Aplikasi (Generic)"))
+        assertTrue(md.contains("## 4. Permukaan Mod & Struktur Class Aplikasi (Generic)"))
         assertTrue(md.contains("Readable / Unobfuscated (99%)"))
         assertTrue(md.contains("`com.example.rpg.actors.Hero`"))
         assertTrue(md.contains("`healthPoints`"))
@@ -211,10 +215,131 @@ class ApkInspectionReportExporterTest {
             evaluation = eval,
             exportedAtUtc = "2026-12-07 05:00:00 UTC"
         )
-        assertTrue(txt.contains("[3] PERMUKAAN MOD & STRUKTUR CLASS APLIKASI (GENERIC)"))
+        assertTrue(txt.contains("[4] PERMUKAAN MOD & STRUKTUR CLASS APLIKASI (GENERIC)"))
         assertTrue(txt.contains("com.example.rpg.actors.Hero [actors]"))
         assertTrue(txt.contains("16KB=OK"))
         assertFalse(txt.contains("100% Offline"))
+    }
+
+    @Test
+    fun moddingPotentialAnalyzerIdentifiesAllNineCategoriesAndStrictlySeparatesExcludedSystems() {
+        val manifest = ManifestSummary(
+            packageName = "com.example.adventure",
+            versionName = "1.5.0",
+            versionCode = 150L,
+            minSdk = 24,
+            targetSdk = 35,
+            appComponentFactory = "androidx.core.app.CoreComponentFactory",
+            splitName = null,
+            debuggable = false,
+            permissions = listOf(
+                "android.permission.INTERNET",
+                "com.android.vending.BILLING"
+            ),
+            activities = listOf("com.example.adventure.MainActivity")
+        )
+        val split = ApkEntrySummary(
+            file = File("base.apk"),
+            fileName = "base.apk",
+            sizeBytes = 5_000_000L,
+            sha256 = "b".repeat(64),
+            isBase = true,
+            splitName = null,
+            dexEntries = listOf("classes.dex"),
+            nativeLibs = listOf("lib/arm64-v8a/libgdx.so", "lib/arm64-v8a/libpairipcore.so"),
+            abis = setOf("arm64-v8a"),
+            hasAsaRuntimeConfig = false
+        )
+        val appClasses = listOf(
+            AppClassSurface("com.example.adventure.items.InventoryManager", "items", listOf("backpack", "recipes"), listOf("craftItem", "addItem")),
+            AppClassSurface("com.example.adventure.WorldEconomy", "(root)", listOf("gold", "energy"), listOf("addGold")),
+            AppClassSurface("com.example.adventure.actors.Hero", "actors", listOf("exp", "lvl", "STR"), listOf("earnExp", "levelUp")),
+            AppClassSurface("com.example.adventure.actors.Vitality", "actors", listOf("HP", "HT", "stamina", "hunger"), listOf("heal", "damage")),
+            AppClassSurface("com.example.adventure.GameClock", "(root)", listOf("timeScale", "baseSpeed"), listOf("setGameSpeed")),
+            AppClassSurface("com.example.adventure.render.CameraController", "render", listOf("zoom", "fps", "brightness"), listOf("setResolution")),
+            AppClassSurface("com.example.adventure.input.GamepadMapper", "input", listOf("sensitivity", "keybind"), listOf("onGamepadButton")),
+            AppClassSurface("com.example.adventure.LocalSettings", "(root)", listOf("prefs", "customSeed"), listOf("saveConfig")),
+            AppClassSurface("com.example.adventure.ui.ThemeManager", "ui", listOf("darkMode", "fontSize", "uiScale"), listOf("applyTheme")),
+            // Excluded systems that MUST NEVER leak into local gameplay candidates:
+            AppClassSurface("com.example.adventure.shop.BillingPurchaseManager", "shop", listOf("skuDetails", "goldPackPrice"), listOf("launchBillingFlow")),
+            AppClassSurface("com.example.adventure.net.AuthLoginClient", "net", listOf("accessToken"), listOf("signInWithOAuth")),
+            AppClassSurface("com.example.adventure.security.SignatureIntegrityCheck", "security", listOf("expectedHash"), listOf("verifySignatureCheck"))
+        )
+        val surface = ModdingSurfaceSummary(
+            appNamespacePrefix = "com.example",
+            appOwnedClassCount = appClasses.size,
+            readableClassCount = appClasses.size,
+            obfuscatedClassCount = 0,
+            readabilityStatus = "Readable / Unobfuscated (100%)",
+            subpackageCounts = emptyList(),
+            notableClasses = appClasses,
+            assetExtensionCounts = mapOf(".json" to 3),
+            notableConfigAssets = listOf("assets/config/gameplay_balance.json")
+        )
+
+        val analysis = ModdingPotentialAnalyzer.analyze(
+            manifest = manifest,
+            splits = listOf(split),
+            detectedEngines = listOf("libGDX"),
+            allDexPackages = listOf("com.example.adventure", "com.android.billingclient", "okhttp3", "com.google.android.play.core.integrity"),
+            allAppClasses = appClasses,
+            moddingSurface = surface,
+            notableConfigAssets = listOf("assets/config/gameplay_balance.json"),
+            sampleAssets = listOf("assets/config/gameplay_balance.json")
+        )
+
+        assertFalse("Static analysis must NEVER claim runtimeVerified=true", analysis.runtimeVerified)
+        assertTrue(analysis.staticDisclaimer.contains("BUKAN bukti pasti"))
+        assertEquals(9, analysis.candidates.size)
+        for (cat in ModdingCategory.values()) {
+            assertTrue("Expected candidate for $cat", analysis.candidates.any { it.category == cat })
+        }
+
+        // Verify strict separation: ZERO billing/auth/integrity classes leaked into local candidates
+        val allCandidateEvidence = analysis.candidates.flatMap { it.evidence }.joinToString("\n")
+        assertFalse(allCandidateEvidence.contains("BillingPurchaseManager"))
+        assertFalse(allCandidateEvidence.contains("AuthLoginClient"))
+        assertFalse(allCandidateEvidence.contains("SignatureIntegrityCheck"))
+
+        // Verify excludedSystems captures all 3 separated categories
+        assertTrue(analysis.excludedSystems.any { it.category == ExcludedSystemCategory.MONETIZATION_BILLING })
+        assertTrue(analysis.excludedSystems.any { it.category == ExcludedSystemCategory.AUTHENTICATION_SERVER })
+        assertTrue(analysis.excludedSystems.any { it.category == ExcludedSystemCategory.INTEGRITY_DRM })
+
+        // Currency/Items/EXP must be SERVER_DEPENDENT when auth + network stack are detected
+        val currencyCand = analysis.candidates.first { it.category == ModdingCategory.NON_PREMIUM_CURRENCY }
+        assertEquals(LocalityStatus.SERVER_DEPENDENT, currencyCand.localityStatus)
+
+        // Client-side UI/Camera/Controls remain LIKELY_LOCAL
+        val uiCand = analysis.candidates.first { it.category == ModdingCategory.UI_THEME_ACCESSIBILITY }
+        assertEquals(LocalityStatus.LIKELY_LOCAL, uiCand.localityStatus)
+
+        // Verify tokenize avoids substring false positives ("String" != "str", "http" != "hp", "export" != "xp")
+        assertFalse("str" in ModdingPotentialAnalyzer.tokenize("StringBuilder"))
+        assertFalse("hp" in ModdingPotentialAnalyzer.tokenize("httpClient"))
+        assertFalse("xp" in ModdingPotentialAnalyzer.tokenize("exportReport"))
+
+        // Verify full export into both Markdown and Plain Text
+        val fullReport = ApkInspectionReport(
+            manifest = manifest,
+            splits = listOf(split),
+            signing = SigningInfoSummary(true, false, true, true, "CN=Dev", "AA:BB", emptyList()),
+            allAbis = setOf("arm64-v8a"),
+            totalSizeBytes = 5_000_000L,
+            hasAsaRuntimeConfig = false,
+            deployedModuleIds = emptyList(),
+            detectedEngines = listOf("libGDX"),
+            moddingSurface = surface,
+            moddingPotential = analysis
+        )
+        val mdOut = ApkInspectionReportExporter.format(InspectionExportFormat.MARKDOWN, "Adventure", fullReport)
+        assertTrue(mdOut.contains("## 3. Analisis Potensi Mod (Statis • Read-Only)"))
+        assertTrue(mdOut.contains("### Sistem Terpisah (Di Luar Kandidat Gameplay Lokal)"))
+        assertTrue(mdOut.contains("BillingPurchaseManager"))
+
+        val txtOut = ApkInspectionReportExporter.format(InspectionExportFormat.TEXT, "Adventure", fullReport)
+        assertTrue(txtOut.contains("[3] ANALISIS POTENSI MOD (STATIS • READ-ONLY)"))
+        assertTrue(txtOut.contains("Sistem Terpisah (Pembelian, Autentikasi, Monetisasi & Proteksi Integritas):"))
     }
 
     private fun buildMinimalElf64(ptLoadAlign: Long): ByteArray {

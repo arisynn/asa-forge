@@ -94,6 +94,74 @@ data class SigningInfoSummary(
     val errors: List<String>
 )
 
+enum class ModdingCategory(val label: String) {
+    ITEMS_INVENTORY_CRAFTING("Item, Inventory & Crafting"),
+    NON_PREMIUM_CURRENCY("Mata Uang Gameplay Non-Premium"),
+    LEVEL_EXP_STATS("Level, EXP & Statistik Karakter"),
+    HP_STAMINA_DIFFICULTY("HP, Stamina & Tingkat Kesulitan"),
+    GAME_SPEED("Kecepatan Permainan"),
+    CAMERA_RENDERING_FPS_GRAPHICS("Kamera, Rendering, FPS & Grafis"),
+    CONTROLS_GAMEPAD("Kontrol & Dukungan Gamepad"),
+    LOCAL_GAMEPLAY_CONFIG("Konfigurasi Gameplay Lokal"),
+    UI_THEME_ACCESSIBILITY("UI, Tema & Aksesibilitas")
+}
+
+enum class DifficultyLevel(val label: String) {
+    LOW("Rendah"),
+    MEDIUM("Sedang"),
+    HIGH("Tinggi")
+}
+
+enum class RiskLevel(val label: String) {
+    LOW("Rendah"),
+    MEDIUM("Sedang"),
+    HIGH("Tinggi")
+}
+
+enum class ConfidenceLevel(val label: String) {
+    LOW("Rendah"),
+    MEDIUM("Sedang"),
+    HIGH("Tinggi")
+}
+
+enum class LocalityStatus(val label: String) {
+    LIKELY_LOCAL("Kemungkinan Lokal"),
+    SERVER_DEPENDENT("Server-Dependent"),
+    UNKNOWN("Belum Diketahui")
+}
+
+data class ModdingCandidate(
+    val category: ModdingCategory,
+    val evidence: List<String>,
+    val supportedPathFeasibility: String,
+    val difficulty: DifficultyLevel,
+    val crashRisk: RiskLevel,
+    val confidence: ConfidenceLevel,
+    val localityStatus: LocalityStatus,
+    val notes: String
+)
+
+enum class ExcludedSystemCategory(val label: String) {
+    MONETIZATION_BILLING("Pembelian & Monetisasi"),
+    AUTHENTICATION_SERVER("Autentikasi & Layanan Server"),
+    INTEGRITY_DRM("Proteksi Integritas & DRM")
+}
+
+data class ExcludedSystemFinding(
+    val category: ExcludedSystemCategory,
+    val evidence: List<String>,
+    val separationNote: String
+)
+
+data class ModdingPotentialAnalysis(
+    val runtimeVerified: Boolean = false,
+    val staticDisclaimer: String,
+    val hasInternetPermission: Boolean,
+    val networkStackDetected: Boolean,
+    val candidates: List<ModdingCandidate>,
+    val excludedSystems: List<ExcludedSystemFinding>
+)
+
 data class ApkInspectionReport(
     val manifest: ManifestSummary,
     val splits: List<ApkEntrySummary>,
@@ -106,7 +174,8 @@ data class ApkInspectionReport(
     val detectedEngines: List<String> = emptyList(),
     val dexSummaries: List<DexFileSummary> = emptyList(),
     val topDexPackages: List<DexPackageCount> = emptyList(),
-    val moddingSurface: ModdingSurfaceSummary? = null
+    val moddingSurface: ModdingSurfaceSummary? = null,
+    val moddingPotential: ModdingPotentialAnalysis? = null
 )
 
 data class SplitSet(

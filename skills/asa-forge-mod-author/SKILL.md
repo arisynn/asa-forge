@@ -42,6 +42,8 @@ Extract and record these facts before designing anything:
 - `detectedEngines` (`Android JVM / DEX`, `libGDX`, `Unity (IL2CPP)`, `Flutter`, etc.)
 - `appComponentFactory` (delegation is automatic via `AsaBridgeComponentFactory`)
 - `moddingSurface.readabilityStatus` (`Readable / Unobfuscated` vs `R8/ProGuard`)
+- `moddingPotential.candidates` (static local gameplay/UX candidates with evidence, feasibility, difficulty, crash risk, confidence, and locality status — treat strictly as static hypotheses until runtime-verified!)
+- `moddingPotential.excludedSystems` (strictly separated billing/monetization, authentication/server, and integrity/DRM findings — never touch!)
 - `moddingSurface.notableClasses` (exact class names, field names, and method names owned by the app)
 - `moddingSurface.notableConfigAssets` (config/script assets if any)
 

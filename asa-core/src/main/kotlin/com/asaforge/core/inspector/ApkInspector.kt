@@ -64,6 +64,19 @@ object ApkInspector {
             assetExtensionCounts = assetExtCounts,
             notableConfigAssets = notableConfigAssets
         )
+        val allDexPackages = dexResults.flatMap { it.packageCounts.keys }.distinct()
+        val allAppClasses = dexResults.flatMap { it.appClasses }
+        val allSampleAssets = summaries.flatMap { it.sampleAssetPaths }.distinct()
+        val moddingPotential = ModdingPotentialAnalyzer.analyze(
+            manifest = baseManifest,
+            splits = summaries,
+            detectedEngines = engines,
+            allDexPackages = allDexPackages,
+            allAppClasses = allAppClasses,
+            moddingSurface = moddingSurface,
+            notableConfigAssets = notableConfigAssets,
+            sampleAssets = allSampleAssets
+        )
 
         return ApkInspectionReport(
             manifest = baseManifest,
@@ -77,7 +90,8 @@ object ApkInspector {
             detectedEngines = engines,
             dexSummaries = dexResults.map { it.summary },
             topDexPackages = topPackages,
-            moddingSurface = moddingSurface
+            moddingSurface = moddingSurface,
+            moddingPotential = moddingPotential
         )
     }
 

@@ -100,8 +100,51 @@ object ApkInspectionReportExporter {
             appendLine()
         }
 
+        report.moddingPotential?.let { mp ->
+            appendLine("## 3. Analisis Potensi Mod (Statis • Read-Only)")
+            appendLine()
+            appendLine("> **Catatan Penting:** ${mp.staticDisclaimer}")
+            appendLine()
+            appendLine("- **Verifikasi Runtime:** `${mp.runtimeVerified}` (analisis statis saja, tanpa modifikasi APK)")
+            appendLine("- **Izin `INTERNET`:** `${mp.hasInternetPermission}` | **Stack Jaringan Terdeteksi:** `${mp.networkStackDetected}`")
+            appendLine("- **Kandidat Teridentifikasi:** ${mp.candidates.size} kategori")
+            appendLine()
+            if (mp.candidates.isEmpty()) {
+                appendLine("Tidak ada kandidat modifikasi gameplay lokal yang terdeteksi secara statis.")
+                appendLine()
+            } else {
+                for (c in mp.candidates) {
+                    appendLine("### ${c.category.label}")
+                    appendLine()
+                    appendLine("- **Kemungkinan Modifikasi (Jalur Didukung):** ${c.supportedPathFeasibility}")
+                    appendLine("- **Tingkat Kesulitan:** ${c.difficulty.label} | **Risiko Crash:** ${c.crashRisk.label} | **Keyakinan:** ${c.confidence.label}")
+                    appendLine("- **Status Lokalitas:** `${c.localityStatus.label}`")
+                    appendLine("- **Catatan:** ${c.notes}")
+                    appendLine("- **Bukti Struktur (Class / Field / Method / Konfigurasi):**")
+                    for (ev in c.evidence) {
+                        appendLine("  - `$ev`")
+                    }
+                    appendLine()
+                }
+            }
+            appendLine("### Sistem Terpisah (Di Luar Kandidat Gameplay Lokal)")
+            appendLine()
+            if (mp.excludedSystems.isEmpty()) {
+                appendLine("Tidak ditemukan indikasi statis sistem pembelian, autentikasi/server, monetisasi, atau proteksi integritas.")
+                appendLine()
+            } else {
+                for (ex in mp.excludedSystems) {
+                    appendLine("- **${ex.category.label}** — ${ex.separationNote}")
+                    for (ev in ex.evidence) {
+                        appendLine("  - `$ev`")
+                    }
+                }
+                appendLine()
+            }
+        }
+
         report.moddingSurface?.let { ms ->
-            appendLine("## 3. Permukaan Mod & Struktur Class Aplikasi (Generic)")
+            appendLine("## 4. Permukaan Mod & Struktur Class Aplikasi (Generic)")
             appendLine()
             appendLine("- **Namespace Aplikasi:** `${ms.appNamespacePrefix.ifEmpty { m.packageName }}`")
             appendLine("- **Keterbacaan DEX:** ${ms.readabilityStatus}")
@@ -145,7 +188,7 @@ object ApkInspectionReportExporter {
             appendLine()
         }
 
-        appendLine("## 4. Inventaris Split APK & Integritas")
+        appendLine("## 5. Inventaris Split APK & Integritas")
         appendLine()
         appendLine("| File | Tipe | Ukuran | DEX | Native `.so` | SHA-256 |")
         appendLine("|---|---|---:|---:|---:|---|")
@@ -158,7 +201,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("## 5. Tanda Tangan APK")
+        appendLine("## 6. Tanda Tangan APK")
         appendLine()
         appendLine("- **Terverifikasi:** `${s.verified}`")
         appendLine("- **Skema:** v1=`${s.v1Scheme}`, v2=`${s.v2Scheme}`, v3=`${s.v3Scheme}`")
@@ -170,7 +213,7 @@ object ApkInspectionReportExporter {
         appendLine()
 
         val allNativeInfos = report.splits.flatMap { it.nativeLibInfos }
-        appendLine("## 6. Native Libraries & Kompatibilitas 16 KB (${allNativeInfos.size})")
+        appendLine("## 7. Native Libraries & Kompatibilitas 16 KB (${allNativeInfos.size})")
         appendLine()
         if (allNativeInfos.isEmpty()) {
             appendLine("Tidak ada native library (`.so`).")
@@ -191,7 +234,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("## 7. Ringkasan DEX & Paket Utama")
+        appendLine("## 8. Ringkasan DEX & Paket Utama")
         appendLine()
         if (report.dexSummaries.isEmpty()) {
             appendLine("Tidak ada file DEX terdeteksi.")
@@ -215,7 +258,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("## 8. Manifest: Izin & Komponen")
+        appendLine("## 9. Manifest: Izin & Komponen")
         appendLine()
         appendLine(
             "- **Komponen:** ${m.activities.size} Activity, ${m.services.size} Service, " +
@@ -242,7 +285,7 @@ object ApkInspectionReportExporter {
 
         val totalAssets = report.splits.sumOf { it.assetEntryCount }
         val sampleAssets = report.splits.flatMap { it.sampleAssetPaths }.distinct().take(15)
-        appendLine("## 9. Aset & Status Runtime Asa Forge")
+        appendLine("## 10. Aset & Status Runtime Asa Forge")
         appendLine()
         appendLine("- **Total File `assets/`:** $totalAssets")
         if (sampleAssets.isNotEmpty()) {
@@ -312,8 +355,43 @@ object ApkInspectionReportExporter {
             appendLine()
         }
 
+        report.moddingPotential?.let { mp ->
+            appendLine("[3] ANALISIS POTENSI MOD (STATIS • READ-ONLY)")
+            appendLine("  Catatan             : ${mp.staticDisclaimer}")
+            appendLine("  Verifikasi Runtime  : ${mp.runtimeVerified} (tanpa modifikasi APK)")
+            appendLine("  Izin INTERNET       : ${mp.hasInternetPermission} | Stack Jaringan: ${mp.networkStackDetected}")
+            appendLine("  Kandidat Ditemukan  : ${mp.candidates.size} kategori")
+            if (mp.candidates.isEmpty()) {
+                appendLine("  (tidak ada kandidat gameplay lokal terdeteksi secara statis)")
+            } else {
+                for (c in mp.candidates) {
+                    appendLine("  * ${c.category.label}")
+                    appendLine("    Jalur Didukung    : ${c.supportedPathFeasibility}")
+                    appendLine("    Kesulitan/Risiko  : Kesulitan=${c.difficulty.label} | Risiko Crash=${c.crashRisk.label} | Keyakinan=${c.confidence.label}")
+                    appendLine("    Status Lokalitas  : ${c.localityStatus.label}")
+                    appendLine("    Catatan           : ${c.notes}")
+                    appendLine("    Bukti             :")
+                    for (ev in c.evidence) {
+                        appendLine("      - $ev")
+                    }
+                }
+            }
+            appendLine("  Sistem Terpisah (Pembelian, Autentikasi, Monetisasi & Proteksi Integritas):")
+            if (mp.excludedSystems.isEmpty()) {
+                appendLine("    (tidak terdeteksi secara statis)")
+            } else {
+                for (ex in mp.excludedSystems) {
+                    appendLine("    * ${ex.category.label}: ${ex.separationNote}")
+                    for (ev in ex.evidence) {
+                        appendLine("      - $ev")
+                    }
+                }
+            }
+            appendLine()
+        }
+
         report.moddingSurface?.let { ms ->
-            appendLine("[3] PERMUKAAN MOD & STRUKTUR CLASS APLIKASI (GENERIC)")
+            appendLine("[4] PERMUKAAN MOD & STRUKTUR CLASS APLIKASI (GENERIC)")
             appendLine("  Namespace           : ${ms.appNamespacePrefix.ifEmpty { m.packageName }}")
             appendLine("  Keterbacaan DEX     : ${ms.readabilityStatus}")
             appendLine("  Class Aplikasi      : ${ms.appOwnedClassCount} total (${ms.readableClassCount} readable, ${ms.obfuscatedClassCount} pendek/obfuscated)")
@@ -347,7 +425,7 @@ object ApkInspectionReportExporter {
             appendLine()
         }
 
-        appendLine("[4] SPLIT APK & INTEGRITAS")
+        appendLine("[5] SPLIT APK & INTEGRITAS")
         for (sp in report.splits) {
             val typeLbl = if (sp.isBase) "Base" else (sp.splitName ?: "Split")
             appendLine("  - ${sp.fileName} [$typeLbl] | ${formatBytes(sp.sizeBytes)} | DEX=${sp.dexEntries.size} | .so=${sp.nativeLibs.size}")
@@ -355,7 +433,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("[5] TANDA TANGAN APK")
+        appendLine("[6] TANDA TANGAN APK")
         appendLine("  Terverifikasi       : ${s.verified} (v1=${s.v1Scheme}, v2=${s.v2Scheme}, v3=${s.v3Scheme})")
         appendLine("  Signer DN           : ${s.signerSubjectDn ?: "n/a"}")
         appendLine("  Signer SHA-256      : ${s.signerCertSha256 ?: "n/a"}")
@@ -365,7 +443,7 @@ object ApkInspectionReportExporter {
         appendLine()
 
         val allNativeInfos = report.splits.flatMap { it.nativeLibInfos }
-        appendLine("[6] NATIVE LIBRARIES & 16 KB ALIGNMENT (${allNativeInfos.size})")
+        appendLine("[7] NATIVE LIBRARIES & 16 KB ALIGNMENT (${allNativeInfos.size})")
         if (allNativeInfos.isEmpty()) {
             appendLine("  (tidak ada native library .so)")
         } else {
@@ -383,7 +461,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("[7] RINGKASAN DEX & PAKET UTAMA")
+        appendLine("[8] RINGKASAN DEX & PAKET UTAMA")
         if (report.dexSummaries.isEmpty()) {
             appendLine("  (tidak ada file DEX)")
         } else {
@@ -402,7 +480,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("[8] MANIFEST: IZIN & KOMPONEN")
+        appendLine("[9] MANIFEST: IZIN & KOMPONEN")
         appendLine(
             "  Komponen            : ${m.activities.size} Activity, ${m.services.size} Service, " +
                 "${m.receivers.size} Receiver, ${m.providers.size} Provider"
@@ -427,7 +505,7 @@ object ApkInspectionReportExporter {
         appendLine()
 
         val totalAssets = report.splits.sumOf { it.assetEntryCount }
-        appendLine("[9] ASET & RUNTIME ASA FORGE")
+        appendLine("[10] ASET & RUNTIME ASA FORGE")
         appendLine("  Total File assets/  : $totalAssets")
         appendLine("  Runtime Config      : ${report.hasAsaRuntimeConfig}")
         appendLine("  Modul di APK        : ${report.deployedModuleIds.joinToString(", ").ifEmpty { "(tidak ada)" }}")
