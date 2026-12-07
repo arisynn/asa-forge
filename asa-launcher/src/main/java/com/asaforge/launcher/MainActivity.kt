@@ -30,7 +30,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import com.asaforge.core.inspector.ApkInspectionReportExporter
 import com.asaforge.core.inspector.ApkInspector
+import com.asaforge.core.inspector.InspectionExportFormat
 import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
@@ -65,15 +67,17 @@ class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
         private const val APP_VERSION = "2.0.0"
-        private const val APP_VERSION_CODE = 211
+        private const val APP_VERSION_CODE = 212
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
         private const val REQ_IMPORT_TARGET_DESC = 4004
         private const val REQ_IMPORT_EXTERNAL_APK = 4005
+        private const val REQ_EXPORT_INSPECT_REPORT = 4006
 
         private const val STATE_ACTIVE_TAB = "state_active_tab"
         private const val STATE_SELECTED_PKG = "state_selected_pkg"
+        private const val STATE_INSPECTING_PKG = "state_inspecting_pkg"
 
         internal const val BANNER_AUTO_DISMISS_MS = 3500L
         internal const val BANNER_ERROR_DISMISS_MS = 5000L
@@ -113,6 +117,7 @@ class MainActivity : Activity() {
 
     private var activeTab: NavTab = NavTab.LIBRARY
     private var selectedLibraryPkg: String? = null
+    private var inspectingLibraryPkg: String? = null
     private var historyFocusPkg: String? = null
     private var librarySearchQuery: String = ""
     private var libraryFilter: LibraryFilter = LibraryFilter.ALL
@@ -131,6 +136,9 @@ class MainActivity : Activity() {
     @Volatile
     private var pendingExportRecord: RegisteredModuleRecord? = null
 
+    @Volatile
+    private var pendingInspectExport: Pair<LibraryAppEntry, InspectionExportFormat>? = null
+
     private val hideBannerRunnable = Runnable { dismissBannerAnimated() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -140,6 +148,7 @@ class MainActivity : Activity() {
                 runCatching { activeTab = NavTab.valueOf(saved) }
             }
             selectedLibraryPkg = savedInstanceState.getString(STATE_SELECTED_PKG)
+            inspectingLibraryPkg = savedInstanceState.getString(STATE_INSPECTING_PKG)
         }
         palette = AsaThemePalette.resolve(this)
         applySystemBarsAppearance()
@@ -335,6 +344,7 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     if (tab == NavTab.LIBRARY && activeTab == NavTab.LIBRARY) {
                         selectedLibraryPkg = null
+                        inspectingLibraryPkg = null
                         showTechnicalDetails = false
                     }
                     activeTab = tab
@@ -391,6 +401,7 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_ACTIVE_TAB, activeTab.name)
         selectedLibraryPkg?.let { outState.putString(STATE_SELECTED_PKG, it) }
+        inspectingLibraryPkg?.let { outState.putString(STATE_INSPECTING_PKG, it) }
     }
 
     override fun onResume() {
@@ -400,6 +411,11 @@ class MainActivity : Activity() {
 
     @Deprecated("Standard Activity back handler")
     override fun onBackPressed() {
+        if (activeTab == NavTab.LIBRARY && inspectingLibraryPkg != null) {
+            inspectingLibraryPkg = null
+            renderActiveTab()
+            return
+        }
         if (activeTab == NavTab.LIBRARY && selectedLibraryPkg != null) {
             selectedLibraryPkg = null
             showTechnicalDetails = false
@@ -474,6 +490,17 @@ class MainActivity : Activity() {
 
     // ==================== TAB 1: APPLICATION LIBRARY ====================
     private fun renderLibraryTab() {
+        val inspectPkg = inspectingLibraryPkg
+        if (inspectPkg != null) {
+            val entry = libraryEntries.firstOrNull { it.packageName == inspectPkg }
+            if (entry != null) {
+                renderApkInspectorView(entry)
+                return
+            } else {
+                inspectingLibraryPkg = null
+            }
+        }
+
         val detailPkg = selectedLibraryPkg
         if (detailPkg != null) {
             val entry = libraryEntries.firstOrNull { it.packageName == detailPkg }
@@ -945,6 +972,14 @@ class MainActivity : Activity() {
                     launchTargetDescriptorPicker()
                 })
             }
+
+            addView(secondaryActionButton(
+                label = "Inspeksi APK & Ekspor (.md / .txt)",
+                iconRes = R.drawable.ic_info,
+                accentColor = palette.infoFg
+            ) {
+                openApkInspectorFor(entry)
+            })
         })
 
         // 2. Modules Card
@@ -1086,6 +1121,270 @@ class MainActivity : Activity() {
                     if (!entry.isInstalled) selectedLibraryPkg = null
                     showBanner("Paket impor ${entry.displayName} dihapus.", palette.textSecondary, R.drawable.ic_trash)
                     refreshLibrary(deepPkg = selectedLibraryPkg)
+                })
+            }
+        })
+    }
+
+    private fun openApkInspectorFor(entry: LibraryAppEntry) {
+        inspectingLibraryPkg = entry.packageName
+        if (entry.inspection != null) {
+            renderActiveTab()
+            return
+        }
+        loadingOverlay.show(
+            title = "Menginspeksi ${entry.displayName}",
+            subtitle = "Membaca manifest, tanda tangan, DEX, dan native library...",
+            progressFraction = 0.5f
+        )
+        executor.execute {
+            val devMode = DeveloperModePrefs.isDeveloperModeEnabled(this)
+            runCatching {
+                val scanned = LibraryAppScanner.scanLibrary(
+                    context = this,
+                    targetRegistry = targetRegistryStore,
+                    moduleRegistry = registryStore,
+                    trustStore = trustStore,
+                    offlineLibrary = offlineLibraryStore,
+                    baselineVaultRoot = baselineVaultRoot,
+                    localTargetSignerSha = localTargetSignerSha,
+                    includeSandboxes = devMode,
+                    deepInspectPackage = entry.packageName
+                )
+                libraryEntries = scanned
+            }.onFailure { err ->
+                logLine("APK inspect error: ${err.message}")
+            }
+            runOnUiThread {
+                loadingOverlay.dismiss()
+                renderActiveTab()
+            }
+        }
+    }
+
+    // ==================== BUILT-IN APK INSPECTOR & EXPORT (.MD / .TXT) ====================
+    private fun renderApkInspectorView(entry: LibraryAppEntry) {
+        val insp = entry.inspection
+        val eval = entry.evaluation
+
+        // Top Bar: Back + Export .md & .txt
+        tabContentContainer.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = marginBottom(10)
+
+            addView(filterChip("← Kembali", selected = false, accentText = palette.textPrimary) {
+                inspectingLibraryPkg = null
+                renderActiveTab()
+            })
+            addView(View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            })
+            if (insp != null) {
+                addView(iconChip(".txt", R.drawable.ic_upload, palette.textSecondary) {
+                    launchInspectReportExport(entry, InspectionExportFormat.TEXT)
+                })
+                addView(primaryPillButton("Ekspor .md", R.drawable.ic_upload) {
+                    launchInspectReportExport(entry, InspectionExportFormat.MARKDOWN)
+                })
+            }
+        })
+
+        if (insp == null) {
+            tabContentContainer.addView(makeCard().apply {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Data inspeksi belum tersedia untuk ${entry.displayName}."
+                    textSize = 13f
+                    setTextColor(palette.textSecondary)
+                    setPadding(0, 0, 0, dp(10))
+                })
+                addView(primaryActionButton("Jalankan Inspeksi", R.drawable.ic_refresh) {
+                    LibraryAppScanner.clearCacheFor(entry.packageName)
+                    openApkInspectorFor(entry)
+                })
+            })
+            return
+        }
+
+        val m = insp.manifest
+        val s = insp.signing
+        val allNative = insp.splits.flatMap { it.nativeLibInfos }
+
+        // 1. Ringkasan Aplikasi & Engine
+        tabContentContainer.addView(sectionHeader("INSPEKSI APK • ${entry.displayName.uppercase()}"))
+        tabContentContainer.addView(makeCard().apply {
+            addView(infoRow("Package", m.packageName))
+            addView(infoRow("Versi", "${m.versionName.ifBlank { "n/a" }} (code ${m.versionCode})"))
+            addView(infoRow("SDK", "min ${m.minSdk ?: "?"} • target ${m.targetSdk ?: "?"}"))
+            addView(infoRow("Engine / Stack", insp.detectedEngines.joinToString(", ").ifEmpty { "Android JVM" }))
+            addView(infoRow("ABI", insp.allAbis.sorted().joinToString(", ").ifEmpty { "noarch" }))
+            addView(infoRow("Total Ukuran", "${ApkInspectionReportExporter.formatBytes(insp.totalSizeBytes)} (${insp.splits.size} APK)"))
+            addView(infoRow("Application", m.applicationClassName?.substringAfterLast('.') ?: "(default)"))
+            addView(infoRow("AppComponentFactory", m.appComponentFactory?.substringAfterLast('.') ?: "(none)"))
+            addView(infoRow("Debuggable / extractLibs", "${m.debuggable} / ${m.extractNativeLibs?.toString() ?: "default"}"))
+        })
+
+        // 2. Evaluasi AsaGuard
+        val (stFg, stBg) = colorsForTargetStatus(eval.status)
+        tabContentContainer.addView(sectionHeader("EVALUASI ASAGUARD"))
+        tabContentContainer.addView(makeCard().apply {
+            addView(statusPill(eval.status.labelId, stFg, stBg).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            })
+            addView(infoRow("Kebijakan", eval.policy.decision.name))
+            addView(infoRow("Otorisasi", "${eval.authorization.status.name} (${eval.authorization.basis?.name ?: "NONE"})"))
+            addView(infoRow("Teknis", eval.technical.status.name))
+            if (eval.protectionIndications.isNotEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Indikasi statis (non-blokir): " + eval.protectionIndications.joinToString(", ") { it.code }
+                    textSize = 11f
+                    setTextColor(palette.infoFg)
+                    setPadding(0, dp(6), 0, 0)
+                })
+            }
+            if (eval.verifiedBarriers.isNotEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Penghalang: " + eval.verifiedBarriers.joinToString(", ") { it.code }
+                    textSize = 11f
+                    setTextColor(palette.roseFg)
+                    setPadding(0, dp(4), 0, 0)
+                })
+            }
+        })
+
+        // 3. Split APK & Tanda Tangan
+        tabContentContainer.addView(sectionHeader("SPLIT APK (${insp.splits.size}) & TANDA TANGAN"))
+        tabContentContainer.addView(makeCard().apply {
+            addView(infoRow("Signature Valid", "${s.verified} (v1=${s.v1Scheme}, v2=${s.v2Scheme}, v3=${s.v3Scheme})"))
+            addView(infoRow("Signer SHA-256", s.signerCertSha256?.take(23)?.plus("...") ?: "n/a"))
+            s.signerSubjectDn?.let { dn ->
+                addView(TextView(this@MainActivity).apply {
+                    text = dn
+                    textSize = 10.5f
+                    setTextColor(palette.textMuted)
+                    setPadding(0, dp(2), 0, dp(8))
+                })
+            }
+            for (sp in insp.splits) {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(11), dp(8), dp(11), dp(8))
+                    background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 10)
+                    layoutParams = marginBottom(6)
+                    addView(TextView(this@MainActivity).apply {
+                        val tag = if (sp.isBase) "Base" else (sp.splitName ?: "Split")
+                        text = "${sp.fileName}  ($tag)"
+                        textSize = 12.5f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(palette.textPrimary)
+                    })
+                    addView(TextView(this@MainActivity).apply {
+                        text = "${ApkInspectionReportExporter.formatBytes(sp.sizeBytes)} • ${sp.dexEntries.size} DEX • ${sp.nativeLibs.size} .so • ${sp.sha256.take(16)}..."
+                        textSize = 11f
+                        setTextColor(palette.textSecondary)
+                    })
+                })
+            }
+        })
+
+        // 4. Native Libraries & 16 KB Alignment
+        tabContentContainer.addView(sectionHeader("NATIVE LIBRARIES (${allNative.size})"))
+        tabContentContainer.addView(makeCard().apply {
+            if (allNative.isEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Tidak ada native library (.so)."
+                    textSize = 12f
+                    setTextColor(palette.textMuted)
+                })
+            } else {
+                for (lib in allNative.take(25)) {
+                    addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(5), 0, dp(5))
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            addView(TextView(this@MainActivity).apply {
+                                text = lib.path.substringAfterLast('/')
+                                textSize = 12.5f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(palette.textPrimary)
+                            })
+                            addView(TextView(this@MainActivity).apply {
+                                val comp = if (lib.compressed) "Compressed" else "Stored"
+                                text = "${lib.abi} • ${ApkInspectionReportExporter.formatBytes(lib.sizeBytes)} • $comp"
+                                textSize = 10.5f
+                                setTextColor(palette.textMuted)
+                            })
+                        })
+                        val (aText, aFg, aBg) = when (lib.elfLoad16KbAligned) {
+                            true -> Triple("16 KB OK", palette.emeraldFg, palette.emeraldBg)
+                            false -> Triple("Belum 16 KB", palette.amberFg, palette.amberBg)
+                            null -> Triple(if (lib.elf64) "n/a" else "32-bit", palette.neutralPillFg, palette.neutralPillBg)
+                        }
+                        addView(statusPill(aText, aFg, aBg))
+                    })
+                }
+                if (allNative.size > 25) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "+${allNative.size - 25} library lainnya (lengkap di file ekspor .md/.txt)"
+                        textSize = 11f
+                        setTextColor(palette.textMuted)
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                }
+            }
+        })
+
+        // 5. Ringkasan DEX & Paket Utama
+        tabContentContainer.addView(sectionHeader("DEX (${insp.dexSummaries.size}) & PAKET UTAMA"))
+        tabContentContainer.addView(makeCard().apply {
+            if (insp.dexSummaries.isEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Tidak ada DEX terdeteksi."
+                    textSize = 12f
+                    setTextColor(palette.textMuted)
+                })
+            } else {
+                val totalClasses = insp.dexSummaries.sumOf { it.classDefCount }
+                val totalMethods = insp.dexSummaries.sumOf { it.methodIdCount }
+                addView(infoRow("Total Classes", "$totalClasses"))
+                addView(infoRow("Total Methods", "$totalMethods"))
+                for (d in insp.dexSummaries.take(8)) {
+                    addView(infoRow("${d.entryName} (${d.dexVersion})", "${d.classDefCount} cls • ${ApkInspectionReportExporter.formatBytes(d.sizeBytes)}"))
+                }
+                if (insp.topDexPackages.isNotEmpty()) {
+                    addView(View(this@MainActivity).apply {
+                        setBackgroundColor(palette.strokeSubtle)
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                            topMargin = dp(6)
+                            bottomMargin = dp(6)
+                        }
+                    })
+                    for (pkgItem in insp.topDexPackages.take(12)) {
+                        addView(infoRow(pkgItem.packagePrefix, "${pkgItem.classCount} cls"))
+                    }
+                }
+            }
+        })
+
+        // 6. Manifest Izin & Komponen
+        tabContentContainer.addView(sectionHeader("MANIFEST • IZIN (${m.permissions.size}) & KOMPONEN"))
+        tabContentContainer.addView(makeCard().apply {
+            addView(infoRow("Komponen", "${m.activities.size} Act • ${m.services.size} Svc • ${m.receivers.size} Rcv • ${m.providers.size} Prv"))
+            addView(infoRow("Total Aset", "${insp.splits.sumOf { it.assetEntryCount }} file"))
+            if (m.permissions.isNotEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = m.permissions.take(15).joinToString("\n") { "• $it" } +
+                        if (m.permissions.size > 15) "\n... dan ${m.permissions.size - 15} izin lainnya" else ""
+                    textSize = 10.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(palette.textSecondary)
+                    setPadding(0, dp(8), 0, 0)
                 })
             }
         })
@@ -2022,6 +2321,18 @@ class MainActivity : Activity() {
         startActivityForResult(intent, REQ_EXPORT_AFMOD)
     }
 
+    private fun launchInspectReportExport(entry: LibraryAppEntry, format: InspectionExportFormat) {
+        val insp = entry.inspection ?: return
+        pendingInspectExport = entry to format
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = format.mimeType
+            putExtra(Intent.EXTRA_TITLE, ApkInspectionReportExporter.defaultFileName(insp, format))
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_EXPORT_INSPECT_REPORT)
+    }
+
     private fun launchTargetDescriptorPicker() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -2056,6 +2367,7 @@ class MainActivity : Activity() {
             REQ_EXPORT_AFMOD -> handleSafAfmodExport(uri)
             REQ_EXPORT_DIAG -> handleSafDiagExport(uri)
             REQ_IMPORT_TARGET_DESC -> handleSafTargetDescriptorImport(uri)
+            REQ_EXPORT_INSPECT_REPORT -> handleSafInspectReportExport(uri)
         }
     }
 
@@ -2328,6 +2640,41 @@ class MainActivity : Activity() {
                 logLine("EXPORT_AFMOD_ERR: ${it.message}")
                 runOnUiThread {
                     showBanner("Gagal mengekspor modul.", palette.roseFg, R.drawable.ic_info, BANNER_ERROR_DISMISS_MS)
+                }
+            }
+        }
+    }
+
+    private fun handleSafInspectReportExport(uri: Uri) {
+        val pending = pendingInspectExport ?: return
+        pendingInspectExport = null
+        val (entry, format) = pending
+        val insp = entry.inspection ?: return
+        executor.execute {
+            runCatching {
+                val modLines = entry.matchSummary.matches.map { m ->
+                    "${m.record.name} v${m.record.version} [${m.state.label}] — ${m.reason}"
+                }
+                val content = ApkInspectionReportExporter.format(
+                    format = format,
+                    displayName = entry.displayName,
+                    report = insp,
+                    evaluation = entry.evaluation,
+                    matchedModuleSummaries = modLines
+                )
+                contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(StandardCharsets.UTF_8)) }
+                logLine("EXPORT_INSPECT_OK pkg=${entry.packageName} format=${format.extension}")
+                runOnUiThread {
+                    showBanner(
+                        "Laporan .${format.extension} ${entry.displayName} tersimpan.",
+                        palette.emeraldFg,
+                        R.drawable.ic_check_circle
+                    )
+                }
+            }.onFailure { err ->
+                logLine("EXPORT_INSPECT_ERR: ${err.message}")
+                runOnUiThread {
+                    showBanner("Gagal mengekspor laporan: ${err.message}", palette.roseFg, R.drawable.ic_info, BANNER_ERROR_DISMISS_MS)
                 }
             }
         }

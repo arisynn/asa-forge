@@ -4,7 +4,9 @@
  */
 package com.asaforge.core.cli
 
+import com.asaforge.core.inspector.ApkInspectionReportExporter
 import com.asaforge.core.inspector.ApkInspector
+import com.asaforge.core.inspector.InspectionExportFormat
 import com.asaforge.core.inspector.IntegritySignalScanner
 import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.signing.SigningManager
@@ -30,8 +32,8 @@ fun main(args: Array<String>) {
     if (args.isEmpty()) {
         System.err.println(
             "Usage:\n" +
-                "  inspect <apk-apks-xapk-or-dir>\n" +
-                "  inspect-target [--allow-unpinned-test-key] [--target-descriptor <file.target.json|file.aftarget>] <apk-apks-xapk-or-dir>\n" +
+                "  inspect [--export-md <file.md>] [--export-txt <file.txt>] <apk-apks-xapk-or-dir>\n" +
+                "  inspect-target [--allow-unpinned-test-key] [--target-descriptor <file.target.json|file.aftarget>] [--export-md <file.md>] [--export-txt <file.txt>] <apk-apks-xapk-or-dir>\n" +
                 "  build-afmod <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
                 "  build-afmod-v2 [--scopes <csv>] <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <luaDirOrDash> <assetsDirOrDash> <capsCsvOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
                 "  verify-afmod [--allow-unpinned-test-key] <afmodPath>\n" +
@@ -47,6 +49,8 @@ fun main(args: Array<String>) {
     when (args[0]) {
         "inspect", "inspect-target" -> {
             var allowUnpinned = false
+            var exportMdPath: String? = null
+            var exportTxtPath: String? = null
             val registry = TargetRegistryStore(storeDir = null, includeBuiltins = true)
             val positional = mutableListOf<String>()
             var idx = 1
@@ -56,6 +60,14 @@ fun main(args: Array<String>) {
                     "--target-descriptor" -> {
                         require(idx + 1 < args.size) { "--target-descriptor requires a file path" }
                         loadDescriptorOrPackIntoRegistry(File(args[++idx]), registry, allowUnpinned)
+                    }
+                    "--export-md" -> {
+                        require(idx + 1 < args.size) { "--export-md requires an output file path" }
+                        exportMdPath = args[++idx]
+                    }
+                    "--export-txt" -> {
+                        require(idx + 1 < args.size) { "--export-txt requires an output file path" }
+                        exportTxtPath = args[++idx]
                     }
                     else -> positional += args[idx]
                 }
@@ -87,6 +99,34 @@ fun main(args: Array<String>) {
                 println("PrimaryReason: ${eval.primaryReason}")
                 println("ProtectionIndications: ${eval.protectionIndications.map { "${it.code}[${it.stage.name}]" }}")
                 println("VerifiedBarriers: ${eval.verifiedBarriers.map { "${it.code}[${it.stage.name}]" }}")
+                val appLabel = registry.findDescriptor(report.manifest.packageName)?.displayName
+                    ?: report.manifest.packageName
+                exportMdPath?.let { p ->
+                    val out = File(p)
+                    out.parentFile?.mkdirs()
+                    out.writeText(
+                        ApkInspectionReportExporter.format(
+                            format = InspectionExportFormat.MARKDOWN,
+                            displayName = appLabel,
+                            report = report,
+                            evaluation = eval
+                        )
+                    )
+                    println("ExportedMarkdown: ${out.absolutePath}")
+                }
+                exportTxtPath?.let { p ->
+                    val out = File(p)
+                    out.parentFile?.mkdirs()
+                    out.writeText(
+                        ApkInspectionReportExporter.format(
+                            format = InspectionExportFormat.TEXT,
+                            displayName = appLabel,
+                            report = report,
+                            evaluation = eval
+                        )
+                    )
+                    println("ExportedText: ${out.absolutePath}")
+                }
             } finally {
                 tmpExtract.deleteRecursively()
             }

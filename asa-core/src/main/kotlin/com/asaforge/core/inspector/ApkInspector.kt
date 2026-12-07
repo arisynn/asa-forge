@@ -7,7 +7,9 @@ package com.asaforge.core.inspector
 import com.android.apksig.ApkVerifier
 import com.asaforge.core.model.ApkEntrySummary
 import com.asaforge.core.model.ApkInspectionReport
+import com.asaforge.core.model.DexFileSummary
 import com.asaforge.core.model.ManifestSummary
+import com.asaforge.core.model.NativeLibInfo
 import com.asaforge.core.model.SigningInfoSummary
 import com.asaforge.core.model.SplitSet
 import com.asaforge.core.model.WildDarknessCompatReport
@@ -18,6 +20,7 @@ import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.security.StrictJsonParser
 import java.io.File
 import java.security.MessageDigest
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
 /**
@@ -34,8 +37,10 @@ object ApkInspector {
 
     fun inspectSplitSet(splitSet: SplitSet): ApkInspectionReport {
         val baseManifest = parseManifestFromApk(splitSet.baseApk)
+        val dexSummaries = mutableListOf<DexFileSummary>()
+        val dexPkgMaps = mutableListOf<Map<String, Int>>()
         val summaries = splitSet.allApks.map { file ->
-            inspectApkFile(file, isBase = (file == splitSet.baseApk))
+            inspectApkFile(file, isBase = (file == splitSet.baseApk), dexSummaries = dexSummaries, dexPkgMaps = dexPkgMaps)
         }
         val signing = verifySigning(splitSet.baseApk)
         val allAbis = summaries.flatMap { it.abis }.toSet()
@@ -45,6 +50,8 @@ object ApkInspector {
         val hasRuntimeConfig = summaries.any { it.hasAsaRuntimeConfig }
         val deployedVersions = readDeployedModuleVersions(splitSet.baseApk)
         val deployedIds = deployedVersions.keys.toList()
+        val topPackages = DexQuickInspector.mergeTopPackages(dexPkgMaps, limit = 15)
+        val engines = detectEngines(summaries, topPackages.map { it.packagePrefix }, hasBpk, hasLibGame)
 
         return ApkInspectionReport(
             manifest = baseManifest,
@@ -56,7 +63,10 @@ object ApkInspector {
             hasLibGameSo = hasLibGame,
             hasAsaRuntimeConfig = hasRuntimeConfig,
             deployedModuleIds = deployedIds,
-            deployedModuleVersions = deployedVersions
+            deployedModuleVersions = deployedVersions,
+            detectedEngines = engines,
+            dexSummaries = dexSummaries,
+            topDexPackages = topPackages
         )
     }
 
@@ -88,10 +98,19 @@ object ApkInspector {
         }.getOrDefault(emptyMap())
     }
 
-    private fun inspectApkFile(file: File, isBase: Boolean): ApkEntrySummary {
+    private fun inspectApkFile(
+        file: File,
+        isBase: Boolean,
+        dexSummaries: MutableList<DexFileSummary>,
+        dexPkgMaps: MutableList<Map<String, Int>>
+    ): ApkEntrySummary {
         val dexEntries = mutableListOf<String>()
         val nativeLibs = mutableListOf<String>()
+        val nativeLibInfos = mutableListOf<NativeLibInfo>()
         val abis = mutableSetOf<String>()
+        val sampleAssets = mutableListOf<String>()
+        var totalEntries = 0
+        var assetEntryCount = 0
         var hasBpk = false
         var hasRuntimeConfig = false
         var splitName: String? = null
@@ -104,16 +123,47 @@ object ApkInspector {
             }
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
-                val name = entries.nextElement().name
+                val entry = entries.nextElement()
+                val name = entry.name
+                totalEntries++
                 when {
-                    name.matches(Regex("^classes\\d*\\.dex$")) -> dexEntries += name
+                    name.matches(Regex("^classes\\d*\\.dex$")) -> {
+                        dexEntries += name
+                        if (entry.size in 112L..25_000_000L || entry.size < 0L) {
+                            runCatching {
+                                val dexBytes = zip.getInputStream(entry).use { it.readBytes() }
+                                if (dexBytes.size <= 25_000_000) {
+                                    DexQuickInspector.inspectDex(file.name, name, dexBytes)?.let { parsed ->
+                                        dexSummaries += parsed.summary
+                                        dexPkgMaps += parsed.packageCounts
+                                    }
+                                }
+                            }
+                        }
+                    }
                     name.startsWith("lib/") && name.endsWith(".so") -> {
                         nativeLibs += name
                         val parts = name.split('/')
-                        if (parts.size >= 3) abis += parts[1]
+                        val abi = if (parts.size >= 3) parts[1] else "unknown"
+                        if (parts.size >= 3) abis += abi
+                        val (elf64, aligned16k) = runCatching {
+                            zip.getInputStream(entry).use { DexQuickInspector.inspectElf16KbAlignment(it) }
+                        }.getOrDefault(false to null)
+                        nativeLibInfos += NativeLibInfo(
+                            path = name,
+                            abi = abi,
+                            sizeBytes = entry.size.coerceAtLeast(0L),
+                            compressed = entry.method != ZipEntry.STORED,
+                            elf64 = elf64,
+                            elfLoad16KbAligned = aligned16k
+                        )
                     }
-                    name == BPK_ASSET -> hasBpk = true
-                    name == RUNTIME_CONFIG_ASSET || name == LEGACY_MODULE_MANIFEST_ASSET -> hasRuntimeConfig = true
+                    name.startsWith("assets/") && !entry.isDirectory -> {
+                        assetEntryCount++
+                        if (sampleAssets.size < 15) sampleAssets += name
+                        if (name == BPK_ASSET) hasBpk = true
+                        if (name == RUNTIME_CONFIG_ASSET || name == LEGACY_MODULE_MANIFEST_ASSET) hasRuntimeConfig = true
+                    }
                 }
             }
         }
@@ -129,8 +179,35 @@ object ApkInspector {
             nativeLibs = nativeLibs.sorted(),
             abis = abis,
             hasBpkAsset = hasBpk,
-            hasAsaRuntimeConfig = hasRuntimeConfig
+            hasAsaRuntimeConfig = hasRuntimeConfig,
+            totalEntryCount = totalEntries,
+            assetEntryCount = assetEntryCount,
+            sampleAssetPaths = sampleAssets,
+            nativeLibInfos = nativeLibInfos.sortedBy { it.path }
         )
+    }
+
+    private fun detectEngines(
+        splits: List<ApkEntrySummary>,
+        topPackages: List<String>,
+        hasBpk: Boolean,
+        hasLibGame: Boolean
+    ): List<String> {
+        val libs = splits.flatMap { it.nativeLibs }.map { it.substringAfterLast('/') }.toSet()
+        val out = linkedSetOf<String>()
+        if ("libil2cpp.so" in libs) out += "Unity (IL2CPP)"
+        else if ("libunity.so" in libs || "libmono.so" in libs) out += "Unity"
+        if ("libgdx.so" in libs || topPackages.any { it.startsWith("com.badlogic.gdx") }) out += "libGDX"
+        if ("libflutter.so" in libs) out += "Flutter"
+        if ("libreactnativejni.so" in libs || "libhermes.so" in libs) out += "React Native"
+        if ("libUE4.so" in libs || "libUnreal.so" in libs) out += "Unreal Engine"
+        if ("libgodot_android.so" in libs) out += "Godot"
+        if (libs.any { it.startsWith("libcocos2d") }) out += "Cocos2d-x"
+        if (hasLibGame && hasBpk) out += "Native C++/Lua (Bla/BPK)"
+        if (out.isEmpty()) {
+            out += if (libs.isEmpty()) "Android JVM / DEX (Pure)" else "Android JVM + Native C/C++"
+        }
+        return out.toList()
     }
 
     fun verifySigning(apkFile: File): SigningInfoSummary {

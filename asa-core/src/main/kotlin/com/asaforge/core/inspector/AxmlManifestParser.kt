@@ -26,11 +26,13 @@ object AxmlManifestParser {
     internal const val TYPE_INT_HEX = 0x11
     internal const val TYPE_INT_BOOLEAN = 0x12
 
+    internal const val ATTR_NAME = 0x01010003
     internal const val ATTR_VERSION_CODE = 0x0101021b
     internal const val ATTR_VERSION_NAME = 0x0101021c
     internal const val ATTR_MIN_SDK = 0x0101020c
     internal const val ATTR_TARGET_SDK = 0x01010270
     internal const val ATTR_DEBUGGABLE = 0x0101000f
+    internal const val ATTR_EXTRACT_NATIVE_LIBS = 0x010104ea
     internal const val ATTR_APP_COMPONENT_FACTORY = 0x0101057a
     internal const val ATTR_VERSION_CODE_MAJOR = 0x01010576
 
@@ -60,8 +62,15 @@ object AxmlManifestParser {
         var minSdk: Int? = null
         var targetSdk: Int? = null
         var appComponentFactory: String? = null
+        var applicationClassName: String? = null
+        var extractNativeLibs: Boolean? = null
         var splitName: String? = null
         var debuggable = false
+        val permissions = linkedSetOf<String>()
+        val activities = linkedSetOf<String>()
+        val services = linkedSetOf<String>()
+        val receivers = linkedSetOf<String>()
+        val providers = linkedSetOf<String>()
 
         var pos = rootHeaderSize
         val limit = minOf(totalSize, axmlBytes.size)
@@ -127,12 +136,43 @@ object AxmlManifestParser {
                                         if (dataType == TYPE_INT_DEC || dataType == TYPE_INT_HEX) targetSdk = dataVal
                                 }
                                 "application" -> when {
+                                    attrResId == ATTR_NAME || attrName == "name" ->
+                                        applicationClassName = stringVal()
                                     attrResId == ATTR_APP_COMPONENT_FACTORY || attrName == "appComponentFactory" ->
                                         appComponentFactory = stringVal()
                                     attrResId == ATTR_DEBUGGABLE || attrName == "debuggable" ->
                                         if (dataType == TYPE_INT_BOOLEAN || dataType == TYPE_INT_DEC) {
                                             debuggable = dataVal != 0
                                         }
+                                    attrResId == ATTR_EXTRACT_NATIVE_LIBS || attrName == "extractNativeLibs" ->
+                                        if (dataType == TYPE_INT_BOOLEAN || dataType == TYPE_INT_DEC) {
+                                            extractNativeLibs = dataVal != 0
+                                        }
+                                }
+                                "uses-permission", "uses-permission-sdk-23" -> {
+                                    if (attrResId == ATTR_NAME || attrName == "name") {
+                                        stringVal()?.takeIf { it.isNotBlank() }?.let { permissions += it }
+                                    }
+                                }
+                                "activity", "activity-alias" -> {
+                                    if (attrResId == ATTR_NAME || attrName == "name") {
+                                        stringVal()?.takeIf { it.isNotBlank() }?.let { activities += it }
+                                    }
+                                }
+                                "service" -> {
+                                    if (attrResId == ATTR_NAME || attrName == "name") {
+                                        stringVal()?.takeIf { it.isNotBlank() }?.let { services += it }
+                                    }
+                                }
+                                "receiver" -> {
+                                    if (attrResId == ATTR_NAME || attrName == "name") {
+                                        stringVal()?.takeIf { it.isNotBlank() }?.let { receivers += it }
+                                    }
+                                }
+                                "provider" -> {
+                                    if (attrResId == ATTR_NAME || attrName == "name") {
+                                        stringVal()?.takeIf { it.isNotBlank() }?.let { providers += it }
+                                    }
                                 }
                             }
                         }
@@ -151,7 +191,14 @@ object AxmlManifestParser {
             targetSdk = targetSdk,
             appComponentFactory = appComponentFactory,
             splitName = splitName,
-            debuggable = debuggable
+            debuggable = debuggable,
+            applicationClassName = applicationClassName,
+            extractNativeLibs = extractNativeLibs,
+            permissions = permissions.toList().sorted(),
+            activities = activities.toList().sorted(),
+            services = services.toList().sorted(),
+            receivers = receivers.toList().sorted(),
+            providers = providers.toList().sorted()
         )
     }
 

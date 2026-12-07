@@ -1,0 +1,371 @@
+/*
+ * Copyright (c) 2026 Karisyono <arisyn@outlook.co.id>
+ * SPDX-License-Identifier: MPL-2.0
+ */
+package com.asaforge.core.inspector
+
+import com.asaforge.core.model.ApkInspectionReport
+import com.asaforge.guard.policy.TargetEvaluationReport
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+enum class InspectionExportFormat(val extension: String, val mimeType: String, val label: String) {
+    MARKDOWN("md", "text/markdown", "Markdown (.md)"),
+    TEXT("txt", "text/plain", "Plain Text (.txt)")
+}
+
+/**
+ * Formats read-only APK inspection & AsaGuard evaluation results into clean Markdown (.md)
+ * or Plain Text (.txt) reports suitable for sharing, archiving, or review.
+ */
+object ApkInspectionReportExporter {
+
+    private val UTC_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US).withZone(ZoneOffset.UTC)
+
+    fun defaultFileName(report: ApkInspectionReport, format: InspectionExportFormat): String {
+        val safePkg = report.manifest.packageName.ifBlank { "unknown" }.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeVer = report.manifest.versionName.ifBlank { report.manifest.versionCode.toString() }
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return "${safePkg}_v${safeVer}_inspect.${format.extension}"
+    }
+
+    fun format(
+        format: InspectionExportFormat,
+        displayName: String,
+        report: ApkInspectionReport,
+        evaluation: TargetEvaluationReport? = null,
+        matchedModuleSummaries: List<String> = emptyList(),
+        exportedAtUtc: String = UTC_FORMATTER.format(Instant.now())
+    ): String = when (format) {
+        InspectionExportFormat.MARKDOWN -> formatMarkdown(displayName, report, evaluation, matchedModuleSummaries, exportedAtUtc)
+        InspectionExportFormat.TEXT -> formatPlainText(displayName, report, evaluation, matchedModuleSummaries, exportedAtUtc)
+    }
+
+    private fun formatMarkdown(
+        displayName: String,
+        report: ApkInspectionReport,
+        evaluation: TargetEvaluationReport?,
+        matchedModuleSummaries: List<String>,
+        exportedAtUtc: String
+    ): String = buildString {
+        val m = report.manifest
+        val s = report.signing
+        appendLine("# Laporan Inspeksi APK: $displayName")
+        appendLine()
+        appendLine("- **Dibuat:** $exportedAtUtc")
+        appendLine("- **Tool:** Asa Forge APK Inspector")
+        appendLine()
+
+        appendLine("## 1. Ringkasan Aplikasi")
+        appendLine()
+        appendLine("| Atribut | Nilai |")
+        appendLine("|---|---|")
+        appendLine("| Nama Aplikasi | ${escMd(displayName)} |")
+        appendLine("| Package Name | `${m.packageName}` |")
+        appendLine("| Versi | `${m.versionName.ifBlank { "n/a" }}` (`versionCode = ${m.versionCode}`) |")
+        appendLine("| SDK | `minSdk = ${m.minSdk ?: "?"}`, `targetSdk = ${m.targetSdk ?: "?"}` |")
+        appendLine("| Application Class | `${m.applicationClassName ?: "(default)"}` |")
+        appendLine("| AppComponentFactory | `${m.appComponentFactory ?: "(none)"}` |")
+        appendLine("| Debuggable | `${m.debuggable}` |")
+        appendLine("| extractNativeLibs | `${m.extractNativeLibs?.toString() ?: "(default)"}` |")
+        appendLine("| ABI | `${report.allAbis.sorted().joinToString(", ").ifEmpty { "noarch" }}` |")
+        appendLine("| Engine / Stack | ${report.detectedEngines.joinToString(", ").ifEmpty { "Android JVM/DEX" }} |")
+        appendLine("| Total Ukuran | ${formatBytes(report.totalSizeBytes)} (${report.splits.size} APK) |")
+        appendLine()
+
+        if (evaluation != null) {
+            appendLine("## 2. Evaluasi AsaGuard (4 Sumbu)")
+            appendLine()
+            appendLine("- **Status:** `${evaluation.status.name}` (${evaluation.status.labelId})")
+            appendLine("- **Dapat Dipatch:** `${evaluation.canPatch}`")
+            appendLine("- **Kebijakan:** `${evaluation.policy.decision.name}`")
+            appendLine("- **Otorisasi:** `${evaluation.authorization.status.name}` (`basis = ${evaluation.authorization.basis?.name ?: "NONE"}`)")
+            appendLine("- **Teknis:** `${evaluation.technical.status.name}` (`runtimeTested = ${evaluation.technical.runtimeTested}`)")
+            appendLine("- **Alasan:** ${evaluation.primaryReason}")
+            if (evaluation.protectionIndications.isNotEmpty()) {
+                appendLine("- **Indikasi Statis (Non-Blokir):**")
+                for (sig in evaluation.protectionIndications) {
+                    appendLine("  - `${sig.code}` (${sig.stage.name}): ${sig.summary}")
+                }
+            }
+            if (evaluation.verifiedBarriers.isNotEmpty()) {
+                appendLine("- **Penghalang Terverifikasi:**")
+                for (sig in evaluation.verifiedBarriers) {
+                    appendLine("  - `${sig.code}` (${sig.stage.name}): ${sig.summary}")
+                }
+            }
+            appendLine()
+        }
+
+        appendLine("## 3. Inventaris Split APK & Integritas")
+        appendLine()
+        appendLine("| File | Tipe | Ukuran | DEX | Native `.so` | SHA-256 |")
+        appendLine("|---|---|---:|---:|---:|---|")
+        for (sp in report.splits) {
+            val typeLbl = if (sp.isBase) "Base" else (sp.splitName ?: "Split")
+            appendLine(
+                "| `${sp.fileName}` | $typeLbl | ${formatBytes(sp.sizeBytes)} | " +
+                    "${sp.dexEntries.size} | ${sp.nativeLibs.size} | `${sp.sha256}` |"
+            )
+        }
+        appendLine()
+
+        appendLine("## 4. Tanda Tangan APK")
+        appendLine()
+        appendLine("- **Terverifikasi:** `${s.verified}`")
+        appendLine("- **Skema:** v1=`${s.v1Scheme}`, v2=`${s.v2Scheme}`, v3=`${s.v3Scheme}`")
+        appendLine("- **Signer DN:** `${s.signerSubjectDn ?: "n/a"}`")
+        appendLine("- **Signer SHA-256:** `${s.signerCertSha256 ?: "n/a"}`")
+        if (s.errors.isNotEmpty()) {
+            appendLine("- **Error Verifikasi:** ${s.errors.joinToString("; ")}")
+        }
+        appendLine()
+
+        val allNativeInfos = report.splits.flatMap { it.nativeLibInfos }
+        appendLine("## 5. Native Libraries & Kompatibilitas 16 KB (${allNativeInfos.size})")
+        appendLine()
+        if (allNativeInfos.isEmpty()) {
+            appendLine("Tidak ada native library (`.so`).")
+        } else {
+            appendLine("| Library | ABI | Ukuran | Kompresi | ELF 16 KB |")
+            appendLine("|---|---|---:|---|---|")
+            for (lib in allNativeInfos) {
+                val alignStr = when (lib.elfLoad16KbAligned) {
+                    true -> "OK (16 KB)"
+                    false -> "Belum 16 KB"
+                    null -> if (lib.elf64) "n/a" else "32-bit"
+                }
+                appendLine(
+                    "| `${lib.path.substringAfterLast('/')}` | `${lib.abi}` | ${formatBytes(lib.sizeBytes)} | " +
+                        "${if (lib.compressed) "Compressed" else "Stored"} | $alignStr |"
+                )
+            }
+        }
+        appendLine()
+
+        appendLine("## 6. Ringkasan DEX & Paket Utama")
+        appendLine()
+        if (report.dexSummaries.isEmpty()) {
+            appendLine("Tidak ada file DEX terdeteksi.")
+        } else {
+            appendLine("| Split | File DEX | Versi | Ukuran | Classes | Methods | Strings |")
+            appendLine("|---|---|---|---:|---:|---:|---:|")
+            for (d in report.dexSummaries) {
+                appendLine(
+                    "| `${d.splitFileName}` | `${d.entryName}` | `${d.dexVersion}` | " +
+                        "${formatBytes(d.sizeBytes)} | ${d.classDefCount} | ${d.methodIdCount} | ${d.stringIdCount} |"
+                )
+            }
+            if (report.topDexPackages.isNotEmpty()) {
+                appendLine()
+                appendLine("### Paket DEX Terbanyak")
+                appendLine()
+                for (pkg in report.topDexPackages) {
+                    appendLine("- `${pkg.packagePrefix}` — ${pkg.classCount} class")
+                }
+            }
+        }
+        appendLine()
+
+        appendLine("## 7. Manifest: Izin & Komponen")
+        appendLine()
+        appendLine(
+            "- **Komponen:** ${m.activities.size} Activity, ${m.services.size} Service, " +
+                "${m.receivers.size} Receiver, ${m.providers.size} Provider"
+        )
+        appendLine("- **Izin (`uses-permission`, ${m.permissions.size}):**")
+        if (m.permissions.isEmpty()) {
+            appendLine("  - (tidak ada izin yang dideklarasikan)")
+        } else {
+            for (p in m.permissions) {
+                appendLine("  - `$p`")
+            }
+        }
+        if (m.activities.isNotEmpty()) {
+            appendLine("- **Activities (maks. 20):**")
+            for (act in m.activities.take(20)) {
+                appendLine("  - `$act`")
+            }
+            if (m.activities.size > 20) {
+                appendLine("  - ... dan ${m.activities.size - 20} lainnya")
+            }
+        }
+        appendLine()
+
+        val totalAssets = report.splits.sumOf { it.assetEntryCount }
+        val sampleAssets = report.splits.flatMap { it.sampleAssetPaths }.distinct().take(15)
+        appendLine("## 8. Aset & Status Runtime Asa Forge")
+        appendLine()
+        appendLine("- **Total File `assets/`:** $totalAssets")
+        if (sampleAssets.isNotEmpty()) {
+            appendLine("- **Contoh Aset:** ${sampleAssets.joinToString(", ") { "`$it`" }}")
+        }
+        appendLine("- **Runtime Config Asa Forge di APK:** `${report.hasAsaRuntimeConfig}`")
+        appendLine(
+            "- **Modul Terpasang di APK:** " +
+                if (report.deployedModuleIds.isEmpty()) "(tidak ada)"
+                else report.deployedModuleIds.joinToString(", ") { id ->
+                    val vc = report.deployedModuleVersions[id]
+                    if (vc != null && vc > 0) "`$id` (vc$vc)" else "`$id`"
+                }
+        )
+        if (matchedModuleSummaries.isNotEmpty()) {
+            appendLine("- **Modul `.afmod` di Library Lokal:**")
+            for (line in matchedModuleSummaries) {
+                appendLine("  - $line")
+            }
+        }
+    }
+
+    private fun formatPlainText(
+        displayName: String,
+        report: ApkInspectionReport,
+        evaluation: TargetEvaluationReport?,
+        matchedModuleSummaries: List<String>,
+        exportedAtUtc: String
+    ): String = buildString {
+        val m = report.manifest
+        val s = report.signing
+        appendLine("============================================================")
+        appendLine("LAPORAN INSPEKSI APK: $displayName")
+        appendLine("Dibuat : $exportedAtUtc")
+        appendLine("Tool   : Asa Forge APK Inspector")
+        appendLine("============================================================")
+        appendLine()
+
+        appendLine("[1] RINGKASAN APLIKASI")
+        appendLine("  Nama                : $displayName")
+        appendLine("  Package             : ${m.packageName}")
+        appendLine("  Versi               : ${m.versionName.ifBlank { "n/a" }} (versionCode=${m.versionCode})")
+        appendLine("  SDK                 : minSdk=${m.minSdk ?: "?"}, targetSdk=${m.targetSdk ?: "?"}")
+        appendLine("  Application Class   : ${m.applicationClassName ?: "(default)"}")
+        appendLine("  AppComponentFactory : ${m.appComponentFactory ?: "(none)"}")
+        appendLine("  Debuggable          : ${m.debuggable}")
+        appendLine("  extractNativeLibs   : ${m.extractNativeLibs?.toString() ?: "(default)"}")
+        appendLine("  ABI                 : ${report.allAbis.sorted().joinToString(", ").ifEmpty { "noarch" }}")
+        appendLine("  Engine / Stack      : ${report.detectedEngines.joinToString(", ").ifEmpty { "Android JVM/DEX" }}")
+        appendLine("  Total Ukuran        : ${formatBytes(report.totalSizeBytes)} (${report.splits.size} APK)")
+        appendLine()
+
+        if (evaluation != null) {
+            appendLine("[2] EVALUASI ASAGUARD (4 SUMBU)")
+            appendLine("  Status              : ${evaluation.status.name} (${evaluation.status.labelId})")
+            appendLine("  Dapat Dipatch       : ${evaluation.canPatch}")
+            appendLine("  Kebijakan           : ${evaluation.policy.decision.name}")
+            appendLine("  Otorisasi           : ${evaluation.authorization.status.name} (basis=${evaluation.authorization.basis?.name ?: "NONE"})")
+            appendLine("  Teknis              : ${evaluation.technical.status.name} (runtimeTested=${evaluation.technical.runtimeTested})")
+            appendLine("  Alasan              : ${evaluation.primaryReason}")
+            for (sig in evaluation.protectionIndications) {
+                appendLine("  Indikasi [Non-Blok] : ${sig.code} (${sig.stage.name}) - ${sig.summary}")
+            }
+            for (sig in evaluation.verifiedBarriers) {
+                appendLine("  Penghalang          : ${sig.code} (${sig.stage.name}) - ${sig.summary}")
+            }
+            appendLine()
+        }
+
+        appendLine("[3] SPLIT APK & INTEGRITAS")
+        for (sp in report.splits) {
+            val typeLbl = if (sp.isBase) "Base" else (sp.splitName ?: "Split")
+            appendLine("  - ${sp.fileName} [$typeLbl] | ${formatBytes(sp.sizeBytes)} | DEX=${sp.dexEntries.size} | .so=${sp.nativeLibs.size}")
+            appendLine("    SHA-256: ${sp.sha256}")
+        }
+        appendLine()
+
+        appendLine("[4] TANDA TANGAN APK")
+        appendLine("  Terverifikasi       : ${s.verified} (v1=${s.v1Scheme}, v2=${s.v2Scheme}, v3=${s.v3Scheme})")
+        appendLine("  Signer DN           : ${s.signerSubjectDn ?: "n/a"}")
+        appendLine("  Signer SHA-256      : ${s.signerCertSha256 ?: "n/a"}")
+        if (s.errors.isNotEmpty()) {
+            appendLine("  Error               : ${s.errors.joinToString("; ")}")
+        }
+        appendLine()
+
+        val allNativeInfos = report.splits.flatMap { it.nativeLibInfos }
+        appendLine("[5] NATIVE LIBRARIES & 16 KB ALIGNMENT (${allNativeInfos.size})")
+        if (allNativeInfos.isEmpty()) {
+            appendLine("  (tidak ada native library .so)")
+        } else {
+            for (lib in allNativeInfos) {
+                val alignStr = when (lib.elfLoad16KbAligned) {
+                    true -> "16KB=OK"
+                    false -> "16KB=NO"
+                    null -> if (lib.elf64) "16KB=n/a" else "32-bit"
+                }
+                appendLine(
+                    "  - ${lib.path} | ${formatBytes(lib.sizeBytes)} | " +
+                        "${if (lib.compressed) "Compressed" else "Stored"} | $alignStr"
+                )
+            }
+        }
+        appendLine()
+
+        appendLine("[6] RINGKASAN DEX & PAKET UTAMA")
+        if (report.dexSummaries.isEmpty()) {
+            appendLine("  (tidak ada file DEX)")
+        } else {
+            for (d in report.dexSummaries) {
+                appendLine(
+                    "  - ${d.splitFileName}:${d.entryName} (DEX ${d.dexVersion}) | " +
+                        "${formatBytes(d.sizeBytes)} | classes=${d.classDefCount}, methods=${d.methodIdCount}, strings=${d.stringIdCount}"
+                )
+            }
+            if (report.topDexPackages.isNotEmpty()) {
+                appendLine("  Paket DEX terbanyak:")
+                for (pkg in report.topDexPackages) {
+                    appendLine("    * ${pkg.packagePrefix} (${pkg.classCount} class)")
+                }
+            }
+        }
+        appendLine()
+
+        appendLine("[7] MANIFEST: IZIN & KOMPONEN")
+        appendLine(
+            "  Komponen            : ${m.activities.size} Activity, ${m.services.size} Service, " +
+                "${m.receivers.size} Receiver, ${m.providers.size} Provider"
+        )
+        appendLine("  Izin (${m.permissions.size}):")
+        if (m.permissions.isEmpty()) {
+            appendLine("    (tidak ada)")
+        } else {
+            for (p in m.permissions) {
+                appendLine("    - $p")
+            }
+        }
+        if (m.activities.isNotEmpty()) {
+            appendLine("  Activities (maks. 20):")
+            for (act in m.activities.take(20)) {
+                appendLine("    - $act")
+            }
+            if (m.activities.size > 20) {
+                appendLine("    ... dan ${m.activities.size - 20} lainnya")
+            }
+        }
+        appendLine()
+
+        val totalAssets = report.splits.sumOf { it.assetEntryCount }
+        appendLine("[8] ASET & RUNTIME ASA FORGE")
+        appendLine("  Total File assets/  : $totalAssets")
+        appendLine("  Runtime Config      : ${report.hasAsaRuntimeConfig}")
+        appendLine("  Modul di APK        : ${report.deployedModuleIds.joinToString(", ").ifEmpty { "(tidak ada)" }}")
+        if (matchedModuleSummaries.isNotEmpty()) {
+            appendLine("  Modul di Library:")
+            for (line in matchedModuleSummaries) {
+                appendLine("    - $line")
+            }
+        }
+    }
+
+    fun formatBytes(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        return String.format(Locale.US, "%.2f MB", mb)
+    }
+
+    private fun escMd(s: String): String = s.replace("|", "\\|")
+}

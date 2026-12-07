@@ -15,7 +15,38 @@ data class ManifestSummary(
     val targetSdk: Int?,
     val appComponentFactory: String?,
     val splitName: String?,
-    val debuggable: Boolean
+    val debuggable: Boolean,
+    val applicationClassName: String? = null,
+    val extractNativeLibs: Boolean? = null,
+    val permissions: List<String> = emptyList(),
+    val activities: List<String> = emptyList(),
+    val services: List<String> = emptyList(),
+    val receivers: List<String> = emptyList(),
+    val providers: List<String> = emptyList()
+)
+
+data class NativeLibInfo(
+    val path: String,
+    val abi: String,
+    val sizeBytes: Long,
+    val compressed: Boolean,
+    val elf64: Boolean,
+    val elfLoad16KbAligned: Boolean?
+)
+
+data class DexFileSummary(
+    val splitFileName: String,
+    val entryName: String,
+    val sizeBytes: Long,
+    val dexVersion: String,
+    val classDefCount: Int,
+    val methodIdCount: Int,
+    val stringIdCount: Int
+)
+
+data class DexPackageCount(
+    val packagePrefix: String,
+    val classCount: Int
 )
 
 data class ApkEntrySummary(
@@ -29,7 +60,11 @@ data class ApkEntrySummary(
     val nativeLibs: List<String>,
     val abis: Set<String>,
     val hasBpkAsset: Boolean,
-    val hasAsaRuntimeConfig: Boolean
+    val hasAsaRuntimeConfig: Boolean,
+    val totalEntryCount: Int = 0,
+    val assetEntryCount: Int = 0,
+    val sampleAssetPaths: List<String> = emptyList(),
+    val nativeLibInfos: List<NativeLibInfo> = emptyList()
 )
 
 data class SigningInfoSummary(
@@ -52,7 +87,10 @@ data class ApkInspectionReport(
     val hasLibGameSo: Boolean,
     val hasAsaRuntimeConfig: Boolean,
     val deployedModuleIds: List<String>,
-    val deployedModuleVersions: Map<String, Int> = emptyMap()
+    val deployedModuleVersions: Map<String, Int> = emptyMap(),
+    val detectedEngines: List<String> = emptyList(),
+    val dexSummaries: List<DexFileSummary> = emptyList(),
+    val topDexPackages: List<DexPackageCount> = emptyList()
 )
 
 enum class WildDarknessSignerStatus {
