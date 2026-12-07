@@ -15,7 +15,7 @@ import com.asaforge.guard.policy.SignalConfidence
  * STRICT ANTI-FALSE-POSITIVE & HONESTY RULES:
  * 1. ZERO hardcoded package-name rules. Every APK is scanned purely from its artifact structure.
  * 2. Filename-only protection/packer detections (e.g., libpairipcore.so, libDexHelper.so,
- *    libjiagu.so, assets/bpk.png), native library presence, multi-split layout, and custom
+ *    libjiagu.so, libtersafe.so), native library presence, multi-split layout, and custom
  *    AppComponentFactory are strictly emitted as SignalConfidence.INDICATION with
  *    EvidenceStage.STATIC_HEURISTIC. Static scanning NEVER claims runtime incompatibility
  *    before runtime testing has occurred.
@@ -92,15 +92,6 @@ object IntegritySignalScanner {
                 confidence = SignalConfidence.INDICATION,
                 summary = "Multi-split APK bundle (${report.splits.size} splits); uniform re-signing across all splits required.",
                 evidence = "splits=${report.splits.size}",
-                stage = EvidenceStage.STATIC_HEURISTIC
-            )
-        }
-        if (report.hasBpkAsset) {
-            signals += IntegritySignal(
-                code = "PACKED_ASSET_ARCHIVE_HINT",
-                confidence = SignalConfidence.INDICATION,
-                summary = "Custom packed asset archive detected (assets/bpk.png); static presence only (runtime behavior not tested).",
-                evidence = "assets/bpk.png",
                 stage = EvidenceStage.STATIC_HEURISTIC
             )
         }

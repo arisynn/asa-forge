@@ -37,9 +37,6 @@ class TargetAuthorizationException(
  * target authorization, verified technical barriers, or prohibited modification scopes.
  */
 object TargetAuthorizationPolicy {
-    @Deprecated("Reference constant only; no hardcoded policy rules apply to this package.")
-    const val WILD_DARKNESS_PACKAGE = "com.ctugames.km2"
-
     const val SANDBOX_BASIC_PACKAGE = "com.asaforge.sandbox.basic"
     const val SANDBOX_SPLIT_PACKAGE = "com.asaforge.sandbox.split"
     const val SANDBOX_LUA_PACKAGE = "com.asaforge.sandbox.lua"

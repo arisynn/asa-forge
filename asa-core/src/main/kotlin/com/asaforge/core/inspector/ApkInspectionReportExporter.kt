@@ -100,7 +100,52 @@ object ApkInspectionReportExporter {
             appendLine()
         }
 
-        appendLine("## 3. Inventaris Split APK & Integritas")
+        report.moddingSurface?.let { ms ->
+            appendLine("## 3. Permukaan Mod & Struktur Class Aplikasi (Generic)")
+            appendLine()
+            appendLine("- **Namespace Aplikasi:** `${ms.appNamespacePrefix.ifEmpty { m.packageName }}`")
+            appendLine("- **Keterbacaan DEX:** ${ms.readabilityStatus}")
+            appendLine("- **Class Milik Aplikasi:** ${ms.appOwnedClassCount} total (${ms.readableClassCount} readable, ${ms.obfuscatedClassCount} pendek/ter-obfuscate)")
+            if (ms.subpackageCounts.isNotEmpty()) {
+                appendLine()
+                appendLine("### Subpackage Milik Aplikasi")
+                appendLine()
+                for (sp in ms.subpackageCounts) {
+                    appendLine("- `${sp.packagePrefix}` — ${sp.classCount} class")
+                }
+            }
+            if (ms.notableClasses.isNotEmpty()) {
+                appendLine()
+                appendLine("### Class Utama & Simbol (Field / Method)")
+                appendLine()
+                for (cls in ms.notableClasses) {
+                    appendLine("- **`${cls.className}`** (`${cls.subpackage}`)")
+                    if (cls.fieldNames.isNotEmpty()) {
+                        appendLine("  - Fields: ${cls.fieldNames.joinToString(", ") { "`$it`" }}")
+                    }
+                    if (cls.methodNames.isNotEmpty()) {
+                        appendLine("  - Methods: ${cls.methodNames.joinToString(", ") { "`$it`" }}")
+                    }
+                }
+            }
+            if (ms.assetExtensionCounts.isNotEmpty()) {
+                appendLine()
+                appendLine("### Distribusi Ekstensi `assets/`")
+                appendLine()
+                appendLine(ms.assetExtensionCounts.entries.joinToString(", ") { "`${it.key}` (${it.value})" })
+            }
+            if (ms.notableConfigAssets.isNotEmpty()) {
+                appendLine()
+                appendLine("### Aset Konfigurasi / Skrip / Data (`assets/`)")
+                appendLine()
+                for (a in ms.notableConfigAssets) {
+                    appendLine("- `$a`")
+                }
+            }
+            appendLine()
+        }
+
+        appendLine("## 4. Inventaris Split APK & Integritas")
         appendLine()
         appendLine("| File | Tipe | Ukuran | DEX | Native `.so` | SHA-256 |")
         appendLine("|---|---|---:|---:|---:|---|")
@@ -113,7 +158,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("## 4. Tanda Tangan APK")
+        appendLine("## 5. Tanda Tangan APK")
         appendLine()
         appendLine("- **Terverifikasi:** `${s.verified}`")
         appendLine("- **Skema:** v1=`${s.v1Scheme}`, v2=`${s.v2Scheme}`, v3=`${s.v3Scheme}`")
@@ -125,7 +170,7 @@ object ApkInspectionReportExporter {
         appendLine()
 
         val allNativeInfos = report.splits.flatMap { it.nativeLibInfos }
-        appendLine("## 5. Native Libraries & Kompatibilitas 16 KB (${allNativeInfos.size})")
+        appendLine("## 6. Native Libraries & Kompatibilitas 16 KB (${allNativeInfos.size})")
         appendLine()
         if (allNativeInfos.isEmpty()) {
             appendLine("Tidak ada native library (`.so`).")
@@ -146,7 +191,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("## 6. Ringkasan DEX & Paket Utama")
+        appendLine("## 7. Ringkasan DEX & Paket Utama")
         appendLine()
         if (report.dexSummaries.isEmpty()) {
             appendLine("Tidak ada file DEX terdeteksi.")
@@ -170,7 +215,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("## 7. Manifest: Izin & Komponen")
+        appendLine("## 8. Manifest: Izin & Komponen")
         appendLine()
         appendLine(
             "- **Komponen:** ${m.activities.size} Activity, ${m.services.size} Service, " +
@@ -197,7 +242,7 @@ object ApkInspectionReportExporter {
 
         val totalAssets = report.splits.sumOf { it.assetEntryCount }
         val sampleAssets = report.splits.flatMap { it.sampleAssetPaths }.distinct().take(15)
-        appendLine("## 8. Aset & Status Runtime Asa Forge")
+        appendLine("## 9. Aset & Status Runtime Asa Forge")
         appendLine()
         appendLine("- **Total File `assets/`:** $totalAssets")
         if (sampleAssets.isNotEmpty()) {
@@ -267,7 +312,42 @@ object ApkInspectionReportExporter {
             appendLine()
         }
 
-        appendLine("[3] SPLIT APK & INTEGRITAS")
+        report.moddingSurface?.let { ms ->
+            appendLine("[3] PERMUKAAN MOD & STRUKTUR CLASS APLIKASI (GENERIC)")
+            appendLine("  Namespace           : ${ms.appNamespacePrefix.ifEmpty { m.packageName }}")
+            appendLine("  Keterbacaan DEX     : ${ms.readabilityStatus}")
+            appendLine("  Class Aplikasi      : ${ms.appOwnedClassCount} total (${ms.readableClassCount} readable, ${ms.obfuscatedClassCount} pendek/obfuscated)")
+            if (ms.subpackageCounts.isNotEmpty()) {
+                appendLine("  Subpackage:")
+                for (sp in ms.subpackageCounts) {
+                    appendLine("    * ${sp.packagePrefix} (${sp.classCount} class)")
+                }
+            }
+            if (ms.notableClasses.isNotEmpty()) {
+                appendLine("  Class Utama & Simbol (Field / Method):")
+                for (cls in ms.notableClasses) {
+                    appendLine("    - ${cls.className} [${cls.subpackage}]")
+                    if (cls.fieldNames.isNotEmpty()) {
+                        appendLine("      Fields  : ${cls.fieldNames.joinToString(", ")}")
+                    }
+                    if (cls.methodNames.isNotEmpty()) {
+                        appendLine("      Methods : ${cls.methodNames.joinToString(", ")}")
+                    }
+                }
+            }
+            if (ms.assetExtensionCounts.isNotEmpty()) {
+                appendLine("  Ekstensi assets/    : ${ms.assetExtensionCounts.entries.joinToString(", ") { "${it.key}(${it.value})" }}")
+            }
+            if (ms.notableConfigAssets.isNotEmpty()) {
+                appendLine("  Aset Konfig/Skrip   :")
+                for (a in ms.notableConfigAssets) {
+                    appendLine("    - $a")
+                }
+            }
+            appendLine()
+        }
+
+        appendLine("[4] SPLIT APK & INTEGRITAS")
         for (sp in report.splits) {
             val typeLbl = if (sp.isBase) "Base" else (sp.splitName ?: "Split")
             appendLine("  - ${sp.fileName} [$typeLbl] | ${formatBytes(sp.sizeBytes)} | DEX=${sp.dexEntries.size} | .so=${sp.nativeLibs.size}")
@@ -275,7 +355,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("[4] TANDA TANGAN APK")
+        appendLine("[5] TANDA TANGAN APK")
         appendLine("  Terverifikasi       : ${s.verified} (v1=${s.v1Scheme}, v2=${s.v2Scheme}, v3=${s.v3Scheme})")
         appendLine("  Signer DN           : ${s.signerSubjectDn ?: "n/a"}")
         appendLine("  Signer SHA-256      : ${s.signerCertSha256 ?: "n/a"}")
@@ -285,7 +365,7 @@ object ApkInspectionReportExporter {
         appendLine()
 
         val allNativeInfos = report.splits.flatMap { it.nativeLibInfos }
-        appendLine("[5] NATIVE LIBRARIES & 16 KB ALIGNMENT (${allNativeInfos.size})")
+        appendLine("[6] NATIVE LIBRARIES & 16 KB ALIGNMENT (${allNativeInfos.size})")
         if (allNativeInfos.isEmpty()) {
             appendLine("  (tidak ada native library .so)")
         } else {
@@ -303,7 +383,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("[6] RINGKASAN DEX & PAKET UTAMA")
+        appendLine("[7] RINGKASAN DEX & PAKET UTAMA")
         if (report.dexSummaries.isEmpty()) {
             appendLine("  (tidak ada file DEX)")
         } else {
@@ -322,7 +402,7 @@ object ApkInspectionReportExporter {
         }
         appendLine()
 
-        appendLine("[7] MANIFEST: IZIN & KOMPONEN")
+        appendLine("[8] MANIFEST: IZIN & KOMPONEN")
         appendLine(
             "  Komponen            : ${m.activities.size} Activity, ${m.services.size} Service, " +
                 "${m.receivers.size} Receiver, ${m.providers.size} Provider"
@@ -347,7 +427,7 @@ object ApkInspectionReportExporter {
         appendLine()
 
         val totalAssets = report.splits.sumOf { it.assetEntryCount }
-        appendLine("[8] ASET & RUNTIME ASA FORGE")
+        appendLine("[9] ASET & RUNTIME ASA FORGE")
         appendLine("  Total File assets/  : $totalAssets")
         appendLine("  Runtime Config      : ${report.hasAsaRuntimeConfig}")
         appendLine("  Modul di APK        : ${report.deployedModuleIds.joinToString(", ").ifEmpty { "(tidak ada)" }}")

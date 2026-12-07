@@ -1224,7 +1224,66 @@ class MainActivity : Activity() {
             addView(infoRow("Debuggable / extractLibs", "${m.debuggable} / ${m.extractNativeLibs?.toString() ?: "default"}"))
         })
 
-        // 2. Evaluasi AsaGuard
+        // 2. Permukaan Mod (Generic DEX & Asset Surface Discovery)
+        insp.moddingSurface?.let { ms ->
+            tabContentContainer.addView(sectionHeader("PERMUKAAN MOD (DEX & ASET)"))
+            tabContentContainer.addView(makeCard().apply {
+                addView(infoRow("Keterbacaan DEX", ms.readabilityStatus))
+                addView(infoRow("Class Aplikasi", "${ms.appOwnedClassCount} (${ms.readableClassCount} readable)"))
+                if (ms.assetExtensionCounts.isNotEmpty()) {
+                    val topExt = ms.assetExtensionCounts.entries.take(5).joinToString(", ") { "${it.key}(${it.value})" }
+                    addView(infoRow("Ekstensi Aset", topExt))
+                }
+                if (ms.subpackageCounts.isNotEmpty()) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Subpackage: " + ms.subpackageCounts.take(8).joinToString(", ") { "${it.packagePrefix} (${it.classCount})" }
+                        textSize = 11f
+                        setTextColor(palette.textSecondary)
+                        setPadding(0, dp(6), 0, dp(6))
+                    })
+                }
+                if (ms.notableClasses.isNotEmpty()) {
+                    for (cls in ms.notableClasses.take(12)) {
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(10), dp(8), dp(10), dp(8))
+                            background = roundedBox(palette.surfaceElevated, palette.strokeSubtle, 10)
+                            layoutParams = marginBottom(6)
+                            addView(TextView(this@MainActivity).apply {
+                                text = cls.className.substringAfterLast('.') + "  (${cls.subpackage})"
+                                textSize = 12f
+                                setTypeface(null, Typeface.BOLD)
+                                setTextColor(palette.textPrimary)
+                            })
+                            if (cls.fieldNames.isNotEmpty()) {
+                                addView(TextView(this@MainActivity).apply {
+                                    text = "Fields: " + cls.fieldNames.take(8).joinToString(", ")
+                                    textSize = 10.5f
+                                    setTextColor(palette.infoFg)
+                                })
+                            }
+                            if (cls.methodNames.isNotEmpty()) {
+                                addView(TextView(this@MainActivity).apply {
+                                    text = "Methods: " + cls.methodNames.take(8).joinToString(", ")
+                                    textSize = 10.5f
+                                    setTextColor(palette.textSecondary)
+                                })
+                            }
+                        })
+                    }
+                    if (ms.notableClasses.size > 12) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = "+${ms.notableClasses.size - 12} class utama lainnya tersedia lengkap di ekspor .md / .txt"
+                            textSize = 11f
+                            setTextColor(palette.textMuted)
+                            setPadding(0, dp(2), 0, 0)
+                        })
+                    }
+                }
+            })
+        }
+
+        // 3. Evaluasi AsaGuard
         val (stFg, stBg) = colorsForTargetStatus(eval.status)
         tabContentContainer.addView(sectionHeader("EVALUASI ASAGUARD"))
         tabContentContainer.addView(makeCard().apply {

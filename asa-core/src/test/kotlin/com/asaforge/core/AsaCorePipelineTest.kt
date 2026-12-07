@@ -129,24 +129,24 @@ class AsaCorePipelineTest {
 
     @Test
     fun unregisteredThirdPartyAppFailsOnAuthorizationNotHardcodedTechnicalBarrier() {
+        val sampleThirdPartyPkg = "com.example.thirdparty.game"
         val workDir = tempFolder.newFolder("unregistered_third_party")
-        val mockKm2 = File(workDir, "km2.apk")
-        val axml = buildSyntheticAxml("com.ctugames.km2", "1.4.31", 1431, "androidx.core.app.CoreComponentFactory")
-        AlignedApkZipWriter(mockKm2.outputStream().buffered()).use { w ->
+        val mockApk = File(workDir, "thirdparty.apk")
+        val axml = buildSyntheticAxml(sampleThirdPartyPkg, "1.4.31", 1431, "androidx.core.app.CoreComponentFactory")
+        AlignedApkZipWriter(mockApk.outputStream().buffered()).use { w ->
             w.writeEntry("AndroidManifest.xml", axml, storeUncompressed = false)
             w.writeEntry("classes.dex", ByteArray(32), storeUncompressed = true)
-            w.writeEntry("lib/arm64-v8a/libgame.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
+            w.writeEntry("lib/arm64-v8a/libengine.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
             w.writeEntry("lib/arm64-v8a/libpairipcore.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
-            w.writeEntry("assets/bpk.png", ByteArray(16), storeUncompressed = true)
+            w.writeEntry("assets/config.json", """{"demo":true}""".toByteArray(), storeUncompressed = true)
         }
-        val splitSet = SplitApkManager.resolveFromFiles(listOf(mockKm2))
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(mockApk))
         val inspection = ApkInspector.inspectSplitSet(splitSet)
 
         // 1. Static scanner MUST emit ONLY STATIC_HEURISTIC indications — zero VERIFIED_BARRIER from filenames/package!
         val signals = IntegritySignalScanner.scan(inspection)
         assertTrue(signals.all { it.confidence == SignalConfidence.INDICATION && it.stage == EvidenceStage.STATIC_HEURISTIC })
         assertTrue(signals.any { it.code == "PROTECTION_WRAPPER_LIB_HINT" && it.evidence == "libpairipcore.so" })
-        assertTrue(signals.any { it.code == "PACKED_ASSET_ARCHIVE_HINT" && it.evidence == "assets/bpk.png" })
 
         val eval = TargetEligibilityEvaluator.evaluate(
             packageName = inspection.manifest.packageName,
@@ -171,7 +171,7 @@ class AsaCorePipelineTest {
                 outputDir = File(workDir, "out"),
                 signingManager = SigningManager(File(workDir, "ks.p12"))
             )
-            fail("Expected TargetAuthorizationException for unregistered com.ctugames.km2")
+            fail("Expected TargetAuthorizationException for unregistered $sampleThirdPartyPkg")
         } catch (expected: TargetAuthorizationException) {
             assertEquals(TargetStatus.UNSUPPORTED, expected.status)
             assertEquals(PolicyDecision.DENY_UNREGISTERED, expected.policyDecision)
@@ -182,8 +182,8 @@ class AsaCorePipelineTest {
         val reg = TargetRegistryStore(regDir, includeBuiltins = true)
         reg.registerDescriptor(
             TargetDescriptor(
-                packageName = "com.ctugames.km2",
-                displayName = "The Wild Darkness",
+                packageName = sampleThirdPartyPkg,
+                displayName = "Sample Third-Party Game",
                 hostContract = HostContractType.JVM_APP_COMPONENT_FACTORY,
                 authorizationBasis = AuthorizationBasis.UNVERIFIED_THIRD_PARTY
             )

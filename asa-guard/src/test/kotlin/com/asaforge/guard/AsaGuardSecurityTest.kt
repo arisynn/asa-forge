@@ -30,31 +30,36 @@ import java.util.zip.ZipOutputStream
 class AsaGuardSecurityTest {
 
     @Test
-    fun targetAuthorizationIsOrthogonalToPublisherTrustAndBlocksWildDarkness() {
+    fun targetAuthorizationIsOrthogonalToPublisherTrustAndRequiresRegistrationForThirdPartyApps() {
+        val sampleUnregisteredPkg = "com.example.unregistered.game"
         assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.basic"))
         assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.split"))
         assertTrue(TargetAuthorizationPolicy.isPatchAuthorized("com.asaforge.sandbox.lua"))
-        assertFalse(TargetAuthorizationPolicy.isPatchAuthorized("com.ctugames.km2"))
-        assertEquals(PolicyMode.READ_ONLY_INSPECT, TargetAuthorizationPolicy.evaluateMode("com.ctugames.km2"))
+        assertFalse(TargetAuthorizationPolicy.isPatchAuthorized(sampleUnregisteredPkg))
+        assertEquals(PolicyMode.READ_ONLY_INSPECT, TargetAuthorizationPolicy.evaluateMode(sampleUnregisteredPkg))
         assertEquals(PolicyMode.READ_ONLY_INSPECT, TargetAuthorizationPolicy.evaluateMode("com.unknown.retail"))
 
         val launcherTargets = TargetAuthorizationPolicy.getLauncherAuthorizedProfiles().map { it.packageName }
         assertTrue(launcherTargets.contains("com.asaforge.sandbox.basic"))
         assertTrue(launcherTargets.contains("com.asaforge.sandbox.split"))
         assertTrue(launcherTargets.contains("com.asaforge.sandbox.lua"))
-        assertFalse(launcherTargets.contains("com.ctugames.km2"))
+        assertFalse(launcherTargets.contains(sampleUnregisteredPkg))
 
         try {
-            TargetAuthorizationPolicy.assertPatchAuthorized("com.ctugames.km2")
-            fail("Expected TargetAuthorizationException for unregistered package com.ctugames.km2")
+            TargetAuthorizationPolicy.assertPatchAuthorized(sampleUnregisteredPkg)
+            fail("Expected TargetAuthorizationException for unregistered package $sampleUnregisteredPkg")
         } catch (e: TargetAuthorizationException) {
             assertEquals(TargetStatus.UNSUPPORTED, e.status)
             assertEquals(PolicyDecision.DENY_UNREGISTERED, e.policyDecision)
             assertTrue(e.message!!.contains("No TargetDescriptor registered"))
         }
 
-        // Verify zero hardcoded third-party package in BUILTIN_PROFILES
-        assertFalse(TargetAuthorizationPolicy.BUILTIN_PROFILES.any { it.packageName == "com.ctugames.km2" })
+        // Verify BUILTIN_PROFILES contains ONLY Asa Forge's own test sandboxes (zero hardcoded third-party apps)
+        assertTrue(
+            TargetAuthorizationPolicy.BUILTIN_PROFILES.all {
+                it.packageName.startsWith("com.asaforge.") || it.packageName == TargetAuthorizationPolicy.LEGACY_WILDRE_TARGET_PACKAGE
+            }
+        )
     }
 
     @Test

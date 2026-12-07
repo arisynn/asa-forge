@@ -4,7 +4,6 @@
  */
 package com.asaforge.core.model
 
-import com.asaforge.guard.policy.PolicyMode
 import java.io.File
 
 data class ManifestSummary(
@@ -49,6 +48,25 @@ data class DexPackageCount(
     val classCount: Int
 )
 
+data class AppClassSurface(
+    val className: String,
+    val subpackage: String,
+    val fieldNames: List<String>,
+    val methodNames: List<String>
+)
+
+data class ModdingSurfaceSummary(
+    val appNamespacePrefix: String,
+    val appOwnedClassCount: Int,
+    val readableClassCount: Int,
+    val obfuscatedClassCount: Int,
+    val readabilityStatus: String,
+    val subpackageCounts: List<DexPackageCount>,
+    val notableClasses: List<AppClassSurface>,
+    val assetExtensionCounts: Map<String, Int>,
+    val notableConfigAssets: List<String>
+)
+
 data class ApkEntrySummary(
     val file: File,
     val fileName: String,
@@ -59,7 +77,6 @@ data class ApkEntrySummary(
     val dexEntries: List<String>,
     val nativeLibs: List<String>,
     val abis: Set<String>,
-    val hasBpkAsset: Boolean,
     val hasAsaRuntimeConfig: Boolean,
     val totalEntryCount: Int = 0,
     val assetEntryCount: Int = 0,
@@ -83,38 +100,13 @@ data class ApkInspectionReport(
     val signing: SigningInfoSummary,
     val allAbis: Set<String>,
     val totalSizeBytes: Long,
-    val hasBpkAsset: Boolean,
-    val hasLibGameSo: Boolean,
     val hasAsaRuntimeConfig: Boolean,
     val deployedModuleIds: List<String>,
     val deployedModuleVersions: Map<String, Int> = emptyMap(),
     val detectedEngines: List<String> = emptyList(),
     val dexSummaries: List<DexFileSummary> = emptyList(),
-    val topDexPackages: List<DexPackageCount> = emptyList()
-)
-
-enum class WildDarknessSignerStatus {
-    ORIGINAL_PLAY_STORE,
-    THIRD_PARTY_RESIGNED,
-    UNKNOWN
-}
-
-data class WildDarknessCompatReport(
-    val detected: Boolean,
-    val packageName: String,
-    val versionName: String,
-    val versionCode: Long,
-    val targetSdk: Int?,
-    val splitCount: Int,
-    val hasArm64Split: Boolean,
-    val hasLibGameSo: Boolean,
-    val hasBpkAsset: Boolean,
-    val appComponentFactory: String?,
-    val signerStatus: WildDarknessSignerStatus,
-    val signerCertSha256: String?,
-    val policyMode: PolicyMode,
-    val eligibleForPatching: Boolean,
-    val notes: List<String>
+    val topDexPackages: List<DexPackageCount> = emptyList(),
+    val moddingSurface: ModdingSurfaceSummary? = null
 )
 
 data class SplitSet(

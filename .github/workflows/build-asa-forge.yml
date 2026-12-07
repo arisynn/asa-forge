@@ -45,6 +45,12 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
+      - name: Cache Robolectric Android Runtime Jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-m2-sdk34-v1
+
       - name: Download Official Google bundletool 1.17.2
         run: |
           curl -fsSL -o "${RUNNER_TEMP}/bundletool.jar" \
@@ -92,7 +98,7 @@ jobs:
           fi
 
       - name: Run All 5 Modules JVM Unit, Security & Robolectric UI Tests
-        run: gradle :asa-guard:test :asa-module:test :asa-core:test :asa-bridge-runtime:testDebugUnitTest :asa-launcher:testDebugUnitTest --info
+        run: gradle :asa-guard:test :asa-module:test :asa-core:test :asa-bridge-runtime:testDebugUnitTest :asa-launcher:testDebugUnitTest -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2 --info
 
       - name: Run Native C++17 ASan+UBSan 50k Concurrent Stress, Lua 5.4.7 & Non-Lua Plugin Host Benchmark
         run: |

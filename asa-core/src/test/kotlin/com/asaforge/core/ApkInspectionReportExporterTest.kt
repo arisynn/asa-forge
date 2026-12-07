@@ -10,9 +10,11 @@ import com.asaforge.core.inspector.InspectionExportFormat
 import com.asaforge.core.inspector.IntegritySignalScanner
 import com.asaforge.core.model.ApkEntrySummary
 import com.asaforge.core.model.ApkInspectionReport
+import com.asaforge.core.model.AppClassSurface
 import com.asaforge.core.model.DexFileSummary
 import com.asaforge.core.model.DexPackageCount
 import com.asaforge.core.model.ManifestSummary
+import com.asaforge.core.model.ModdingSurfaceSummary
 import com.asaforge.core.model.NativeLibInfo
 import com.asaforge.core.model.SigningInfoSummary
 import com.asaforge.guard.policy.TargetEligibilityEvaluator
@@ -44,46 +46,71 @@ class ApkInspectionReportExporterTest {
     }
 
     @Test
-    fun dexQuickInspectorParsesHeaderAndTopPackages() {
-        val dexBytes = buildMinimalDex(
+    fun dexQuickInspectorExtractsGenericModdingSurfaceClassesFieldsAndMethods() {
+        val dexBytes = buildMinimalDexWithMembers(
             version = "039",
             classDescriptors = listOf(
-                "Lcom/example/game/Hero;",
-                "Lcom/example/game/Dungeon;",
+                "Lcom/example/rpg/actors/Hero;",
+                "Lcom/example/rpg/WorldState;",
                 "Lcom/badlogic/gdx/Game;"
+            ),
+            fields = listOf(
+                0 to "healthPoints",
+                0 to "strength",
+                1 to "goldCount"
+            ),
+            methods = listOf(
+                0 to "healFull",
+                0 to "earnExp",
+                1 to "spawnItem",
+                2 to "runOnRenderThread"
             )
         )
-        val parsed = DexQuickInspector.inspectDex("base.apk", "classes.dex", dexBytes)
+        val parsed = DexQuickInspector.inspectDex(
+            splitFileName = "base.apk",
+            entryName = "classes.dex",
+            dexBytes = dexBytes,
+            appPackageName = "com.example.rpg"
+        )
         assertNotNull(parsed)
         assertEquals("039", parsed!!.summary.dexVersion)
         assertEquals(3, parsed.summary.classDefCount)
-        assertEquals(2, parsed.packageCounts["com.example.game"])
-        assertEquals(1, parsed.packageCounts["com.badlogic.gdx"])
+        assertEquals(2, parsed.appOwnedClassCount)
+        assertEquals(2, parsed.readableClassCount)
+        assertEquals(0, parsed.obfuscatedClassCount)
 
-        val merged = DexQuickInspector.mergeTopPackages(listOf(parsed.packageCounts))
-        assertEquals("com.example.game", merged.first().packagePrefix)
-        assertEquals(2, merged.first().classCount)
+        val surface = DexQuickInspector.buildModdingSurface(
+            appPackageName = "com.example.rpg",
+            dexResults = listOf(parsed),
+            assetExtensionCounts = mapOf(".json" to 4, ".png" to 12),
+            notableConfigAssets = listOf("assets/balance/items.json")
+        )
+        assertTrue(surface.readabilityStatus.contains("Readable"))
+        val heroCls = surface.notableClasses.firstOrNull { it.className == "com.example.rpg.actors.Hero" }
+        assertNotNull(heroCls)
+        assertTrue(heroCls!!.fieldNames.contains("healthPoints"))
+        assertTrue(heroCls.fieldNames.contains("strength"))
+        assertTrue(heroCls.methodNames.contains("healFull"))
+        assertTrue(heroCls.methodNames.contains("earnExp"))
+        assertTrue(surface.notableClasses.none { it.className.startsWith("com.badlogic.") })
     }
 
     @Test
-    fun exporterGeneratesMarkdownAndPlainTextReports() {
+    fun exporterGeneratesMarkdownAndPlainTextWithGenericModdingSurface() {
         val report = ApkInspectionReport(
             manifest = ManifestSummary(
-                packageName = "com.example.dungeon",
-                versionName = "4.0.3",
-                versionCode = 932L,
-                minSdk = 21,
+                packageName = "com.example.rpg",
+                versionName = "2.1.0",
+                versionCode = 210L,
+                minSdk = 24,
                 targetSdk = 35,
                 appComponentFactory = "androidx.core.app.CoreComponentFactory",
                 splitName = null,
                 debuggable = false,
-                applicationClassName = "com.example.dungeon.App",
+                applicationClassName = "com.example.rpg.App",
                 extractNativeLibs = false,
                 permissions = listOf("android.permission.VIBRATE"),
-                activities = listOf("com.example.dungeon.MainActivity"),
-                services = emptyList(),
-                receivers = emptyList(),
-                providers = emptyList()
+                activities = listOf("com.example.rpg.MainActivity")
             ),
             splits = listOf(
                 ApkEntrySummary(
@@ -96,11 +123,10 @@ class ApkInspectionReportExporterTest {
                     dexEntries = listOf("classes.dex"),
                     nativeLibs = listOf("lib/arm64-v8a/libgdx.so"),
                     abis = setOf("arm64-v8a"),
-                    hasBpkAsset = false,
                     hasAsaRuntimeConfig = false,
                     totalEntryCount = 420,
                     assetEntryCount = 45,
-                    sampleAssetPaths = listOf("assets/sprites/hero.png"),
+                    sampleAssetPaths = listOf("assets/balance/items.json"),
                     nativeLibInfos = listOf(
                         NativeLibInfo(
                             path = "lib/arm64-v8a/libgdx.so",
@@ -124,15 +150,31 @@ class ApkInspectionReportExporterTest {
             ),
             allAbis = setOf("arm64-v8a"),
             totalSizeBytes = 10_485_760L,
-            hasBpkAsset = false,
-            hasLibGameSo = false,
             hasAsaRuntimeConfig = false,
             deployedModuleIds = emptyList(),
             detectedEngines = listOf("libGDX"),
             dexSummaries = listOf(
                 DexFileSummary("base.apk", "classes.dex", 2_097_152L, "039", 820, 9100, 14200)
             ),
-            topDexPackages = listOf(DexPackageCount("com.example.dungeon", 510))
+            topDexPackages = listOf(DexPackageCount("com.example.rpg", 510)),
+            moddingSurface = ModdingSurfaceSummary(
+                appNamespacePrefix = "com.example",
+                appOwnedClassCount = 510,
+                readableClassCount = 505,
+                obfuscatedClassCount = 5,
+                readabilityStatus = "Readable / Unobfuscated (99%)",
+                subpackageCounts = listOf(DexPackageCount("actors", 42)),
+                notableClasses = listOf(
+                    AppClassSurface(
+                        className = "com.example.rpg.actors.Hero",
+                        subpackage = "actors",
+                        fieldNames = listOf("healthPoints", "strength"),
+                        methodNames = listOf("healFull", "earnExp")
+                    )
+                ),
+                assetExtensionCounts = mapOf(".json" to 5),
+                notableConfigAssets = listOf("assets/balance/items.json")
+            )
         )
 
         val signals = IntegritySignalScanner.scan(report)
@@ -144,36 +186,34 @@ class ApkInspectionReportExporterTest {
             detectedSignals = signals
         )
 
-        assertEquals("com.example.dungeon_v4.0.3_inspect.md", ApkInspectionReportExporter.defaultFileName(report, InspectionExportFormat.MARKDOWN))
-        assertEquals("com.example.dungeon_v4.0.3_inspect.txt", ApkInspectionReportExporter.defaultFileName(report, InspectionExportFormat.TEXT))
+        assertEquals("com.example.rpg_v2.1.0_inspect.md", ApkInspectionReportExporter.defaultFileName(report, InspectionExportFormat.MARKDOWN))
+        assertEquals("com.example.rpg_v2.1.0_inspect.txt", ApkInspectionReportExporter.defaultFileName(report, InspectionExportFormat.TEXT))
 
         val md = ApkInspectionReportExporter.format(
             format = InspectionExportFormat.MARKDOWN,
-            displayName = "Example Dungeon",
+            displayName = "Example RPG",
             report = report,
             evaluation = eval,
-            matchedModuleSummaries = listOf("Toolkit v1.0.0 [Compatible]"),
             exportedAtUtc = "2026-12-07 05:00:00 UTC"
         )
-        assertTrue(md.contains("# Laporan Inspeksi APK: Example Dungeon"))
-        assertTrue(md.contains("| Package Name | `com.example.dungeon` |"))
+        assertTrue(md.contains("## 3. Permukaan Mod & Struktur Class Aplikasi (Generic)"))
+        assertTrue(md.contains("Readable / Unobfuscated (99%)"))
+        assertTrue(md.contains("`com.example.rpg.actors.Hero`"))
+        assertTrue(md.contains("`healthPoints`"))
+        assertTrue(md.contains("`healFull`"))
+        assertTrue(md.contains("assets/balance/items.json"))
         assertTrue(md.contains("OK (16 KB)"))
-        assertTrue(md.contains("`com.example.dungeon` — 510 class"))
-        assertTrue(md.contains("android.permission.VIBRATE"))
-        assertTrue(md.contains("libGDX"))
 
         val txt = ApkInspectionReportExporter.format(
             format = InspectionExportFormat.TEXT,
-            displayName = "Example Dungeon",
+            displayName = "Example RPG",
             report = report,
             evaluation = eval,
-            matchedModuleSummaries = listOf("Toolkit v1.0.0 [Compatible]"),
             exportedAtUtc = "2026-12-07 05:00:00 UTC"
         )
-        assertTrue(txt.contains("LAPORAN INSPEKSI APK: Example Dungeon"))
-        assertTrue(txt.contains("[5] NATIVE LIBRARIES & 16 KB ALIGNMENT (1)"))
+        assertTrue(txt.contains("[3] PERMUKAAN MOD & STRUKTUR CLASS APLIKASI (GENERIC)"))
+        assertTrue(txt.contains("com.example.rpg.actors.Hero [actors]"))
         assertTrue(txt.contains("16KB=OK"))
-        assertTrue(txt.contains("* com.example.dungeon (510 class)"))
         assertFalse(txt.contains("100% Offline"))
     }
 
@@ -183,29 +223,41 @@ class ApkInspectionReportExporterTest {
         buf.put(1, 'E'.code.toByte())
         buf.put(2, 'L'.code.toByte())
         buf.put(3, 'F'.code.toByte())
-        buf.put(4, 2.toByte()) // ELFCLASS64
-        buf.put(5, 1.toByte()) // ELFDATA2LSB
-        buf.putLong(32, 64L)   // e_phoff = 64
-        buf.putShort(54, 56)   // e_phentsize = 56
-        buf.putShort(56, 1)    // e_phnum = 1
-        // Program header at offset 64: p_type = PT_LOAD (1), p_align at +48
+        buf.put(4, 2.toByte())
+        buf.put(5, 1.toByte())
+        buf.putLong(32, 64L)
+        buf.putShort(54, 56)
+        buf.putShort(56, 1)
         buf.putInt(64, 1)
         buf.putLong(64 + 48, ptLoadAlign)
         return buf.array()
     }
 
-    private fun buildMinimalDex(version: String, classDescriptors: List<String>): ByteArray {
-        val headerSize = 112
-        val n = classDescriptors.size
-        val stringIdsOff = headerSize
-        val typeIdsOff = stringIdsOff + n * 4
-        val classDefsOff = typeIdsOff + n * 4
-        val dataStart = classDefsOff + n * 32
+    private fun buildMinimalDexWithMembers(
+        version: String,
+        classDescriptors: List<String>,
+        fields: List<Pair<Int, String>>,
+        methods: List<Pair<Int, String>>
+    ): ByteArray {
+        val allStrings = mutableListOf<String>()
+        allStrings += classDescriptors
+        val fieldNameStart = allStrings.size
+        allStrings += fields.map { it.second }
+        val methodNameStart = allStrings.size
+        allStrings += methods.map { it.second }
 
-        val encodedStrings = classDescriptors.map { s ->
+        val headerSize = 112
+        val stringIdsOff = headerSize
+        val typeIdsOff = stringIdsOff + allStrings.size * 4
+        val fieldIdsOff = typeIdsOff + classDescriptors.size * 4
+        val methodIdsOff = fieldIdsOff + fields.size * 8
+        val classDefsOff = methodIdsOff + methods.size * 8
+        val dataStart = classDefsOff + classDescriptors.size * 32
+
+        val encodedStrings = allStrings.map { s ->
             val utf8 = s.toByteArray(StandardCharsets.UTF_8)
             ByteArray(1 + utf8.size + 1).apply {
-                this[0] = s.length.toByte() // ULEB128 (<128)
+                this[0] = s.length.toByte()
                 System.arraycopy(utf8, 0, this, 1, utf8.size)
                 this[1 + utf8.size] = 0
             }
@@ -213,26 +265,41 @@ class ApkInspectionReportExporterTest {
         val totalSize = dataStart + encodedStrings.sumOf { it.size }
         val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
 
-        // Magic: dex\n<ver>\0
-        val magic = "dex\n$version\u0000".toByteArray(StandardCharsets.US_ASCII)
         buf.position(0)
-        buf.put(magic)
-        buf.putInt(56, n)            // string_ids_size
-        buf.putInt(60, stringIdsOff) // string_ids_off
-        buf.putInt(64, n)            // type_ids_size
-        buf.putInt(68, typeIdsOff)   // type_ids_off
-        buf.putInt(88, 42)           // method_ids_size
-        buf.putInt(96, n)            // class_defs_size
-        buf.putInt(100, classDefsOff) // class_defs_off
+        buf.put("dex\n$version\u0000".toByteArray(StandardCharsets.US_ASCII))
+        buf.putInt(56, allStrings.size)
+        buf.putInt(60, stringIdsOff)
+        buf.putInt(64, classDescriptors.size)
+        buf.putInt(68, typeIdsOff)
+        buf.putInt(80, fields.size)
+        buf.putInt(84, fieldIdsOff)
+        buf.putInt(88, methods.size)
+        buf.putInt(92, methodIdsOff)
+        buf.putInt(96, classDescriptors.size)
+        buf.putInt(100, classDefsOff)
 
         var strCursor = dataStart
-        for (i in 0 until n) {
+        for (i in allStrings.indices) {
             buf.putInt(stringIdsOff + i * 4, strCursor)
-            buf.putInt(typeIdsOff + i * 4, i)
-            buf.putInt(classDefsOff + i * 32, i)
             buf.position(strCursor)
             buf.put(encodedStrings[i])
             strCursor += encodedStrings[i].size
+        }
+        for (i in classDescriptors.indices) {
+            buf.putInt(typeIdsOff + i * 4, i)
+            buf.putInt(classDefsOff + i * 32, i)
+        }
+        for ((i, f) in fields.withIndex()) {
+            val off = fieldIdsOff + i * 8
+            buf.putShort(off, f.first.toShort())
+            buf.putShort(off + 2, 0)
+            buf.putInt(off + 4, fieldNameStart + i)
+        }
+        for ((i, m) in methods.withIndex()) {
+            val off = methodIdsOff + i * 8
+            buf.putShort(off, m.first.toShort())
+            buf.putShort(off + 2, 0)
+            buf.putInt(off + 4, methodNameStart + i)
         }
         return buf.array()
     }

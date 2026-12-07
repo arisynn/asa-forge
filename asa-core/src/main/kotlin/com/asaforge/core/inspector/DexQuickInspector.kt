@@ -4,23 +4,46 @@
  */
 package com.asaforge.core.inspector
 
+import com.asaforge.core.model.AppClassSurface
 import com.asaforge.core.model.DexFileSummary
 import com.asaforge.core.model.DexPackageCount
+import com.asaforge.core.model.ModdingSurfaceSummary
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 
 /**
- * Lightweight read-only DEX metadata & ELF 16 KB page-alignment inspector.
- * Reads standard Android DEX header / class_defs descriptors and ELF64 PT_LOAD p_align.
+ * Generic, zero-hardcode read-only DEX metadata, modding-surface discovery & ELF 16 KB alignment inspector.
+ * Reads standard Android DEX header tables (class_defs, field_ids, method_ids) and ELF64 PT_LOAD p_align.
  */
 object DexQuickInspector {
 
+    private val BROAD_VENDOR_PREFIXES = setOf(
+        "com.google", "com.android", "org.apache", "org.chromium", "io.flutter", "com.facebook"
+    )
+    private val SKIPPED_METHOD_NAMES = setOf(
+        "<init>", "<clinit>", "toString", "hashCode", "equals", "clone", "finalize", "values", "valueOf"
+    )
+
     data class DexParseResult(
         val summary: DexFileSummary,
-        val packageCounts: Map<String, Int>
+        val packageCounts: Map<String, Int>,
+        val appOwnedClassCount: Int,
+        val readableClassCount: Int,
+        val obfuscatedClassCount: Int,
+        val appSubpackageCounts: Map<String, Int>,
+        val appClasses: List<AppClassSurface>
     )
+
+    fun resolveAppNamespacePrefix(packageName: String): String {
+        val clean = packageName.trim()
+        if (clean.isEmpty()) return ""
+        val parts = clean.split('.')
+        if (parts.size < 2) return clean
+        val twoSeg = "${parts[0]}.${parts[1]}"
+        return if (twoSeg in BROAD_VENDOR_PREFIXES) clean else twoSeg
+    }
 
     /**
      * Checks ELF header & PT_LOAD p_align from the first bytes of a native .so file.
@@ -37,7 +60,6 @@ object DexQuickInspector {
         val elfClass = header[4].toInt() and 0xFF
         val elfData = header[5].toInt() and 0xFF
         if (elfClass != 2 || elfData != 1) {
-            // ELF32 or non-little-endian: 16 KB page alignment check targets 64-bit ARM64/x86_64 ELF64
             return false to null
         }
 
@@ -65,12 +87,13 @@ object DexQuickInspector {
     }
 
     /**
-     * Parses DEX header and extracts class-count per top-level package prefix (depth <= 3).
+     * Parses DEX header, top-level package distribution, and generic app-owned class/field/method surface.
      */
     fun inspectDex(
         splitFileName: String,
         entryName: String,
-        dexBytes: ByteArray
+        dexBytes: ByteArray,
+        appPackageName: String = ""
     ): DexParseResult? {
         if (dexBytes.size < 112) return null
         if (dexBytes[0] != 'd'.code.toByte() || dexBytes[1] != 'e'.code.toByte() ||
@@ -84,11 +107,23 @@ object DexQuickInspector {
         val stringIdsOff = buf.getInt(60)
         val typeIdsSize = buf.getInt(64)
         val typeIdsOff = buf.getInt(68)
+        val fieldIdsSize = buf.getInt(80)
+        val fieldIdsOff = buf.getInt(84)
         val methodIdsSize = buf.getInt(88)
+        val methodIdsOff = buf.getInt(92)
         val classDefsSize = buf.getInt(96)
         val classDefsOff = buf.getInt(100)
 
+        val nsPrefix = resolveAppNamespacePrefix(appPackageName)
         val pkgCounts = HashMap<String, Int>()
+        val appSubpkgCounts = HashMap<String, Int>()
+        var appOwnedCount = 0
+        var readableCount = 0
+        var obfuscatedCount = 0
+
+        // Map typeIdx -> (fullClassName, subpackage) ONLY for app-owned non-generated classes
+        val appTypeInfo = HashMap<Int, Pair<String, String>>()
+
         if (classDefsSize > 0 && classDefsOff > 0 && typeIdsOff > 0 && stringIdsOff > 0 &&
             classDefsOff + classDefsSize.toLong() * 32L <= dexBytes.size
         ) {
@@ -97,18 +132,78 @@ object DexQuickInspector {
                 if (classIdx < 0 || classIdx >= typeIdsSize) continue
                 val descStrIdx = buf.getInt(typeIdsOff + classIdx * 4)
                 val desc = readDexString(dexBytes, buf, stringIdsOff, stringIdsSize, descStrIdx) ?: continue
-                if (desc.startsWith("L") && desc.endsWith(";")) {
-                    val internal = desc.substring(1, desc.length - 1)
-                    val slashIdx = internal.lastIndexOf('/')
-                    val pkg = if (slashIdx > 0) {
-                        val segments = internal.substring(0, slashIdx).split('/')
-                        segments.take(3).joinToString(".")
+                if (!desc.startsWith("L") || !desc.endsWith(";")) continue
+
+                val internal = desc.substring(1, desc.length - 1)
+                val dotted = internal.replace('/', '.')
+                val lastDot = dotted.lastIndexOf('.')
+                val pkgFull = if (lastDot > 0) dotted.substring(0, lastDot) else "(default)"
+                val simpleName = if (lastDot > 0) dotted.substring(lastDot + 1) else dotted
+                val topPkg = if (lastDot > 0) pkgFull.split('.').take(3).joinToString(".") else "(default)"
+                pkgCounts[topPkg] = (pkgCounts[topPkg] ?: 0) + 1
+
+                val isAppOwned = nsPrefix.isNotEmpty() &&
+                    (dotted == nsPrefix || dotted.startsWith("$nsPrefix.") ||
+                        (appPackageName.isNotEmpty() && dotted.startsWith("$appPackageName.")))
+                if (isAppOwned && !isGeneratedOrAnonymousClass(simpleName)) {
+                    appOwnedCount++
+                    if (isLikelyObfuscatedName(simpleName)) {
+                        obfuscatedCount++
                     } else {
-                        "(default)"
+                        readableCount++
                     }
-                    pkgCounts[pkg] = (pkgCounts[pkg] ?: 0) + 1
+                    val subpkg = extractSubpackage(pkgFull, appPackageName, nsPrefix)
+                    appSubpkgCounts[subpkg] = (appSubpkgCounts[subpkg] ?: 0) + 1
+                    appTypeInfo[classIdx] = dotted to subpkg
                 }
             }
+        }
+
+        // Collect readable field names & method names belonging to app-owned classes directly from DEX ID tables
+        val fieldsByType = HashMap<Int, LinkedHashSet<String>>()
+        if (appTypeInfo.isNotEmpty() && fieldIdsSize > 0 && fieldIdsOff > 0 &&
+            fieldIdsOff + fieldIdsSize.toLong() * 8L <= dexBytes.size
+        ) {
+            for (i in 0 until fieldIdsSize) {
+                val off = fieldIdsOff + i * 8
+                val classIdx = buf.getShort(off).toInt() and 0xFFFF
+                if (classIdx !in appTypeInfo) continue
+                val nameIdx = buf.getInt(off + 4)
+                val fname = readDexString(dexBytes, buf, stringIdsOff, stringIdsSize, nameIdx) ?: continue
+                if (isUsefulMemberName(fname)) {
+                    val set = fieldsByType.getOrPut(classIdx) { LinkedHashSet() }
+                    if (set.size < 14) set += fname
+                }
+            }
+        }
+
+        val methodsByType = HashMap<Int, LinkedHashSet<String>>()
+        if (appTypeInfo.isNotEmpty() && methodIdsSize > 0 && methodIdsOff > 0 &&
+            methodIdsOff + methodIdsSize.toLong() * 8L <= dexBytes.size
+        ) {
+            for (i in 0 until methodIdsSize) {
+                val off = methodIdsOff + i * 8
+                val classIdx = buf.getShort(off).toInt() and 0xFFFF
+                if (classIdx !in appTypeInfo) continue
+                val nameIdx = buf.getInt(off + 4)
+                val mname = readDexString(dexBytes, buf, stringIdsOff, stringIdsSize, nameIdx) ?: continue
+                if (isUsefulMemberName(mname)) {
+                    val set = methodsByType.getOrPut(classIdx) { LinkedHashSet() }
+                    if (set.size < 14) set += mname
+                }
+            }
+        }
+
+        val appClasses = appTypeInfo.entries.mapNotNull { (typeIdx, pair) ->
+            val fields = fieldsByType[typeIdx]?.toList().orEmpty()
+            val methods = methodsByType[typeIdx]?.toList().orEmpty()
+            if (fields.isEmpty() && methods.isEmpty()) return@mapNotNull null
+            AppClassSurface(
+                className = pair.first,
+                subpackage = pair.second,
+                fieldNames = fields,
+                methodNames = methods
+            )
         }
 
         return DexParseResult(
@@ -121,7 +216,73 @@ object DexQuickInspector {
                 methodIdCount = methodIdsSize,
                 stringIdCount = stringIdsSize
             ),
-            packageCounts = pkgCounts
+            packageCounts = pkgCounts,
+            appOwnedClassCount = appOwnedCount,
+            readableClassCount = readableCount,
+            obfuscatedClassCount = obfuscatedCount,
+            appSubpackageCounts = appSubpkgCounts,
+            appClasses = appClasses
+        )
+    }
+
+    fun buildModdingSurface(
+        appPackageName: String,
+        dexResults: List<DexParseResult>,
+        assetExtensionCounts: Map<String, Int>,
+        notableConfigAssets: List<String>
+    ): ModdingSurfaceSummary {
+        val nsPrefix = resolveAppNamespacePrefix(appPackageName)
+        val totalOwned = dexResults.sumOf { it.appOwnedClassCount }
+        val totalReadable = dexResults.sumOf { it.readableClassCount }
+        val totalObfuscated = dexResults.sumOf { it.obfuscatedClassCount }
+
+        val readability = when {
+            totalOwned == 0 -> "Tidak ada class DEX khusus package aplikasi (kemungkinan native/engine)"
+            totalReadable * 100 / totalOwned >= 80 -> "Readable / Unobfuscated (${totalReadable * 100 / totalOwned}%)"
+            totalReadable * 100 / totalOwned >= 35 -> "Sebagian Ter-obfuscate (${totalReadable * 100 / totalOwned}% readable)"
+            else -> "Ter-obfuscate R8/ProGuard (${totalReadable * 100 / totalOwned}% readable)"
+        }
+
+        val subpkgCounts = mergeTopPackages(dexResults.map { it.appSubpackageCounts }, limit = 20)
+
+        // Merge duplicate classes across multidex and rank by richness of readable fields + methods
+        val byClass = LinkedHashMap<String, AppClassSurface>()
+        for (res in dexResults) {
+            for (c in res.appClasses) {
+                val prev = byClass[c.className]
+                if (prev == null) {
+                    byClass[c.className] = c
+                } else {
+                    byClass[c.className] = prev.copy(
+                        fieldNames = (prev.fieldNames + c.fieldNames).distinct().take(14),
+                        methodNames = (prev.methodNames + c.methodNames).distinct().take(14)
+                    )
+                }
+            }
+        }
+        val rankedClasses = byClass.values
+            .sortedWith(
+                compareByDescending<AppClassSurface> { it.fieldNames.size * 2 + it.methodNames.size }
+                    .thenBy { it.subpackage }
+                    .thenBy { it.className }
+            )
+            .take(60)
+
+        val sortedExt = assetExtensionCounts.entries
+            .sortedByDescending { it.value }
+            .take(15)
+            .associate { it.key to it.value }
+
+        return ModdingSurfaceSummary(
+            appNamespacePrefix = nsPrefix,
+            appOwnedClassCount = totalOwned,
+            readableClassCount = totalReadable,
+            obfuscatedClassCount = totalObfuscated,
+            readabilityStatus = readability,
+            subpackageCounts = subpkgCounts,
+            notableClasses = rankedClasses,
+            assetExtensionCounts = sortedExt,
+            notableConfigAssets = notableConfigAssets.distinct().take(25)
         )
     }
 
@@ -138,6 +299,43 @@ object DexQuickInspector {
             .map { DexPackageCount(it.key, it.value) }
     }
 
+    private fun extractSubpackage(pkgFull: String, appPackageName: String, nsPrefix: String): String {
+        val base = when {
+            appPackageName.isNotEmpty() && pkgFull.startsWith("$appPackageName.") ->
+                pkgFull.removePrefix("$appPackageName.")
+            pkgFull == appPackageName -> "(root)"
+            nsPrefix.isNotEmpty() && pkgFull.startsWith("$nsPrefix.") ->
+                pkgFull.removePrefix("$nsPrefix.")
+            pkgFull == nsPrefix -> "(root)"
+            else -> pkgFull
+        }
+        return base.split('.').take(2).joinToString(".").ifEmpty { "(root)" }
+    }
+
+    private fun isGeneratedOrAnonymousClass(simpleName: String): Boolean {
+        if (simpleName == "R" || simpleName.startsWith("R$") || simpleName == "BuildConfig") return true
+        val dollar = simpleName.lastIndexOf('$')
+        if (dollar >= 0) {
+            val tail = simpleName.substring(dollar + 1)
+            if (tail.isEmpty() || tail.all { it.isDigit() } || tail.startsWith("ExternalSynthetic")) return true
+        }
+        return false
+    }
+
+    private fun isLikelyObfuscatedName(simpleName: String): Boolean {
+        val core = simpleName.substringAfterLast('$')
+        if (core.length == 1) return true
+        if (core.length == 2 && core.all { it.isLowerCase() || it.isDigit() }) return true
+        return false
+    }
+
+    private fun isUsefulMemberName(name: String): Boolean {
+        if (name.isEmpty() || name in SKIPPED_METHOD_NAMES) return false
+        if (name.startsWith("access$") || name.startsWith("lambda$") || name.startsWith("$")) return false
+        if (name.length == 1 && name[0].isLowerCase()) return false
+        return true
+    }
+
     private fun readDexString(
         bytes: ByteArray,
         buf: ByteBuffer,
@@ -150,7 +348,6 @@ object DexQuickInspector {
         if (idPos + 4 > bytes.size) return null
         var dataOff = buf.getInt(idPos)
         if (dataOff < 0 || dataOff >= bytes.size) return null
-        // Skip ULEB128 utf16_size
         var shift = 0
         while (dataOff < bytes.size && shift < 35) {
             val b = bytes[dataOff++].toInt() and 0xFF
