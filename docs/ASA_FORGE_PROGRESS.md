@@ -121,15 +121,17 @@
 
 ---
 
-## Release Candidate — Asa Forge `v1.2.0` (Phase 7 — General-Purpose Dynamic Target Registry & AC-16)
+## Release — Asa Forge `v1.2.0` (Phase 7 — General-Purpose Dynamic Target Registry & AC-16)
 
-- **Status**: **CI VERIFIED PASS — PENDING REAL ANDROID 16 DEVICE VERIFICATION (Revision #8)**
+- **Status**: **VERIFIED PASS (Exit Gate Closed on Real Android 16 ARM64 Hardware)**
 - **Phases Implemented**: Phase 7 (`ModificationScope` & hard-prohibited `ProhibitedScope`, 5-state `TargetStatus` taxonomy `SUPPORTED` / `UNSUPPORTED` / `INCOMPATIBLE` / `AUTHORIZATION_REQUIRED` / `TECHNICALLY_BLOCKED`, `SignalConfidence.INDICATION` vs `VERIFIED_BARRIER` anti-false-positive separation, dynamic `TargetRegistryStore` + `TargetEligibilityEvaluator`, `AxmlManifestEditor` attribute insertion for ordinary Android manifests without `android:appComponentFactory`, `.afmod` `modificationScopes` metadata, Dynamic Target Registry & Inspector UI, narrow `MAIN`/`LAUNCHER` `<queries>`, and **AC-16** external authorized app `org.karisyono.offlinenotes` + `mod-notes-accessibility`).
 - **GitHub Actions CI Runs**:
   - **Dev CI (`EPHEMERAL_TEST_KEY`)**: **`#47719670543`** (`PASS`, 3m24s, **28/28 JUnit tests PASS** + C++17 Lua benchmark + AC-16 E2E)
   - **Official Signed Release CI (`OFFICIAL_RELEASE`)**: **`#47720070110`** (`PASS`, 3m31s, `CN=Asa Forge Official`, `versionCode=120`)
-- **Official Release Candidate APK**: `AsaForge-v1.2.0-official.apk` (`versionCode=120`, `versionName="1.2.0"`)
+- **Official Release APK**: `AsaForge-v1.2.0-official.apk` (`versionCode=120`, `versionName="1.2.0"`)
   - **SHA-256 (Zero-Rebuild Verified)**: `9cc12677452104c18d084b9aa364432747dc5f3587056e002fe476db1fd060cb`
   - **Security Audit**: `0 INTERNET`, `0 QUERY_ALL_PACKAGES`, `0` launcher code execution, zero hardcoding of `org.karisyono.offlinenotes` in platform code.
-- **Pending Exit Gate Before Tagging GitHub Release `v1.2.0`**:
-  - Verify real Android 16 ARM64 hardware integration of **AC-16** (`Offline Notes` + `offline-notes.target.json` + `mod-notes-accessibility-1.0.0.afmod` patched on-device via Target Registry with zero launcher rebuild) and 5-state Target Inspector UI.
+- **Live Android 16 ARM64 Device Evidence (`2026-12-07 06:46 & 07:59`)**:
+  - Verified open **`ASA FORGE OVERLAY`** multi-module tabbed drawer (`Vitality` | `Forge Kit` + searchable `Item Spawner`) on `com.asaforge.sandbox.lua`.
+  - Verified **AC-16 External Authorized App** live on Android 16 ARM64: registered `org.karisyono.offlinenotes` (`Offline Notes`) via `offline-notes.target.json`, patched with `mod-notes-accessibility-1.0.0.afmod` (inserting `android:appComponentFactory` into an ordinary app manifest with zero launcher rebuild), and verified **`Offline Notes • Accessible Mode`** high-contrast typography + **`AF • 1`** floating overlay pill + interactive note entry!
+- **GitHub Release**: [`v1.2.0`](https://github.com/arisynn/asa-forge/releases/tag/v1.2.0).
