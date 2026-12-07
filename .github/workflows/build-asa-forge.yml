@@ -428,6 +428,58 @@ jobs:
           name: asa-forge-v2.0.0-artifacts
           path: emu_artifacts
 
+      - name: Prepare Emulator UI Verification Script
+        if: steps.kvm.outputs.available == 'true'
+        run: |
+          cat <<'EOF' > run_emulator_verify.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          adb shell input keyevent 224 || true
+          adb shell wm dismiss-keyguard || true
+          adb shell input keyevent 82 || true
+          sleep 2
+
+          echo "=== Installing Asa Forge v2.0.0 Launcher & AC-16 Patched External App ==="
+          adb install -r emu_artifacts/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
+          adb install -r emu_artifacts/build/ci_afmod/out_external/signed/base.apk
+          adb logcat -c
+
+          echo "=== Launching Asa Forge v2.0.0 Launcher ==="
+          adb shell am start -W -n com.asaforge.launcher/.MainActivity
+          sleep 5
+          adb shell uiautomator dump /sdcard/launcher_ui.xml
+          adb pull /sdcard/launcher_ui.xml launcher_ui.xml
+          echo "=== Launcher UI Texts ==="
+          grep -o 'text="[^"]*"' launcher_ui.xml | grep -v 'text=""' | head -n 50 || true
+
+          grep -q "PILIH APLIKASI TARGET" launcher_ui.xml
+          grep -q "Impor Baseline Offline" launcher_ui.xml
+          grep -q "TARGET REGISTRY" launcher_ui.xml
+          grep -q "Impor Target (.aftarget/.json)" launcher_ui.xml
+          grep -q "Modul" launcher_ui.xml
+
+          echo "=== Launching AC-16 External App (org.karisyono.offlinenotes) Patched via Signed .aftarget ==="
+          adb shell am start -W -n org.karisyono.offlinenotes/.NotesActivity
+          sleep 5
+          adb shell uiautomator dump /sdcard/notes_ui.xml
+          adb pull /sdcard/notes_ui.xml notes_ui.xml
+          echo "=== AC-16 External App UI Texts ==="
+          grep -o 'text="[^"]*"' notes_ui.xml | grep -v 'text=""' | head -n 50 || true
+
+          grep -q "Accessible Mode" notes_ui.xml
+          grep -q "AF" notes_ui.xml
+
+          if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
+            echo "ERROR: Fatal crash detected in emulator logcat!"
+            adb logcat -d -s AndroidRuntime:E
+            exit 1
+          fi
+
+          echo "EMULATOR_UI_VERIFY_OK api=34 launcher=PASS offline_baseline_btn=PASS target_registry=PASS signed_aftarget_btn=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
+          EOF
+          chmod +x run_emulator_verify.sh
+
       - name: Run Automated Android Emulator Smoke & UI Verification (API 34 x86_64)
         if: steps.kvm.outputs.available == 'true'
         uses: reactivecircus/android-emulator-runner@v2
@@ -440,50 +492,7 @@ jobs:
           emulator-boot-timeout: 300
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics
           disable-animations: true
-          script: |
-            set -e
-            adb shell input keyevent 224 || true
-            adb shell wm dismiss-keyguard || true
-            adb shell input keyevent 82 || true
-            sleep 2
-            adb install -r emu_artifacts/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
-            adb install -r emu_artifacts/build/ci_afmod/out_external/signed/base.apk
-            adb logcat -c
-            adb shell am start -W -n com.asaforge.launcher/.MainActivity
-            sleep 5
-            adb shell uiautomator dump /sdcard/launcher_ui.xml
-            adb pull /sdcard/launcher_ui.xml launcher_ui.xml
-            echo "=== Launcher UI Texts (Top) ==="
-            grep -o 'text="[^"]*"' launcher_ui.xml | grep -v 'text=""' | head -n 40 || true
-            if ! grep -q "PILIH APLIKASI TARGET" launcher_ui.xml; then
-              echo "FATAL: Launcher UI missing PILIH APLIKASI TARGET! Logcat:"
-              adb logcat -d -s AndroidRuntime:E AsaForge:W *:E | tail -n 60 || true
-              exit 1
-            fi
-            adb shell input swipe 540 1900 540 600 300
-            sleep 2
-            adb shell uiautomator dump /sdcard/launcher_ui_scrolled.xml
-            adb pull /sdcard/launcher_ui_scrolled.xml launcher_ui_scrolled.xml
-            echo "=== Launcher UI Texts (Scrolled) ==="
-            grep -o 'text="[^"]*"' launcher_ui_scrolled.xml | grep -v 'text=""' | head -n 40 || true
-            grep -q "TARGET REGISTRY" launcher_ui_scrolled.xml
-            grep -q "Impor Target" launcher_ui_scrolled.xml
-
-            adb shell am start -W -n org.karisyono.offlinenotes/.NotesActivity
-            sleep 5
-            adb shell uiautomator dump /sdcard/notes_ui.xml
-            adb pull /sdcard/notes_ui.xml notes_ui.xml
-            echo "=== AC-16 External App (Offline Notes) UI Texts ==="
-            grep -o 'text="[^"]*"' notes_ui.xml | grep -v 'text=""' | head -n 40 || true
-            grep -q "Accessible Mode" notes_ui.xml
-            grep -q "AF" notes_ui.xml
-
-            if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
-              echo "ERROR: Fatal crash detected in emulator logcat!"
-              adb logcat -d -s AndroidRuntime:E
-              exit 1
-            fi
-            echo "EMULATOR_UI_VERIFY_OK api=34 launcher=PASS target_registry=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
+          script: bash ./run_emulator_verify.sh
 
       - name: Upload Emulator Verification Report
         if: always() && steps.kvm.outputs.available == 'true'
@@ -493,5 +502,4 @@ jobs:
           path: |
             emulator_verify_report.txt
             launcher_ui.xml
-            launcher_ui_scrolled.xml
             notes_ui.xml
