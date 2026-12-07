@@ -4,7 +4,9 @@
  */
 #include "asaforge/asa_native_abi.h"
 #include "asaforge/asa_lua_host_helper.hpp"
+#include "asaforge/asa_plugin_host_helper.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -129,30 +131,37 @@ int main() {
     assert(asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{}", 5000, &overflow_req) == ASA_ERR_QUEUE_FULL);
     asa_bridge_drain_frame(0.016, 200);
 
-    // 6. Benchmark 10,000 UI->GL commands across producer & consumer threads!
-    const int TOTAL_CMDS = 10000;
+    // 6. Concurrent 4-thread producer stress & 50,000-command benchmark (ASan/UBSan verified!)
+    const int PRODUCER_THREADS = 4;
+    const int PER_THREAD_CMDS = 12500;
+    const int TOTAL_CMDS = PRODUCER_THREADS * PER_THREAD_CMDS;
     auto t0 = std::chrono::steady_clock::now();
-    std::thread producer([&]() {
-        for (int i = 0; i < TOTAL_CMDS; ++i) {
-            uint64_t r = 0;
-            while (asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{\"id\":\"forge_shard\"}", 5000, &r) == ASA_ERR_QUEUE_FULL) {
-                std::this_thread::yield();
+    std::vector<std::thread> producers;
+    producers.reserve(PRODUCER_THREADS);
+    for (int t = 0; t < PRODUCER_THREADS; ++t) {
+        producers.emplace_back([&]() {
+            for (int i = 0; i < PER_THREAD_CMDS; ++i) {
+                uint64_t r = 0;
+                while (asa_bridge_enqueue_command("mod.authorized", "sim.spawn_item", "{\"id\":\"forge_shard\"}", 5000, &r) == ASA_ERR_QUEUE_FULL) {
+                    std::this_thread::yield();
+                }
             }
-        }
-    });
+        });
+    }
     int drained = 0;
     while (drained < TOTAL_CMDS) {
-        drained += static_cast<int>(asa_bridge_drain_frame(0.016, 32));
+        drained += static_cast<int>(asa_bridge_drain_frame(0.016, 64));
     }
-    producer.join();
+    for (auto& th : producers) th.join();
     auto t1 = std::chrono::steady_clock::now();
     const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     asa_bridge_get_queue_stats(&st);
     std::printf(
-        "NATIVE_LUA_BENCHMARK_OK cmds=%d elapsed_ms=%.2f throughput_cmds_per_sec=%.0f "
+        "NATIVE_LUA_BENCHMARK_OK threads=%d cmds=%d elapsed_ms=%.2f throughput_cmds_per_sec=%.0f "
         "p50_us=%llu p95_us=%llu max_us=%llu lua_mem_kb=%.1f peak_kb=%.1f "
         "cap_denied=%llu timed_out=%llu cancelled=%llu dropped_full=%llu\n",
+        PRODUCER_THREADS,
         TOTAL_CMDS,
         elapsed_ms,
         TOTAL_CMDS / (elapsed_ms / 1000.0),
@@ -167,6 +176,23 @@ int main() {
         static_cast<unsigned long long>(st.total_dropped_full)
     );
 
+    asa_bridge_host_detach();
+
+    // 7. Verify non-Lua C++17 NativePluginHostAdapter (multi-engine contract without Lua!)
+    asaforge::NativePluginHostAdapter plugin_host;
+    std::atomic<int> plugin_hits{0};
+    plugin_host.register_handler("plugin.set_gamma", [&](const std::string&, const std::string&, std::string& out) {
+        plugin_hits.fetch_add(1);
+        out = "{\"gamma\":1.2}";
+        return ASA_OK;
+    });
+    AsaLuaHostExecutor plugin_exec = plugin_host.build_executor(ASA_CAP_ENGINE_GENERIC_GL);
+    assert(asa_bridge_host_attach(&plugin_exec) == ASA_OK);
+    assert(asa_bridge_register_module_caps("mod.gfx", ASA_CAP_ENGINE_GENERIC_GL | ASA_CAP_ENGINE_PLUGIN_BRIDGE) == ASA_OK);
+    uint64_t preq = 0;
+    assert(asa_bridge_enqueue_command("mod.gfx", "plugin.set_gamma", "{\"gamma\":1.2}", 5000, &preq) == ASA_OK);
+    assert(asa_bridge_drain_frame(0.016, 4) == 1);
+    assert(plugin_hits.load() == 1 && "Non-Lua NativePluginHostAdapter MUST dispatch command");
     asa_bridge_host_detach();
     asa_bridge_shutdown_all();
     return 0;

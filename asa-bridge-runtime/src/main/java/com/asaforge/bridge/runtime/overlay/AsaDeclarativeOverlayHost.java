@@ -27,24 +27,30 @@ import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import com.asaforge.bridge.runtime.AsaRuntimeCoordinator;
 import com.asaforge.bridge.sdk.AsaBridgeContext;
 import com.asaforge.bridge.sdk.AsaCommandCallback;
+import com.asaforge.bridge.sdk.AsaModulePreferences;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 
 /**
- * Generic, game-agnostic Activity-scoped Declarative Overlay SDK (ZERO SYSTEM_ALERT_WINDOW).
- * Renders toggle, button, slider, searchable_list, number_input, text_input, and collapsible_section
- * purely from module-provided JSON schemas, with draggable AF pill, minimize/restore, portrait &
- * landscape responsive sizing, and zero-leak cleanup on Activity destroy.
+ * Generic, game-agnostic Activity-scoped Declarative Overlay SDK v2 (ZERO SYSTEM_ALERT_WINDOW).
+ * - Renders toggle, button, slider, searchable_list, number_input, text_input, and collapsible_section
+ *   purely from module-provided JSON schemas.
+ * - Auto-persists control state via AsaModulePreferences (SDK v3) across app restarts + Reset Defaults.
+ * - Remembers draggable AF pill position with magnetic left/right edge snap & panel opacity.
+ * - Automatically adapts to Landscape Dual-Pane layout (side tab rail + scrollable controls).
+ * - Includes built-in AF Diagnostics & Safe-Mode tab with live module status & command history.
  */
 public final class AsaDeclarativeOverlayHost {
     private static final int BG_OBSIDIAN = Color.parseColor("#EC0A0816");
@@ -56,7 +62,10 @@ public final class AsaDeclarativeOverlayHost {
     private static final int TEXT_PRIMARY = Color.parseColor("#F5E9FF");
     private static final int TEXT_SECONDARY = Color.parseColor("#A99EC4");
     private static final int EMERALD_OK = Color.parseColor("#10B981");
+    private static final int AMBER_WARN = Color.parseColor("#F59E0B");
     private static final int ROSE_ERR = Color.parseColor("#F43F5E");
+
+    private static final int MAX_CMD_HISTORY = 15;
 
     private static final class RegisteredPanel {
         final String moduleId;
@@ -74,10 +83,16 @@ public final class AsaDeclarativeOverlayHost {
 
     private static final Map<String, RegisteredPanel> panels = new LinkedHashMap<>();
     private static final WeakHashMap<Activity, View> attachedRoots = new WeakHashMap<>();
+    private static final LinkedList<String> commandHistory = new LinkedList<>();
+    private static volatile AsaModulePreferences hostPrefs = null;
     private static volatile boolean panelExpanded = false;
     private static volatile int selectedTabIdx = 0;
 
     private AsaDeclarativeOverlayHost() {}
+
+    public static void setHostPreferences(AsaModulePreferences prefs) {
+        hostPrefs = prefs;
+    }
 
     public static synchronized boolean registerSchema(String moduleId, String schemaJson, AsaBridgeContext ctx) {
         if (moduleId == null || schemaJson == null || ctx == null) return false;
@@ -98,7 +113,7 @@ public final class AsaDeclarativeOverlayHost {
 
     public static void ensureAttached(final Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
-        if (!hasRegisteredPanels()) return;
+        if (!hasRegisteredPanels() && !AsaRuntimeCoordinator.isSafeModeActive()) return;
         ViewGroup content = activity.findViewById(android.R.id.content);
         if (!(content instanceof FrameLayout)) return;
         View existing;
@@ -116,9 +131,9 @@ public final class AsaDeclarativeOverlayHost {
         if (activity == null || activity.isFinishing()) return;
         final List<RegisteredPanel> snapshot;
         synchronized (AsaDeclarativeOverlayHost.class) {
-            if (panels.isEmpty()) return;
             snapshot = new ArrayList<>(panels.values());
         }
+        if (snapshot.isEmpty() && !AsaRuntimeCoordinator.isSafeModeActive()) return;
 
         final Runnable attachTask = new Runnable() {
             @Override
@@ -131,6 +146,7 @@ public final class AsaDeclarativeOverlayHost {
 
                 final float d = activity.getResources().getDisplayMetrics().density;
                 final DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+                final boolean isLandscape = dm.widthPixels > dm.heightPixels;
 
                 final FrameLayout overlayLayer = new FrameLayout(activity);
                 overlayLayer.setClickable(false);
@@ -141,32 +157,51 @@ public final class AsaDeclarativeOverlayHost {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 ));
 
-                // 1. Draggable Minimized AF Pill Handle
+                // 1. Draggable Minimized AF Pill Handle (restores saved coordinates + magnetic edge snap)
                 final TextView fab = new TextView(activity);
-                fab.setText("AF • " + snapshot.size());
+                boolean safeMode = AsaRuntimeCoordinator.isSafeModeActive();
+                fab.setText(safeMode ? "AF • SAFE" : ("AF • " + snapshot.size()));
                 fab.setTextSize(11.5f);
                 fab.setTypeface(null, Typeface.BOLD);
                 fab.setTextColor(TEXT_PRIMARY);
                 fab.setGravity(Gravity.CENTER);
                 fab.setPadding(dp(d, 14), dp(d, 9), dp(d, 14), dp(d, 9));
-                fab.setBackground(pillBg(Color.parseColor("#E61A1230"), VIOLET_PRIMARY, dp(d, 22)));
+                fab.setBackground(pillBg(
+                    Color.parseColor("#E61A1230"),
+                    safeMode ? AMBER_WARN : VIOLET_PRIMARY,
+                    dp(d, 22)
+                ));
                 final FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.TOP | Gravity.START
                 );
-                fabLp.leftMargin = Math.max(dp(d, 12), dm.widthPixels - dp(d, 96));
-                fabLp.topMargin = dp(d, 68);
+                int defaultLeft = Math.max(dp(d, 12), dm.widthPixels - dp(d, 96));
+                int defaultTop = dp(d, 68);
+                AsaModulePreferences hp = hostPrefs;
+                if (hp != null && hp.contains("pill_x") && hp.contains("pill_y")) {
+                    fabLp.leftMargin = clamp((int) hp.getDouble("pill_x", defaultLeft), dp(d, 8), Math.max(dp(d, 8), dm.widthPixels - dp(d, 80)));
+                    fabLp.topMargin = clamp((int) hp.getDouble("pill_y", defaultTop), dp(d, 32), Math.max(dp(d, 32), dm.heightPixels - dp(d, 80)));
+                } else {
+                    fabLp.leftMargin = defaultLeft;
+                    fabLp.topMargin = defaultTop;
+                }
                 fab.setLayoutParams(fabLp);
 
-                // 2. Expandable Responsive Panel (Portrait & Landscape aware)
-                final int maxPanelW = Math.min(dp(d, 340), (int) (dm.widthPixels * 0.88f));
-                final int maxPanelH = Math.min(dp(d, 460), (int) (dm.heightPixels * 0.76f));
+                // 2. Expandable Responsive Panel (Portrait Single-Column / Landscape Dual-Pane)
+                final int maxPanelW = isLandscape
+                    ? Math.min(dp(d, 540), (int) (dm.widthPixels * 0.86f))
+                    : Math.min(dp(d, 344), (int) (dm.widthPixels * 0.90f));
+                final int maxPanelH = isLandscape
+                    ? Math.min(dp(d, 330), (int) (dm.heightPixels * 0.86f))
+                    : Math.min(dp(d, 480), (int) (dm.heightPixels * 0.78f));
 
                 final LinearLayout panel = new LinearLayout(activity);
                 panel.setOrientation(LinearLayout.VERTICAL);
                 panel.setBackground(pillBg(BG_OBSIDIAN, STROKE_SUBTLE, dp(d, 18)));
                 panel.setPadding(dp(d, 12), dp(d, 12), dp(d, 12), dp(d, 12));
+                double savedOpacity = (hp != null) ? hp.getDouble("panel_opacity", 0.96) : 0.96;
+                panel.setAlpha((float) Math.max(0.70, Math.min(1.0, savedOpacity)));
                 final FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
                     maxPanelW,
                     maxPanelH,
@@ -176,14 +211,14 @@ public final class AsaDeclarativeOverlayHost {
                 panel.setVisibility(panelExpanded ? View.VISIBLE : View.GONE);
                 fab.setVisibility(panelExpanded ? View.GONE : View.VISIBLE);
 
-                // Panel Header (Draggable title bar + Minimize button)
+                // Panel Header
                 final LinearLayout header = new LinearLayout(activity);
                 header.setOrientation(LinearLayout.HORIZONTAL);
                 header.setGravity(Gravity.CENTER_VERTICAL);
                 header.setPadding(dp(d, 4), 0, dp(d, 4), dp(d, 8));
 
                 TextView brandTitle = new TextView(activity);
-                brandTitle.setText("ASA FORGE OVERLAY");
+                brandTitle.setText("ASA FORGE OVERLAY v2");
                 brandTitle.setTextSize(12f);
                 brandTitle.setTypeface(null, Typeface.BOLD);
                 brandTitle.setLetterSpacing(0.08f);
@@ -211,9 +246,11 @@ public final class AsaDeclarativeOverlayHost {
 
                 // Live Command Feedback Status Line
                 final TextView statusLine = new TextView(activity);
-                statusLine.setText("Ready • Activity-scoped (0 overlay permission)");
+                statusLine.setText(safeMode
+                    ? "SAFE MODE ACTIVE — Check AF tab to recover"
+                    : "Ready • Persistent Prefs • 0 overlay permission");
                 statusLine.setTextSize(10.5f);
-                statusLine.setTextColor(TEXT_SECONDARY);
+                statusLine.setTextColor(safeMode ? AMBER_WARN : TEXT_SECONDARY);
                 statusLine.setPadding(dp(d, 8), dp(d, 5), dp(d, 8), dp(d, 5));
                 statusLine.setBackground(pillBg(SURFACE_CARD, STROKE_SUBTLE, dp(d, 8)));
                 LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
@@ -224,70 +261,88 @@ public final class AsaDeclarativeOverlayHost {
                 statusLine.setLayoutParams(stLp);
                 panel.addView(statusLine);
 
-                // Module Tab Switcher (when >= 1 modules registered)
-                final LinearLayout tabRow = new LinearLayout(activity);
-                tabRow.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                );
-                trLp.bottomMargin = dp(d, 8);
-                tabRow.setLayoutParams(trLp);
-                panel.addView(tabRow);
+                // Main Content Area: Portrait = top tab row + scroll; Landscape = left tab rail + right scroll
+                final LinearLayout tabContainer = new LinearLayout(activity);
+                tabContainer.setOrientation(isLandscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
 
                 final LinearLayout bodyCol = new LinearLayout(activity);
                 bodyCol.setOrientation(LinearLayout.VERTICAL);
                 ScrollView scroll = new ScrollView(activity);
-                scroll.setLayoutParams(new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                ));
                 scroll.addView(bodyCol);
-                panel.addView(scroll);
 
-                final Runnable renderTab = new Runnable() {
+                if (isLandscape) {
+                    LinearLayout split = new LinearLayout(activity);
+                    split.setOrientation(LinearLayout.HORIZONTAL);
+                    split.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                    LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(dp(d, 114), ViewGroup.LayoutParams.MATCH_PARENT);
+                    railLp.rightMargin = dp(d, 8);
+                    tabContainer.setLayoutParams(railLp);
+                    scroll.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                    split.addView(tabContainer);
+                    split.addView(scroll);
+                    panel.addView(split);
+                } else {
+                    LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    );
+                    trLp.bottomMargin = dp(d, 8);
+                    tabContainer.setLayoutParams(trLp);
+                    scroll.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                    panel.addView(tabContainer);
+                    panel.addView(scroll);
+                }
+
+                // Total tabs = registered module panels + 1 built-in "AF" Diagnostics/Safe-Mode tab
+                final int totalTabs = snapshot.size() + 1;
+                final Runnable[] renderTabRef = new Runnable[1];
+                renderTabRef[0] = new Runnable() {
                     @Override
                     public void run() {
-                        if (selectedTabIdx >= snapshot.size()) selectedTabIdx = 0;
-                        tabRow.removeAllViews();
-                        for (int i = 0; i < snapshot.size(); i++) {
+                        if (selectedTabIdx >= totalTabs) selectedTabIdx = 0;
+                        tabContainer.removeAllViews();
+                        for (int i = 0; i < totalTabs; i++) {
                             final int idx = i;
-                            RegisteredPanel p = snapshot.get(i);
+                            boolean isSysTab = (i == snapshot.size());
+                            String title = isSysTab ? "AF Info" : snapshot.get(i).title;
                             TextView tab = new TextView(activity);
-                            tab.setText(p.title);
-                            tab.setTextSize(11f);
+                            tab.setText(title);
+                            tab.setTextSize(10.5f);
                             tab.setTypeface(null, Typeface.BOLD);
                             tab.setGravity(Gravity.CENTER);
                             boolean sel = (i == selectedTabIdx);
                             tab.setTextColor(sel ? TEXT_PRIMARY : TEXT_SECONDARY);
-                            tab.setPadding(dp(d, 8), dp(d, 6), dp(d, 8), dp(d, 6));
+                            tab.setPadding(dp(d, 7), dp(d, 6), dp(d, 7), dp(d, 6));
                             tab.setBackground(pillBg(
                                 sel ? VIOLET_PRIMARY : SURFACE_CARD,
                                 sel ? VIOLET_PRIMARY : STROKE_SUBTLE,
                                 dp(d, 9)
                             ));
-                            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                            );
-                            if (i < snapshot.size() - 1) tlp.rightMargin = dp(d, 5);
+                            LinearLayout.LayoutParams tlp = isLandscape
+                                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                                : new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                            if (isLandscape) tlp.bottomMargin = dp(d, 5);
+                            else if (i < totalTabs - 1) tlp.rightMargin = dp(d, 5);
                             tab.setLayoutParams(tlp);
                             tab.setOnClickListener(new View.OnClickListener() {
                                 @Override
                                 public void onClick(View v) {
                                     selectedTabIdx = idx;
-                                    run();
+                                    renderTabRef[0].run();
                                 }
                             });
-                            tabRow.addView(tab);
+                            tabContainer.addView(tab);
                         }
                         bodyCol.removeAllViews();
-                        renderSchemaControls(activity, snapshot.get(selectedTabIdx), bodyCol, statusLine, d);
+                        if (selectedTabIdx == snapshot.size()) {
+                            renderSystemDiagnosticsTab(activity, bodyCol, panel, statusLine, d);
+                        } else {
+                            renderSchemaControls(activity, snapshot.get(selectedTabIdx), bodyCol, statusLine, d, renderTabRef[0]);
+                        }
                     }
                 };
-                renderTab.run();
+                renderTabRef[0].run();
 
-                // Draggable touch handler on floating pill (click vs drag slop = 8dp)
+                // Draggable touch handler on floating pill with Magnetic Left/Right Edge Snap & saved coordinates
                 final float slop = 8f * d;
                 fab.setOnTouchListener(new View.OnTouchListener() {
                     float downX, downY;
@@ -311,10 +366,10 @@ public final class AsaDeclarativeOverlayHost {
                                     dragged = true;
                                 }
                                 if (dragged) {
-                                    int maxX = Math.max(0, overlayLayer.getWidth() - v.getWidth());
-                                    int maxY = Math.max(0, overlayLayer.getHeight() - v.getHeight());
-                                    fabLp.leftMargin = clamp((int) (origLeft + dx), 0, maxX);
-                                    fabLp.topMargin = clamp((int) (origTop + dy), 0, maxY);
+                                    int maxX = Math.max(dp(d, 8), overlayLayer.getWidth() - v.getWidth() - dp(d, 8));
+                                    int maxY = Math.max(dp(d, 16), overlayLayer.getHeight() - v.getHeight() - dp(d, 16));
+                                    fabLp.leftMargin = clamp((int) (origLeft + dx), dp(d, 8), maxX);
+                                    fabLp.topMargin = clamp((int) (origTop + dy), dp(d, 16), maxY);
                                     v.setLayoutParams(fabLp);
                                 }
                                 return true;
@@ -323,6 +378,17 @@ public final class AsaDeclarativeOverlayHost {
                                     panelExpanded = true;
                                     fab.setVisibility(View.GONE);
                                     panel.setVisibility(View.VISIBLE);
+                                } else {
+                                    // Magnetic edge snap to nearest left or right viewport margin
+                                    int maxX = Math.max(dp(d, 8), overlayLayer.getWidth() - v.getWidth() - dp(d, 8));
+                                    int center = fabLp.leftMargin + v.getWidth() / 2;
+                                    fabLp.leftMargin = (center < overlayLayer.getWidth() / 2) ? dp(d, 10) : maxX;
+                                    v.setLayoutParams(fabLp);
+                                    AsaModulePreferences p = hostPrefs;
+                                    if (p != null) {
+                                        p.putDouble("pill_x", fabLp.leftMargin);
+                                        p.putDouble("pill_y", fabLp.topMargin);
+                                    }
                                 }
                                 return true;
                             default:
@@ -380,12 +446,135 @@ public final class AsaDeclarativeOverlayHost {
         }
     }
 
+    private static void renderSystemDiagnosticsTab(
+        Activity activity,
+        LinearLayout body,
+        final LinearLayout panel,
+        final TextView statusLine,
+        float d
+    ) {
+        // Opacity Control Card
+        LinearLayout opCard = makeSecCard(activity, d);
+        final AsaModulePreferences hp = hostPrefs;
+        double curOpacity = (hp != null) ? hp.getDouble("panel_opacity", 0.96) : 0.96;
+        final TextView opLbl = new TextView(activity);
+        opLbl.setText(String.format(Locale.US, "Panel Opacity: %d%%", (int) Math.round(curOpacity * 100)));
+        opLbl.setTextSize(11.5f);
+        opLbl.setTypeface(null, Typeface.BOLD);
+        opLbl.setTextColor(LILAC_SOFT);
+        opCard.addView(opLbl);
+
+        SeekBar opBar = new SeekBar(activity);
+        opBar.setMax(30); // 70%..100%
+        opBar.setProgress(clamp((int) Math.round((curOpacity - 0.70) * 100), 0, 30));
+        opBar.setProgressTintList(ColorStateList.valueOf(VIOLET_PRIMARY));
+        opBar.setThumbTintList(ColorStateList.valueOf(LILAC_SOFT));
+        opBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                double val = 0.70 + (progress / 100.0);
+                panel.setAlpha((float) val);
+                opLbl.setText(String.format(Locale.US, "Panel Opacity: %d%%", 70 + progress));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                if (hp != null) hp.putDouble("panel_opacity", 0.70 + (seekBar.getProgress() / 100.0));
+            }
+        });
+        opCard.addView(opBar);
+        body.addView(opCard);
+
+        // Runtime & Safe-Mode Telemetry Card
+        LinearLayout diagCard = makeSecCard(activity, d);
+        TextView hdr = new TextView(activity);
+        hdr.setText("Runtime Telemetry (" + AsaRuntimeCoordinator.getDelegateResolutionSource() + ")");
+        hdr.setTextSize(11.5f);
+        hdr.setTypeface(null, Typeface.BOLD);
+        hdr.setTextColor(LILAC_SOFT);
+        diagCard.addView(hdr);
+
+        for (AsaRuntimeCoordinator.ModuleTelemetry t : AsaRuntimeCoordinator.getTelemetrySnapshot()) {
+            TextView row = new TextView(activity);
+            row.setText("• " + t.name + " v" + t.version + " [api=v" + t.negotiatedApiVersion + ", " + t.state + "]\n  " + t.summary);
+            row.setTextSize(10.5f);
+            row.setTextColor("ACTIVE".equals(t.state) ? EMERALD_OK : ("QUARANTINED_SAFE_MODE".equals(t.state) ? AMBER_WARN : ROSE_ERR));
+            row.setPadding(0, dp(d, 4), 0, dp(d, 2));
+            diagCard.addView(row);
+        }
+
+        if (AsaRuntimeCoordinator.isSafeModeActive()) {
+            TextView resetBtn = new TextView(activity);
+            resetBtn.setText("Reset Safe Mode (Re-enable on next launch)");
+            resetBtn.setTextSize(11f);
+            resetBtn.setTypeface(null, Typeface.BOLD);
+            resetBtn.setTextColor(TEXT_PRIMARY);
+            resetBtn.setGravity(Gravity.CENTER);
+            resetBtn.setPadding(dp(d, 10), dp(d, 7), dp(d, 10), dp(d, 7));
+            resetBtn.setBackground(pillBg(AMBER_WARN, AMBER_WARN, dp(d, 8)));
+            resetBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    AsaRuntimeCoordinator.resetSafeMode();
+                    statusLine.setTextColor(EMERALD_OK);
+                    statusLine.setText("Safe Mode cleared — restart app to reload modules.");
+                }
+            });
+            diagCard.addView(resetBtn);
+        }
+        body.addView(diagCard);
+
+        // Command History Card
+        LinearLayout histCard = makeSecCard(activity, d);
+        TextView hTitle = new TextView(activity);
+        hTitle.setText("Recent Commands (" + commandHistory.size() + ")");
+        hTitle.setTextSize(11.5f);
+        hTitle.setTypeface(null, Typeface.BOLD);
+        hTitle.setTextColor(LILAC_SOFT);
+        histCard.addView(hTitle);
+
+        synchronized (commandHistory) {
+            if (commandHistory.isEmpty()) {
+                TextView empty = new TextView(activity);
+                empty.setText("(no commands dispatched yet)");
+                empty.setTextSize(10.5f);
+                empty.setTextColor(TEXT_SECONDARY);
+                histCard.addView(empty);
+            } else {
+                for (String entry : commandHistory) {
+                    TextView row = new TextView(activity);
+                    row.setText(entry);
+                    row.setTextSize(10f);
+                    row.setTypeface(Typeface.MONOSPACE);
+                    row.setTextColor(TEXT_PRIMARY);
+                    row.setPadding(0, dp(d, 2), 0, dp(d, 2));
+                    histCard.addView(row);
+                }
+            }
+        }
+        body.addView(histCard);
+    }
+
+    private static LinearLayout makeSecCard(Activity activity, float d) {
+        LinearLayout secCard = new LinearLayout(activity);
+        secCard.setOrientation(LinearLayout.VERTICAL);
+        secCard.setBackground(pillBg(SURFACE_CARD, STROKE_SUBTLE, dp(d, 12)));
+        secCard.setPadding(dp(d, 10), dp(d, 8), dp(d, 10), dp(d, 8));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        scLp.bottomMargin = dp(d, 8);
+        secCard.setLayoutParams(scLp);
+        return secCard;
+    }
+
     private static void renderSchemaControls(
         final Activity activity,
         final RegisteredPanel rp,
         LinearLayout body,
         final TextView statusLine,
-        final float d
+        final float d,
+        final Runnable rerenderTab
     ) {
         JSONArray sections = rp.schema.optJSONArray("sections");
         if (sections == null) return;
@@ -396,16 +585,7 @@ public final class AsaDeclarativeOverlayHost {
             final String secTitle = sec.optString("title", "Section");
             final boolean initialCollapsed = sec.optBoolean("collapsed", false);
 
-            LinearLayout secCard = new LinearLayout(activity);
-            secCard.setOrientation(LinearLayout.VERTICAL);
-            secCard.setBackground(pillBg(SURFACE_CARD, STROKE_SUBTLE, dp(d, 12)));
-            secCard.setPadding(dp(d, 10), dp(d, 8), dp(d, 10), dp(d, 8));
-            LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            scLp.bottomMargin = dp(d, 8);
-            secCard.setLayoutParams(scLp);
+            LinearLayout secCard = makeSecCard(activity, d);
 
             final LinearLayout controlsBox = new LinearLayout(activity);
             controlsBox.setOrientation(LinearLayout.VERTICAL);
@@ -439,6 +619,29 @@ public final class AsaDeclarativeOverlayHost {
             }
             body.addView(secCard);
         }
+
+        // Per-module Reset Defaults action (clears AsaModulePreferences and re-renders)
+        if (rp.context.getPreferences() != null) {
+            TextView resetPrefs = new TextView(activity);
+            resetPrefs.setText("Reset Saved Defaults");
+            resetPrefs.setTextSize(11f);
+            resetPrefs.setTypeface(null, Typeface.BOLD);
+            resetPrefs.setTextColor(TEXT_SECONDARY);
+            resetPrefs.setGravity(Gravity.CENTER);
+            resetPrefs.setPadding(dp(d, 10), dp(d, 7), dp(d, 10), dp(d, 7));
+            resetPrefs.setBackground(pillBg(SURFACE_ELEVATED, STROKE_SUBTLE, dp(d, 10)));
+            resetPrefs.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    AsaModulePreferences prefs = rp.context.getPreferences();
+                    if (prefs != null) prefs.clear();
+                    statusLine.setTextColor(EMERALD_OK);
+                    statusLine.setText("Saved preferences reset for " + rp.title);
+                    rerenderTab.run();
+                }
+            });
+            body.addView(resetPrefs);
+        }
     }
 
     private static void addControlView(
@@ -456,6 +659,8 @@ public final class AsaDeclarativeOverlayHost {
         final String key = ctrl.optString("payloadKey", "value");
         final String extraField = ctrl.optString("extraKey", "");
         final String extraVal = ctrl.optString("extraValue", "");
+        final String prefKey = "ctrl_" + id;
+        final AsaModulePreferences prefs = ctx.getPreferences();
 
         if ("toggle".equals(type)) {
             LinearLayout row = new LinearLayout(activity);
@@ -469,13 +674,19 @@ public final class AsaDeclarativeOverlayHost {
             tv.setTextColor(TEXT_PRIMARY);
             tv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+            boolean initial = ctrl.optBoolean("default", false);
+            if (prefs != null && prefs.contains(prefKey)) {
+                initial = prefs.getBoolean(prefKey, initial);
+            }
+
             Switch sw = new Switch(activity);
-            sw.setChecked(ctrl.optBoolean("default", false));
+            sw.setChecked(initial);
             sw.setThumbTintList(ColorStateList.valueOf(VIOLET_PRIMARY));
             sw.setTrackTintList(ColorStateList.valueOf(SURFACE_ELEVATED));
             sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                    if (prefs != null) prefs.putBoolean(prefKey, isChecked);
                     sendCommand(activity, ctx, command, buildPayload(key, isChecked, extraField, extraVal), statusLine);
                 }
             });
@@ -509,18 +720,21 @@ public final class AsaDeclarativeOverlayHost {
             final double minVal = ctrl.optDouble("min", 0.0);
             final double maxVal = ctrl.optDouble("max", 100.0);
             final double step = Math.max(0.01, ctrl.optDouble("step", 1.0));
-            final double defVal = ctrl.optDouble("default", minVal);
+            double initial = ctrl.optDouble("default", minVal);
+            if (prefs != null && prefs.contains(prefKey)) {
+                initial = Math.max(minVal, Math.min(maxVal, prefs.getDouble(prefKey, initial)));
+            }
             final int stepsCount = Math.max(1, (int) Math.round((maxVal - minVal) / step));
 
             final TextView lbl = new TextView(activity);
-            lbl.setText(String.format(Locale.US, "%s: %.2f", label, defVal));
+            lbl.setText(String.format(Locale.US, "%s: %.2f", label, initial));
             lbl.setTextSize(11.5f);
             lbl.setTextColor(TEXT_PRIMARY);
             lbl.setPadding(0, dp(d, 4), 0, dp(d, 2));
 
             SeekBar sb = new SeekBar(activity);
             sb.setMax(stepsCount);
-            sb.setProgress(clamp((int) Math.round((defVal - minVal) / step), 0, stepsCount));
+            sb.setProgress(clamp((int) Math.round((initial - minVal) / step), 0, stepsCount));
             sb.setProgressTintList(ColorStateList.valueOf(VIOLET_PRIMARY));
             sb.setThumbTintList(ColorStateList.valueOf(LILAC_SOFT));
             sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -533,6 +747,7 @@ public final class AsaDeclarativeOverlayHost {
                 @Override
                 public void onStopTrackingTouch(SeekBar seekBar) {
                     double v = minVal + seekBar.getProgress() * step;
+                    if (prefs != null) prefs.putDouble(prefKey, v);
                     sendCommand(activity, ctx, command, buildPayload(key, v, extraField, extraVal), statusLine);
                 }
             });
@@ -544,10 +759,15 @@ public final class AsaDeclarativeOverlayHost {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, dp(d, 4), 0, dp(d, 4));
 
+            String initialTxt = ctrl.optString("default", "");
+            if (prefs != null && prefs.contains(prefKey)) {
+                initialTxt = prefs.getString(prefKey, initialTxt);
+            }
+
             final EditText et = new EditText(activity);
             et.setHint(label);
             et.setHintTextColor(TEXT_SECONDARY);
-            et.setText(ctrl.optString("default", ""));
+            et.setText(initialTxt);
             et.setTextSize(12f);
             et.setTextColor(TEXT_PRIMARY);
             et.setSingleLine(true);
@@ -571,6 +791,7 @@ public final class AsaDeclarativeOverlayHost {
                 @Override
                 public void onClick(View v) {
                     String txt = et.getText().toString().trim();
+                    if (prefs != null) prefs.putString(prefKey, txt);
                     Object val = txt;
                     if ("number_input".equals(type)) {
                         try { val = Double.parseDouble(txt); } catch (Throwable ignored) { val = 0; }
@@ -597,7 +818,7 @@ public final class AsaDeclarativeOverlayHost {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             );
             slp.topMargin = dp(d, 4);
-            slp.bottomMargin = dp(d, 5);
+            slp.bottomMargin = dp(d, 6);
             search.setLayoutParams(slp);
             parent.addView(search);
 
@@ -665,6 +886,15 @@ public final class AsaDeclarativeOverlayHost {
         }
     }
 
+    private static void recordHistory(String line) {
+        synchronized (commandHistory) {
+            commandHistory.addFirst(line);
+            while (commandHistory.size() > MAX_CMD_HISTORY) {
+                commandHistory.removeLast();
+            }
+        }
+    }
+
     private static void sendCommand(
         final Activity activity,
         AsaBridgeContext ctx,
@@ -673,26 +903,32 @@ public final class AsaDeclarativeOverlayHost {
         final TextView statusLine
     ) {
         if (command == null || command.isEmpty()) {
-            statusLine.setText("UI updated locally");
+            statusLine.setTextColor(EMERALD_OK);
+            statusLine.setText("Saved locally to preferences");
+            recordHistory("LOCAL_PREF_SAVED " + payloadJson);
             return;
         }
         long reqId = ctx.dispatchHostCommand(command, payloadJson, new AsaCommandCallback() {
             @Override
             public void onCommandResult(final long requestId, final int statusCode, final String resultJson) {
+                final String preview = (resultJson != null && resultJson.length() > 64)
+                    ? resultJson.substring(0, 64) + "..." : resultJson;
+                final String msg = command + " [" + (statusCode == 0 ? "OK" : "ERR " + statusCode) + "] " + preview;
+                recordHistory(msg);
                 activity.runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         statusLine.setTextColor(statusCode == 0 ? EMERALD_OK : ROSE_ERR);
-                        String preview = (resultJson != null && resultJson.length() > 72)
-                            ? resultJson.substring(0, 72) + "..." : resultJson;
-                        statusLine.setText(command + " [" + (statusCode == 0 ? "OK" : "ERR " + statusCode) + "] " + preview);
+                        statusLine.setText(msg);
                     }
                 });
             }
         });
         if (reqId < 0) {
+            String err = "Host command unavailable (code=" + reqId + ")";
+            recordHistory(command + " -> " + err);
             statusLine.setTextColor(ROSE_ERR);
-            statusLine.setText("Host command unavailable (code=" + reqId + ")");
+            statusLine.setText(err);
         }
     }
 

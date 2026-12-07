@@ -53,8 +53,11 @@ extern "C" {
 #define ASA_CAP_ITEM_SPAWN    (1ULL << 8)
 #define ASA_CAP_INVENTORY_TX  (1ULL << 9)
 #define ASA_CAP_PLAYER_STATS  (1ULL << 10)
-#define ASA_CAP_CRAFTING      (1ULL << 11)
-#define ASA_CAP_SIM_SPEED     (1ULL << 12)
+#define ASA_CAP_CRAFTING             (1ULL << 11)
+#define ASA_CAP_SIM_SPEED            (1ULL << 12)
+#define ASA_CAP_PREFERENCES          (1ULL << 13)
+#define ASA_CAP_ENGINE_GENERIC_GL    (1ULL << 14)
+#define ASA_CAP_ENGINE_PLUGIN_BRIDGE (1ULL << 15)
 
 typedef struct AsaHostCapabilities {
     uint32_t struct_size;

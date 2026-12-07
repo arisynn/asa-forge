@@ -5,10 +5,17 @@
 package com.asaforge.core.split
 
 import com.asaforge.core.inspector.ApkInspector
+import com.asaforge.core.model.ApkInspectionReport
 import com.asaforge.core.model.SplitSet
 import java.io.File
 
 object SplitApkManager {
+
+    fun resolveFromPath(path: File, tempExtractDir: File): SplitSet = when {
+        path.isDirectory -> resolveFromDirectory(path)
+        BundleArchiveExtractor.isSingleApk(path) -> resolveFromFiles(listOf(path))
+        else -> BundleArchiveExtractor.extractToSplitSet(path, tempExtractDir)
+    }
 
     fun resolveFromFiles(apkFiles: List<File>): SplitSet {
         require(apkFiles.isNotEmpty()) { "No APK files supplied." }
@@ -108,6 +115,46 @@ object CleanBaselineVault {
             capturedFresh = true,
             baselineSha256ByName = captured.allApks.associate { it.name to ApkInspector.sha256Hex(it) }
         )
+    }
+
+    data class OfflineBundleImportResult(
+        val packageName: String,
+        val splitSet: SplitSet,
+        val inspectionReport: ApkInspectionReport
+    )
+
+    /**
+     * Imports an unpatched offline .apk, .apks, or .xapk directly into the locked Clean Baseline Vault
+     * without requiring the target application to be pre-installed on the device.
+     */
+    fun importOfflineBundle(
+        bundleFile: File,
+        vaultRoot: File,
+        expectedPackageName: String? = null
+    ): OfflineBundleImportResult {
+        val tempDir = File(vaultRoot, ".tmp_import_${System.currentTimeMillis()}")
+        try {
+            val extracted = BundleArchiveExtractor.extractToSplitSet(bundleFile, tempDir)
+            val report = ApkInspector.inspectSplitSet(extracted)
+            val pkg = report.manifest.packageName
+            if (expectedPackageName != null && pkg != expectedPackageName) {
+                throw IllegalArgumentException(
+                    "Imported bundle belongs to '$pkg', expected '$expectedPackageName'."
+                )
+            }
+            require(!report.hasAsaRuntimeConfig) {
+                "Imported bundle for '$pkg' is already patched by Asa Forge; Clean Baseline requires an unpatched original APK/bundle."
+            }
+            val pkgDir = File(vaultRoot, pkg)
+            val staged = SplitApkManager.stageSplitSet(extracted, pkgDir)
+            return OfflineBundleImportResult(
+                packageName = pkg,
+                splitSet = staged,
+                inspectionReport = ApkInspector.inspectSplitSet(staged)
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     fun clearBaseline(packageName: String, vaultRoot: File) {

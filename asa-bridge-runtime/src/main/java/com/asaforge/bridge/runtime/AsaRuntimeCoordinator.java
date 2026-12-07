@@ -7,6 +7,8 @@ package com.asaforge.bridge.runtime;
 import android.app.Activity;
 import android.app.Application;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import com.asaforge.bridge.runtime.overlay.AsaDeclarativeOverlayHost;
@@ -15,11 +17,13 @@ import com.asaforge.bridge.sdk.AsaCommandCallback;
 import com.asaforge.bridge.sdk.AsaHostCapability;
 import com.asaforge.bridge.sdk.AsaHostInfo;
 import com.asaforge.bridge.sdk.AsaModuleEntry;
+import com.asaforge.bridge.sdk.AsaModulePreferences;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -30,20 +34,22 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Coordinates multi-module AsaBridge initialization strictly AFTER Application.attachBaseContext().
  * - Supplies each module its own per-module negotiatedApiVersion via getAsaApiVersion() (Revision #4).
- * - Strictly separates runtime initialization (onModuleInit) from host-ready lifecycle (onHostReady / onHostDetached) (Revision #6).
- * - Registers per-module capability bitmasks with libasa_bridge_native.so when present.
- * - Managed JVM exceptions are isolated per module; native POSIX signals (SIGSEGV/SIGABRT) cannot be caught by Java try/catch.
+ * - Supplies atomic per-module AsaModulePreferences (SDK v3) for persistent settings & Declarative Overlay v2.
+ * - Enforces Crash-Loop Safe-Mode Guard (quarantines module after 2 consecutive unclean startup crashes).
+ * - Writes structured runtime-diagnostics.json into target filesDir/asaforge/runtime-diagnostics.json.
+ * - Strictly separates runtime initialization (onModuleInit) from host-ready lifecycle (onHostReady / onHostDetached).
  */
 public final class AsaRuntimeCoordinator {
     private static final String TAG = "AsaBridge_Runtime";
     private static final String RUNTIME_CONFIG_PATH = "asaforge/runtime-config.json";
+    private static final long HEALTHY_BOOT_DELAY_MS = 3000L;
 
     public static final class ModuleTelemetry {
         public final String moduleId;
         public final String name;
         public final String version;
         public final int negotiatedApiVersion;
-        public final String state; // ACTIVE or FAILED
+        public final String state; // ACTIVE, FAILED, or QUARANTINED_SAFE_MODE
         public final boolean contextReadyAtInit;
         public final String summary;
         public final String error;
@@ -80,12 +86,16 @@ public final class AsaRuntimeCoordinator {
     }
 
     private static volatile boolean initialized = false;
+    private static volatile Application hostApp = null;
+    private static volatile SafeModeGuard safeModeGuard = null;
     private static volatile String delegateFactoryName = "";
     private static volatile String rawConfigJson = "";
     private static volatile AsaHostInfo currentHostInfo = null;
     private static final List<ModuleTelemetry> telemetryList = new ArrayList<>();
     private static final List<ActiveBinding> activeBindings = new ArrayList<>();
     private static final ConcurrentHashMap<Long, AsaCommandCallback> pendingCallbacks = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, AsaModulePreferences> prefsByModule = new ConcurrentHashMap<>();
+    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private AsaRuntimeCoordinator() {}
 
@@ -95,6 +105,40 @@ public final class AsaRuntimeCoordinator {
     public static String getRawConfigJson() { return rawConfigJson; }
     public static String getNativeQueueStatsJson() {
         return AsaNativeBridge.isAvailable() ? AsaNativeBridge.nativeGetStatsJson() : "{}";
+    }
+
+    public static boolean isSafeModeActive() {
+        SafeModeGuard g = safeModeGuard;
+        return g != null && !g.listQuarantinedModules().isEmpty();
+    }
+
+    public static void resetSafeMode() {
+        SafeModeGuard g = safeModeGuard;
+        if (g != null) {
+            g.resetAll();
+            persistDiagnosticsSnapshot();
+        }
+    }
+
+    public static String buildRuntimeDiagnosticsJson() {
+        Application app = hostApp;
+        SafeModeGuard g = safeModeGuard;
+        return RuntimeDiagnosticsStore.buildJson(
+            app != null ? app.getPackageName() : "",
+            getDelegateResolutionSource(),
+            delegateFactoryName,
+            AsaNativeBridge.isAvailable(),
+            getNativeQueueStatsJson(),
+            g != null ? g.listQuarantinedModules() : Collections.<String>emptyList(),
+            getTelemetrySnapshot()
+        );
+    }
+
+    private static void persistDiagnosticsSnapshot() {
+        Application app = hostApp;
+        if (app == null) return;
+        File out = new File(app.getFilesDir(), "asaforge/runtime-diagnostics.json");
+        RuntimeDiagnosticsStore.writeSnapshot(out, buildRuntimeDiagnosticsJson());
     }
 
     public static synchronized List<ModuleTelemetry> getTelemetrySnapshot() {
@@ -126,8 +170,15 @@ public final class AsaRuntimeCoordinator {
         if (initialized || app == null) return;
         if (app.getBaseContext() == null) return;
         initialized = true;
+        hostApp = app;
 
         try {
+            File asaRoot = new File(app.getFilesDir(), "asaforge");
+            safeModeGuard = new SafeModeGuard(new File(asaRoot, "safemode"));
+            AsaDeclarativeOverlayHost.setHostPreferences(
+                new FileBackedModulePreferences(new File(asaRoot, "prefs/_asa_overlay_host.json"))
+            );
+
             rawConfigJson = readAssetText(app, RUNTIME_CONFIG_PATH);
             if (rawConfigJson == null) {
                 Log.w(TAG, "No assets/" + RUNTIME_CONFIG_PATH + " found; skipping module init.");
@@ -136,7 +187,6 @@ public final class AsaRuntimeCoordinator {
             JSONObject root = new JSONObject(rawConfigJson);
             delegateFactoryName = root.optString("delegateFactory", "");
 
-            // Load native bridge runtime only if target was packaged with bridgeNativeLibs
             JSONArray bridgeLibs = root.optJSONArray("bridgeNativeLibs");
             if (bridgeLibs != null && bridgeLibs.length() > 0) {
                 AsaNativeBridge.ensureLoaded();
@@ -154,6 +204,17 @@ public final class AsaRuntimeCoordinator {
                 String entryClass = m.optString("entryClass", "");
                 boolean contextReady = (app.getBaseContext() != null && app.getAssets() != null);
 
+                // Crash-Loop Safe-Mode Guard: quarantine after 2 consecutive unclean startup crashes
+                if (safeModeGuard != null && !safeModeGuard.beginBoot(moduleId)) {
+                    telemetryList.add(new ModuleTelemetry(
+                        moduleId, name, version, negotiatedApi, "QUARANTINED_SAFE_MODE", contextReady,
+                        "Auto-quarantined after consecutive startup crashes (reset in AF Diagnostics tab)",
+                        "SAFE_MODE_QUARANTINE"
+                    ));
+                    Log.w(TAG, "Module QUARANTINED_SAFE_MODE: " + moduleId);
+                    continue;
+                }
+
                 long grantedCaps = AsaHostCapability.LOGGING | AsaHostCapability.CONFIG | AsaHostCapability.OVERLAY_UI;
                 JSONArray reqCaps = m.optJSONArray("requestedCapabilities");
                 if (reqCaps != null) {
@@ -165,7 +226,11 @@ public final class AsaRuntimeCoordinator {
                     AsaNativeBridge.nativeRegisterModuleCaps(moduleId, grantedCaps);
                 }
 
-                AsaBridgeContext ctx = createContext(app, moduleId, version, negotiatedApi);
+                String safeFileName = moduleId.replaceAll("[^a-zA-Z0-9._-]", "_") + ".json";
+                AsaModulePreferences modulePrefs = new FileBackedModulePreferences(new File(asaRoot, "prefs/" + safeFileName));
+                prefsByModule.put(moduleId, modulePrefs);
+
+                AsaBridgeContext ctx = createContext(app, moduleId, version, negotiatedApi, modulePrefs);
                 try {
                     Class<?> cls = Class.forName(entryClass, true, classLoader);
                     Object obj = cls.getDeclaredConstructor().newInstance();
@@ -182,7 +247,6 @@ public final class AsaRuntimeCoordinator {
                     ));
                     Log.i(TAG, "Module ACTIVE: " + moduleId + " v" + version + " (api=v" + negotiatedApi + ") -> " + summary);
 
-                    // If native host already attached before this module finished init, deliver onHostReady now
                     if (currentHostInfo != null) {
                         try {
                             entry.onHostReady(currentHostInfo, ctx);
@@ -198,12 +262,12 @@ public final class AsaRuntimeCoordinator {
                     Log.e(TAG, "Module FAILED (managed JVM exception): " + moduleId + " -> " + err, t);
                 }
             }
+            persistDiagnosticsSnapshot();
         } catch (Throwable fatalCfg) {
             Log.e(TAG, "Failed to parse AsaBridge runtime-config.json", fatalCfg);
         }
     }
 
-    /** Called via JNI from libasa_bridge_native.so when native Lua/GL host attaches. */
     public static void onNativeHostReady(int apiVersion, int luaVersion, long capabilityFlags) {
         AsaHostInfo info = new AsaHostInfo(apiVersion, luaVersion, capabilityFlags, "NativeLuaHost");
         currentHostInfo = info;
@@ -218,9 +282,9 @@ public final class AsaRuntimeCoordinator {
                 Log.e(TAG, "onHostReady failed in " + b.context.getModuleId(), t);
             }
         }
+        persistDiagnosticsSnapshot();
     }
 
-    /** Called via JNI from libasa_bridge_native.so when host detaches or resets. */
     public static void onNativeHostDetached() {
         currentHostInfo = null;
         List<ActiveBinding> copy;
@@ -234,9 +298,9 @@ public final class AsaRuntimeCoordinator {
                 Log.e(TAG, "onHostDetached failed in " + b.context.getModuleId(), t);
             }
         }
+        persistDiagnosticsSnapshot();
     }
 
-    /** Called via JNI from libasa_bridge_native.so when a queued command finishes, times out, or is denied. */
     public static void onNativeCommandResult(long requestId, int statusCode, String resultJson) {
         AsaCommandCallback cb = pendingCallbacks.remove(requestId);
         if (cb != null) {
@@ -260,12 +324,37 @@ public final class AsaRuntimeCoordinator {
                 Log.e(TAG, "onActivityCreated failed in " + b.context.getModuleId(), t);
             }
         }
-        if (AsaDeclarativeOverlayHost.hasRegisteredPanels()) {
+        if (AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
             AsaDeclarativeOverlayHost.attachToActivity(activity);
         }
     }
 
+    public static void dispatchActivityResumed(Activity activity) {
+        List<ActiveBinding> copy;
+        synchronized (AsaRuntimeCoordinator.class) {
+            copy = new ArrayList<>(activeBindings);
+        }
+        for (ActiveBinding b : copy) {
+            try {
+                b.entry.onActivityResumed(activity, b.context);
+            } catch (Throwable t) {
+                Log.e(TAG, "onActivityResumed failed in " + b.context.getModuleId(), t);
+            }
+        }
+        if (AsaDeclarativeOverlayHost.hasRegisteredPanels() || isSafeModeActive()) {
+            AsaDeclarativeOverlayHost.ensureAttached(activity);
+        }
+        // Mark active modules healthy after steady-state window (clears Safe-Mode boot counter)
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                markAllActiveModulesHealthy();
+            }
+        }, HEALTHY_BOOT_DELAY_MS);
+    }
+
     public static void dispatchActivityDestroyed(Activity activity) {
+        markAllActiveModulesHealthy();
         AsaDeclarativeOverlayHost.detachFromActivity(activity);
         List<ActiveBinding> copy;
         synchronized (AsaRuntimeCoordinator.class) {
@@ -280,11 +369,24 @@ public final class AsaRuntimeCoordinator {
         }
     }
 
+    private static void markAllActiveModulesHealthy() {
+        SafeModeGuard g = safeModeGuard;
+        if (g == null) return;
+        List<ActiveBinding> copy;
+        synchronized (AsaRuntimeCoordinator.class) {
+            copy = new ArrayList<>(activeBindings);
+        }
+        for (ActiveBinding b : copy) {
+            g.markHealthy(b.context.getModuleId());
+        }
+    }
+
     private static AsaBridgeContext createContext(
         final Application app,
         final String moduleId,
         final String moduleVersion,
-        final int negotiatedApiVersion
+        final int negotiatedApiVersion,
+        final AsaModulePreferences prefs
     ) {
         return new AsaBridgeContext() {
             @Override public int getAsaApiVersion() { return negotiatedApiVersion; }
@@ -364,6 +466,21 @@ public final class AsaRuntimeCoordinator {
                 if (!AsaNativeBridge.isAvailable() || scriptName == null || luaSourceUtf8 == null) return false;
                 return AsaNativeBridge.nativeLoadLuaScript(moduleId, scriptName, luaSourceUtf8) == 0;
             }
+
+            @Override
+            public AsaModulePreferences getPreferences() {
+                return prefs;
+            }
+
+            @Override
+            public String getRuntimeDiagnosticsJson() {
+                return buildRuntimeDiagnosticsJson();
+            }
+
+            @Override
+            public boolean isSafeModeActive() {
+                return AsaRuntimeCoordinator.isSafeModeActive();
+            }
         };
     }
 
@@ -394,9 +511,7 @@ public final class AsaRuntimeCoordinator {
             @Override public void onActivityStarted(Activity activity) {}
             @Override
             public void onActivityResumed(Activity activity) {
-                if (AsaDeclarativeOverlayHost.hasRegisteredPanels()) {
-                    AsaDeclarativeOverlayHost.ensureAttached(activity);
-                }
+                dispatchActivityResumed(activity);
             }
             @Override public void onActivityPaused(Activity activity) {}
             @Override public void onActivityStopped(Activity activity) {}

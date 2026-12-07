@@ -28,7 +28,7 @@ class AfmodFormatException(message: String) : IllegalArgumentException(message)
  */
 object AfmodApiNegotiator {
     const val MIN_SUPPORTED_ASA_API = 1
-    const val MAX_SUPPORTED_ASA_API = 2
+    const val MAX_SUPPORTED_ASA_API = 3
 
     fun negotiate(
         minModuleApi: Int,

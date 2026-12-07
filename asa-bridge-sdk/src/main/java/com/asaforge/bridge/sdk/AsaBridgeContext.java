@@ -42,4 +42,11 @@ public interface AsaBridgeContext {
     default boolean registerNativeModule(String libBaseName) { return false; }
 
     default boolean registerLuaModuleScript(String scriptName, String luaSourceUtf8) { return false; }
+
+    // === API v3 (default methods for v1 & v2 compatibility) ===
+    default AsaModulePreferences getPreferences() { return null; }
+
+    default String getRuntimeDiagnosticsJson() { return "{}"; }
+
+    default boolean isSafeModeActive() { return false; }
 }

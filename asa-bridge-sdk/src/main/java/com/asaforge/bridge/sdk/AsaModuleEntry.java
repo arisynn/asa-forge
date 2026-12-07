@@ -17,6 +17,8 @@ public interface AsaModuleEntry {
 
     default void onActivityCreated(Activity activity, AsaBridgeContext context) {}
 
+    default void onActivityResumed(Activity activity, AsaBridgeContext context) {}
+
     default void onActivityDestroyed(Activity activity) {}
 
     /** Invoked strictly after the authorized native/Lua host attaches and advertises capabilities. */

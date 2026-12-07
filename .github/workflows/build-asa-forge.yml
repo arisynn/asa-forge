@@ -91,16 +91,16 @@ jobs:
             echo "Using EPHEMERAL TEST signing keys (standard dev/PR CI mode)."
           fi
 
-      - name: Run 4-pillar & Bridge Runtime JVM Unit + Phase 0–3 Regression Tests
-        run: gradle :asa-guard:test :asa-module:test :asa-core:test :asa-bridge-runtime:testDebugUnitTest --info
+      - name: Run All 5 Modules JVM Unit, Security & Robolectric UI Tests
+        run: gradle :asa-guard:test :asa-module:test :asa-core:test :asa-bridge-runtime:testDebugUnitTest :asa-launcher:testDebugUnitTest --info
 
-      - name: Run Native C++17 FrameCommandQueue & Single-Owner Lua 5.4.7 Test + 10k Command Benchmark
+      - name: Run Native C++17 ASan+UBSan 50k Concurrent Stress, Lua 5.4.7 & Non-Lua Plugin Host Benchmark
         run: |
           mkdir -p build/ci_reports
-          gcc -O2 -DLUA_USE_POSIX -Ithird_party/lua-5.4.7 -c third_party/lua-5.4.7/*.c
+          gcc -O2 -g -fsanitize=address,undefined -DLUA_USE_POSIX -Ithird_party/lua-5.4.7 -c third_party/lua-5.4.7/*.c
           ar rcs build/ci_reports/liblua54_host.a *.o
           rm -f *.o
-          g++ -O2 -std=c++17 -pthread \
+          g++ -O2 -g -std=c++17 -pthread -fsanitize=address,undefined \
             -Iasa-bridge-native/include \
             -Iasa-bridge-native/src/main/cpp \
             -Ithird_party/lua-5.4.7 \
@@ -108,9 +108,10 @@ jobs:
             asa-bridge-native/src/test/cpp/test_bridge_and_lua.cpp \
             build/ci_reports/liblua54_host.a \
             -ldl -lm -o build/ci_reports/test_bridge_and_lua
-          ./build/ci_reports/test_bridge_and_lua | tee build/ci_reports/native_benchmark.txt
+          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ./build/ci_reports/test_bridge_and_lua | tee build/ci_reports/native_benchmark.txt
 
-      - name: Stage 1 — Build Asa Forge v1.1.0 Launcher APK & All 3 Sandbox Targets (BEFORE external .afmod!)
+      - name: Stage 1 — Build Asa Forge v2.0.0 Launcher APK & All 3 Sandbox Targets (BEFORE external .afmod/.aftarget!)
         run: |
           gradle \
             :asa-bridge-native:assembleRelease \
@@ -259,10 +260,13 @@ jobs:
             gradle :asa-core:runCli --args="verify-afmod ${CLI_TRUST_FLAG} ${af}"
           done
 
-          # Revision #4: Verify REAL frozen v1.0.0 .afmod artifacts from GitHub Release v1.0.0
-          echo "=== Real Frozen v1.0.0 .afmod Backward-Compatibility Test ==="
+          # Revision #4 & v2.0.0 Multi-Version Compat: Verify REAL frozen v1.0.0, v1.1.0 & v1.2.0 .afmod artifacts!
+          echo "=== Real Frozen v1.0.0 / v1.1.0 / v1.2.0 .afmod Backward-Compatibility Test ==="
+          mkdir -p "${ROOT}/build/ci_afmod/v110_frozen" "${ROOT}/build/ci_afmod/v120_frozen"
           gh release download v1.0.0 -R "${GITHUB_REPOSITORY}" -p "*.afmod" -D "${ROOT}/build/ci_afmod/v100_frozen"
-          for old_af in "${ROOT}/build/ci_afmod/v100_frozen/"*.afmod; do
+          gh release download v1.1.0 -R "${GITHUB_REPOSITORY}" -p "*.afmod" -D "${ROOT}/build/ci_afmod/v110_frozen"
+          gh release download v1.2.0 -R "${GITHUB_REPOSITORY}" -p "*.afmod" -D "${ROOT}/build/ci_afmod/v120_frozen"
+          for old_af in "${ROOT}/build/ci_afmod/v100_frozen/"*.afmod "${ROOT}/build/ci_afmod/v110_frozen/"*.afmod "${ROOT}/build/ci_afmod/v120_frozen/"*.afmod; do
             gradle :asa-core:runCli --args="verify-afmod ${old_af}"
           done
           gradle :asa-core:runCli --args="patch-afmod \
@@ -276,18 +280,25 @@ jobs:
           "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_v100_compat/signed/base.apk"
           "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_v100_compat/signed/base.apk"
 
+          # Batch B6: Build & Verify Ed25519-Signed .aftarget Target Registry Pack + scaffold-module CLI E2E
+          gradle :asa-core:runCli --args="validate-target-descriptor ${ROOT}/external-demo/offline-notes.target.json"
+          gradle :asa-core:runCli --args="sign-target-pack ${ROOT}/external-demo/offline-notes.target.json ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/offline-notes.aftarget"
+          gradle :asa-core:runCli --args="verify-target-pack ${CLI_TRUST_FLAG} ${ROOT}/build/ci_afmod/dist/offline-notes.aftarget"
+          gradle :asa-core:runCli --args="scaffold-module org.example.starter org.karisyono.offlinenotes ${ROOT}/build/ci_afmod/scaffold_test"
+          test -f "${ROOT}/build/ci_afmod/scaffold_test/src/main/java/org/example/starter/StarterModuleEntry.java"
+
           # Zero-Rebuild Proof
           SHA_BEFORE=$(cat "${RUNNER_TEMP}/launcher_sha256_before.txt")
           SHA_AFTER=$(sha256sum "asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | awk '{print $1}')
           echo "ZERO_REBUILD_CHECK before=${SHA_BEFORE} after=${SHA_AFTER}"
           if [ "$SHA_BEFORE" != "$SHA_AFTER" ]; then
-            echo "ERROR: Launcher APK SHA-256 changed after building external .afmod!"
+            echo "ERROR: Launcher APK SHA-256 changed after building external .afmod/.aftarget!"
             exit 1
           fi
 
-          # E2E 1: Multi-Split (com.asaforge.sandbox.split)
+          # E2E 1 (Batch B1): Direct .apks Bundle Patching (com.asaforge.sandbox.split) without manual unzip!
           gradle :asa-core:runCli --args="patch-afmod ${CLI_TRUST_FLAG} \
-            ${ROOT}/build/ci_split/extracted \
+            ${ROOT}/build/ci_split/sandbox-split-unpatched.apks \
             ${ROOT}/build/ci_afmod/raw/bridge.dex \
             ${ROOT}/build/ci_afmod/out_split \
             ${ROOT}/build/ci_afmod/ci_local.p12 \
@@ -309,16 +320,16 @@ jobs:
           "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_lua/signed/base.apk"
           "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_lua/signed/base.apk"
 
-          # E2E 3 (AC-16): External Authorized App Outside Built-In Sandboxes (org.karisyono.offlinenotes)
-          echo "=== AC-16 External Authorized App E2E (Zero Hardcode / Zero Rebuild) ==="
+          # E2E 3 (AC-16 + Batch B6): External Authorized App patched using Ed25519-Signed offline-notes.aftarget!
+          echo "=== AC-16 External Authorized App E2E via Signed .aftarget (Zero Hardcode / Zero Rebuild) ==="
           EXT_APK="${ROOT}/external-demo/offline-notes/build/outputs/apk/debug/offline-notes-debug.apk"
-          EXT_DESC="${ROOT}/external-demo/offline-notes.target.json"
+          EXT_PACK="${ROOT}/build/ci_afmod/dist/offline-notes.aftarget"
           gradle :asa-core:runCli --args="inspect-target ${EXT_APK}" | tee "${ROOT}/build/ci_reports/ac16_unregistered.txt"
           grep -q "TargetStatus: UNSUPPORTED | CanPatch: false" "${ROOT}/build/ci_reports/ac16_unregistered.txt"
-          gradle :asa-core:runCli --args="inspect-target --target-descriptor ${EXT_DESC} ${EXT_APK}" | tee "${ROOT}/build/ci_reports/ac16_registered.txt"
+          gradle :asa-core:runCli --args="inspect-target ${CLI_TRUST_FLAG} --target-descriptor ${EXT_PACK} ${EXT_APK}" | tee "${ROOT}/build/ci_reports/ac16_registered.txt"
           grep -q "TargetStatus: SUPPORTED | CanPatch: true" "${ROOT}/build/ci_reports/ac16_registered.txt"
           gradle :asa-core:runCli --args="patch-afmod ${CLI_TRUST_FLAG} \
-            --target-descriptor ${EXT_DESC} \
+            --target-descriptor ${EXT_PACK} \
             ${EXT_APK} \
             ${ROOT}/build/ci_afmod/raw/bridge.dex \
             ${ROOT}/build/ci_afmod/out_external \
@@ -343,30 +354,32 @@ jobs:
           fi
 
           # Generate CI Regression & Benchmark Summary Report
-          cat > "${ROOT}/build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md" << EOF
-          # Asa Forge v1.2.0 — CI Regression, Dynamic Target Registry (AC-16) & Native Benchmark Report
+          cat > "${ROOT}/build/ci_reports/V2_CI_REPORT.md" << EOF
+          # Asa Forge v2.0.0-rc1 — Automated CI Verification & Native Benchmark Report
 
           - **Signing Mode**: ${SIGNING_MODE}
           - **Launcher APK SHA-256 (Zero-Rebuild Verified)**: \`${SHA_AFTER}\`
-          - **Real Frozen v1.0.0 .afmod Compat**: PASS (verified + packaged + apksigner + 16KB zipalign)
-          - **True Multi-Split (bundletool 3-APK) E2E**: PASS
-          - **Native Lua 5.4 Sandbox (2 API v2 .afmod + C ABI + Declarative Overlay) E2E**: PASS
-          - **AC-16 External Authorized App (org.karisyono.offlinenotes, zero hardcode, zero launcher rebuild)**: PASS (UNSUPPORTED -> SUPPORTED -> patched + apksigner + 16KB zipalign)
-          - **Security Audit**: 0 INTERNET, 0 QUERY_ALL_PACKAGES, 0 launcher module code execution, 5-state Target Registry + INDICATION/VERIFIED_BARRIER separation active
+          - **Real Frozen v1.0.0 / v1.1.0 / v1.2.0 .afmod Compat**: PASS (verified + packaged + apksigner + 16KB zipalign)
+          - **Batch B1 Direct .apks Multi-Split Patching E2E**: PASS
+          - **Batch B2-B4 SDK v3, Persistent Prefs, Safe-Mode Guard & Overlay v2 (Robolectric + Unit)**: PASS
+          - **Batch B5 Native C++17 ASan+UBSan 50k Concurrent Stress & Non-Lua Plugin Host**: PASS
+          - **Batch B6 Ed25519 Signed .aftarget Pack & CLI v2 scaffold-module E2E**: PASS
+          - **AC-16 External Authorized App (org.karisyono.offlinenotes via signed .aftarget, 0 hardcode, 0 rebuild)**: PASS
+          - **Security Audit**: 0 INTERNET, 0 QUERY_ALL_PACKAGES, 0 launcher module code execution
 
-          ## Host C++17 FrameCommandQueue & Single-Owner Lua 5.4.7 Benchmark
+          ## Host C++17 ASan+UBSan 50,000-Command Concurrent Benchmark (4 Producer Threads)
           \`\`\`text
           $(cat "${ROOT}/build/ci_reports/native_benchmark.txt")
           \`\`\`
 
-          > **Hardware Verification Note (Revision #8)**: CI metrics reflect desktop/Linux runner tests only. Real Android 16 ARM64 hardware verification is required before tagging a new release.
+          > **Hardware Verification Note (Revision #8)**: Automated CI metrics (JVM, Robolectric, ASan/UBSan, Emulator) do not substitute for the final physical Android 16 ARM64 acceptance test.
           EOF
-          cat "${ROOT}/build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md"
+          cat "${ROOT}/build/ci_reports/V2_CI_REPORT.md"
 
-      - name: Upload Asa Forge v1.2.0 Artifacts, Modules & Benchmark Report
+      - name: Upload Asa Forge v2.0.0-rc1 Artifacts, Packs & Reports
         uses: actions/upload-artifact@v4
         with:
-          name: asa-forge-v1.2.0-artifacts
+          name: asa-forge-v2.0.0-artifacts
           path: |
             asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
             targets/sandbox-basic/build/outputs/apk/debug/sandbox-basic-debug.apk
@@ -377,8 +390,77 @@ jobs:
             build/ci_afmod/out_lua/signed/base.apk
             build/ci_afmod/out_external/signed/base.apk
             build/ci_afmod/dist/*.afmod
-            build/ci_reports/REGRESSION_AND_BENCHMARK_REPORT.md
+            build/ci_afmod/dist/*.aftarget
+            build/ci_reports/V2_CI_REPORT.md
             asa-guard/build/test-results/test/*.xml
             asa-module/build/test-results/test/*.xml
             asa-core/build/test-results/test/*.xml
             asa-bridge-runtime/build/test-results/testDebugUnitTest/*.xml
+            asa-launcher/build/test-results/testDebugUnitTest/*.xml
+
+  emulator-ui-verify:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check KVM hardware acceleration availability
+        id: kvm
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo "KVM available on runner"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "KVM not available on runner — skipping emulator job honestly"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download Asa Forge v2.0.0-rc1 Artifacts
+        if: steps.kvm.outputs.available == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: asa-forge-v2.0.0-artifacts
+          path: emu_artifacts
+
+      - name: Run Automated Android Emulator Smoke & UI Verification (API 34 x86_64)
+        if: steps.kvm.outputs.available == 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -e
+            adb install -r emu_artifacts/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk
+            adb install -r emu_artifacts/build/ci_afmod/out_external/signed/base.apk
+            adb logcat -c
+            adb shell am start -W -n com.asaforge.launcher/.MainActivity
+            sleep 4
+            adb shell uiautomator dump /sdcard/launcher_ui.xml
+            adb pull /sdcard/launcher_ui.xml launcher_ui.xml
+            grep -q "PILIH APLIKASI TARGET" launcher_ui.xml
+            grep -q "TARGET REGISTRY" launcher_ui.xml
+            adb shell am start -W -n org.karisyono.offlinenotes/.NotesActivity
+            sleep 4
+            adb shell uiautomator dump /sdcard/notes_ui.xml
+            adb pull /sdcard/notes_ui.xml notes_ui.xml
+            grep -q "Accessible Mode" notes_ui.xml
+            grep -q "AF" notes_ui.xml
+            if adb logcat -d -s AndroidRuntime:E | grep -q "FATAL EXCEPTION"; then
+              echo "ERROR: Fatal crash detected in emulator logcat!"
+              adb logcat -d -s AndroidRuntime:E
+              exit 1
+            fi
+            echo "EMULATOR_UI_VERIFY_OK api=34 launcher=PASS external_ac16_accessible_mode=PASS overlay_pill=PASS crashes=0" | tee emulator_verify_report.txt
+
+      - name: Upload Emulator Verification Report
+        if: steps.kvm.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: asa-forge-v2.0.0-emulator-report
+          path: |
+            emulator_verify_report.txt
+            launcher_ui.xml
+            notes_ui.xml

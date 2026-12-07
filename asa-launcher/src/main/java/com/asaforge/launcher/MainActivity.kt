@@ -18,6 +18,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -33,6 +34,7 @@ import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.core.split.CleanBaselineVault
 import com.asaforge.core.split.SplitApkManager
+import com.asaforge.guard.policy.SignedTargetPack
 import com.asaforge.guard.policy.TargetAuthorizationPolicy
 import com.asaforge.guard.policy.TargetEligibilityEvaluator
 import com.asaforge.guard.policy.TargetEvaluationReport
@@ -46,6 +48,7 @@ import com.asaforge.launcher.ui.AsaLoadingOverlay
 import com.asaforge.launcher.ui.AsaSplashOverlay
 import com.asaforge.module.format.AfmodParser
 import com.asaforge.module.model.ModuleLifecycleState
+import com.asaforge.module.registry.ModuleProfileStore
 import com.asaforge.module.registry.ModuleRegistryStore
 import com.asaforge.module.registry.RegisteredModuleRecord
 import com.asaforge.module.vault.ApkRollbackManager
@@ -58,12 +61,13 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "1.2.0"
+        private const val APP_VERSION = "2.0.0"
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
         private const val REQ_IMPORT_TARGET_DESC = 4004
         private const val REQ_INSPECT_EXTERNAL_APK = 4005
+        private const val REQ_IMPORT_OFFLINE_BASELINE = 4006
 
         private fun iconResForProfile(profile: TargetProfile): Int = when {
             profile.supportsLuaHost -> R.drawable.ic_spark_forge
@@ -105,6 +109,7 @@ class MainActivity : Activity() {
     private lateinit var trustStore: PublisherTrustStore
     private lateinit var targetRegistryStore: TargetRegistryStore
     private lateinit var registryStore: ModuleRegistryStore
+    private lateinit var profileStore: ModuleProfileStore
     private lateinit var historyStore: InstallHistoryStore
     private lateinit var rollbackManager: ApkRollbackManager
     private lateinit var baselineVaultRoot: File
@@ -119,6 +124,8 @@ class MainActivity : Activity() {
 
     private var activeTab: NavTab = NavTab.APPS
     private var selectedTargetPkg: String = TargetAuthorizationPolicy.SANDBOX_BASIC_PACKAGE
+    private var moduleSearchQuery: String = ""
+    private var moduleFilterKey: String = "ALL"
     private var deployedVersionsByPkg: MutableMap<String, Map<String, Int>> = mutableMapOf()
     private var lastInspectionByPkg: MutableMap<String, ApkInspectionReport?> = mutableMapOf()
     private var lastEvaluatedTargetReport: TargetEvaluationReport? = null
@@ -138,6 +145,7 @@ class MainActivity : Activity() {
         trustStore = PublisherTrustStore(File(filesDir, "trust/user_pinned_publishers.txt"))
         targetRegistryStore = TargetRegistryStore(File(filesDir, "targets"), includeBuiltins = true)
         registryStore = ModuleRegistryStore(File(filesDir, "registry"), trustStore)
+        profileStore = ModuleProfileStore(File(filesDir, "profiles/module_profiles.json"))
         historyStore = InstallHistoryStore(File(filesDir, "history/install_history.json"))
         rollbackManager = ApkRollbackManager(File(filesDir, "rollback"))
 
@@ -629,6 +637,33 @@ class MainActivity : Activity() {
                 addView(listBox)
             }
 
+            // Per-Target Saved Preset Profiles Row (v2.0.0)
+            val savedProfiles = profileStore.listForTarget(selectedTargetPkg)
+            if (allTargetRecs.isNotEmpty()) {
+                val presetScroll = HorizontalScrollView(this@MainActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    layoutParams = marginBottom(10)
+                }
+                val presetRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                presetRow.addView(iconChip("Simpan Preset", R.drawable.ic_plus_circle, LILAC_SOFT) {
+                    promptSavePresetProfile(selectedTargetPkg, enabledMap)
+                })
+                for (prof in savedProfiles) {
+                    presetRow.addView(iconChip(prof.name, R.drawable.ic_layers, CYAN_INFO) {
+                        applyPresetProfile(prof)
+                    }.apply {
+                        setOnLongClickListener {
+                            profileStore.deleteProfile(prof.profileId)
+                            toast("Preset '${prof.name}' dihapus")
+                            renderActiveTab()
+                            true
+                        }
+                    })
+                }
+                presetScroll.addView(presetRow)
+                addView(presetScroll)
+            }
+
             // Primary CTA Button
             if (enabledRecs.isEmpty()) {
                 addView(primaryActionButton(
@@ -644,6 +679,17 @@ class MainActivity : Activity() {
                     iconRes = R.drawable.ic_spark_forge
                 ) {
                     runPatchForTarget(selectedTargetPkg)
+                })
+            }
+
+            // Offline .apk / .apks / .xapk Clean Baseline Import (works even before target is installed!)
+            if (!hasBaseline) {
+                addView(secondaryActionButton(
+                    label = "Impor Baseline Offline (.apk / .apks / .xapk)",
+                    iconRes = R.drawable.ic_upload,
+                    accentColor = CYAN_INFO
+                ) {
+                    launchOfflineBaselinePicker()
                 })
             }
 
@@ -710,7 +756,7 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = marginBottom(8)
             }
-            actionRow.addView(iconChip("Impor Target (.json)", R.drawable.ic_plus_circle, LILAC_SOFT) {
+            actionRow.addView(iconChip("Impor Target (.aftarget/.json)", R.drawable.ic_plus_circle, LILAC_SOFT) {
                 launchTargetDescriptorPicker()
             })
             actionRow.addView(iconChip("Inspeksi Aplikasi / APK", R.drawable.ic_shield_lock, CYAN_INFO) {
@@ -872,9 +918,76 @@ class MainActivity : Activity() {
             return
         }
 
-        tabContentContainer.addView(sectionHeader("MODUL TERPASANG (${allRecords.size})"))
+        // v2.0.0 Search Bar & Filter Chips on Modules Tab
+        val searchBox = EditText(this).apply {
+            hint = "Cari modul berdasarkan nama, target, atau pembuat..."
+            setHintTextColor(TEXT_MUTED)
+            setTextColor(TEXT_PRIMARY)
+            setText(moduleSearchQuery)
+            textSize = 13f
+            isSingleLine = true
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = roundedBox(SURFACE_CARD, STROKE_SUBTLE, 13)
+            layoutParams = marginBottom(10)
+            setOnEditorActionListener { v, _, _ ->
+                moduleSearchQuery = v.text.toString().trim()
+                renderActiveTab()
+                true
+            }
+        }
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = marginBottom(8)
+            addView(searchBox.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6)
+                }
+            })
+            addView(iconChip(if (moduleSearchQuery.isBlank()) "Cari" else "Reset", R.drawable.ic_refresh, LILAC_SOFT) {
+                moduleSearchQuery = if (moduleSearchQuery.isBlank()) searchBox.text.toString().trim() else ""
+                renderActiveTab()
+            })
+        }
+        tabContentContainer.addView(searchRow)
 
-        for (rec in allRecords) {
+        val filterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = marginBottom(10)
+        }
+        val filterRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val filterOptions = mutableListOf("ALL" to "Semua", "ENABLED" to "Aktif")
+        for (p in authorizedProfiles()) {
+            filterOptions += p.packageName to p.shortName
+        }
+        for ((key, lbl) in filterOptions) {
+            val active = (moduleFilterKey == key)
+            filterRow.addView(iconChip(lbl, R.drawable.ic_nav_modules, if (active) VIOLET_GLOW else TEXT_SECONDARY) {
+                moduleFilterKey = key
+                renderActiveTab()
+            })
+        }
+        filterScroll.addView(filterRow)
+        tabContentContainer.addView(filterScroll)
+
+        val qLower = moduleSearchQuery.lowercase()
+        val filteredRecords = allRecords.filter { rec ->
+            val matchesFilter = when (moduleFilterKey) {
+                "ALL" -> true
+                "ENABLED" -> rec.enabled
+                else -> rec.targetPackage == moduleFilterKey
+            }
+            val matchesSearch = qLower.isEmpty() ||
+                rec.name.lowercase().contains(qLower) ||
+                rec.moduleId.lowercase().contains(qLower) ||
+                rec.author.lowercase().contains(qLower) ||
+                targetShortName(rec.targetPackage).lowercase().contains(qLower)
+            matchesFilter && matchesSearch
+        }
+
+        tabContentContainer.addView(sectionHeader("MODUL TERPASANG (${filteredRecords.size}/${allRecords.size})"))
+
+        for (rec in filteredRecords) {
             val deployedForTarget = deployedVersionsByPkg[rec.targetPackage].orEmpty()
             val isExactVersionDeployed = deployedForTarget[rec.moduleId] == rec.versionCode
             val state = when {
@@ -1472,7 +1585,89 @@ class MainActivity : Activity() {
             REQ_EXPORT_DIAG -> handleSafDiagExport(uri)
             REQ_IMPORT_TARGET_DESC -> handleSafTargetDescriptorImport(uri)
             REQ_INSPECT_EXTERNAL_APK -> handleSafExternalApkInspect(uri)
+            REQ_IMPORT_OFFLINE_BASELINE -> handleSafOfflineBaselineImport(uri)
         }
+    }
+
+    private fun launchOfflineBaselinePicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, REQ_IMPORT_OFFLINE_BASELINE)
+    }
+
+    private fun handleSafOfflineBaselineImport(uri: Uri) {
+        loadingOverlay.show("Mengimpor Baseline", "Memvalidasi paket .apk / .apks / .xapk offline...", 0.45f)
+        executor.execute {
+            val tmpFile = File(cacheDir, "offline_baseline_${System.currentTimeMillis()}.bundle")
+            try {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    tmpFile.outputStream().use { output -> input.copyTo(output) }
+                } ?: error("Gagal membaca file baseline.")
+                val res = CleanBaselineVault.importOfflineBundle(
+                    bundleFile = tmpFile,
+                    vaultRoot = baselineVaultRoot,
+                    expectedPackageName = null
+                )
+                historyStore.append(
+                    action = "IMPORT_BASELINE",
+                    targetPackage = res.packageName,
+                    summary = "Mengimpor baseline bersih (${res.splitSet.allApks.size} APK)"
+                )
+                logLine("OFFLINE_BASELINE_OK pkg=${res.packageName} splits=${res.splitSet.allApks.size}")
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    if (TargetAuthorizationPolicy.isPatchAuthorized(res.packageName, targetRegistryStore)) {
+                        selectedTargetPkg = res.packageName
+                    }
+                    showBanner(
+                        "Baseline bersih ${targetShortName(res.packageName)} (${res.splitSet.allApks.size} APK) tersimpan!",
+                        EMERALD_OK,
+                        R.drawable.ic_check_circle
+                    )
+                    refreshAllInspections()
+                }
+            } catch (e: Exception) {
+                logLine("OFFLINE_BASELINE_ERR: ${e.message}")
+                runOnUiThread {
+                    loadingOverlay.dismiss()
+                    showBanner("Baseline ditolak: ${e.message}", ROSE_DANGER, R.drawable.ic_info)
+                }
+            } finally {
+                tmpFile.delete()
+            }
+        }
+    }
+
+    private fun promptSavePresetProfile(targetPkg: String, enabledMap: Map<String, Int>) {
+        val et = EditText(this).apply {
+            hint = "Contoh: Full Kit / Minimal"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Simpan Preset untuk ${targetShortName(targetPkg)}")
+            .setMessage("Menyimpan ${enabledMap.size} modul aktif sebagai profil preset cepat.")
+            .setView(et)
+            .setPositiveButton("Simpan") { _, _ ->
+                val name = et.text.toString().trim().ifEmpty { "Preset ${enabledMap.size} Modul" }
+                profileStore.saveProfile(name, targetPkg, enabledMap)
+                showBanner("Preset '$name' tersimpan!", EMERALD_OK, R.drawable.ic_check_circle)
+                renderActiveTab()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun applyPresetProfile(prof: com.asaforge.module.registry.ModulePresetProfile) {
+        val allForTarget = registryStore.listRecords().filter { it.targetPackage == prof.targetPackage }
+        for (rec in allForTarget) {
+            val shouldEnable = prof.enabledModules[rec.moduleId] == rec.versionCode
+            registryStore.setModuleEnabled(rec.moduleId, rec.versionCode, shouldEnable)
+        }
+        showBanner("Preset '${prof.name}' diterapkan — ketuk Terapkan Modul untuk membangun ulang.", CYAN_INFO, R.drawable.ic_spark_forge)
+        renderActiveTab()
     }
 
     private fun launchTargetDescriptorPicker() {
@@ -1563,31 +1758,88 @@ class MainActivity : Activity() {
     }
 
     private fun handleSafTargetDescriptorImport(uri: Uri) {
-        loadingOverlay.show("Memverifikasi Target", "Memvalidasi TargetDescriptor (.target.json)...", 0.5f)
+        loadingOverlay.show("Memverifikasi Target", "Memvalidasi .aftarget / .target.json...", 0.5f)
         executor.execute {
             runCatching {
                 val raw = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: error("Gagal membaca file target descriptor.")
-                val desc = targetRegistryStore.importDescriptorJson(raw)
-                historyStore.append(
-                    action = "REGISTER_TARGET",
-                    targetPackage = desc.packageName,
-                    summary = "Mendaftarkan ${desc.displayName} (${desc.authorizationBasis.name})"
-                )
-                logLine("TARGET_REGISTERED: ${desc.packageName} (${desc.displayName}, basis=${desc.authorizationBasis})")
-                runOnUiThread {
-                    loadingOverlay.dismiss()
-                    if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
-                        selectedTargetPkg = desc.packageName
+                if (SignedTargetPack.isZipContainer(raw)) {
+                    val verified = SignedTargetPack.parseAndVerify(
+                        packBytes = raw,
+                        builtinTrustedFingerprints = trustStore.getBuiltinFingerprints(),
+                        userPinnedFingerprints = trustStore.getUserPinnedFingerprints(),
+                        requireValidSignature = true
+                    )
+                    val sig = verified.signatureReport
+                    if (sig.trustLevel == PublisherTrustLevel.TRUSTED_BUILTIN ||
+                        sig.trustLevel == PublisherTrustLevel.TRUSTED_USER_PINNED
+                    ) {
+                        val desc = targetRegistryStore.registerDescriptor(verified.descriptor)
+                        historyStore.append(
+                            action = "REGISTER_TARGET_PACK",
+                            targetPackage = desc.packageName,
+                            summary = "Mendaftarkan .aftarget terverifikasi ${desc.displayName} (${sig.trustLevel})",
+                            outputSha256 = verified.archiveSha256
+                        )
+                        logLine("AFTARGET_REGISTERED: ${desc.packageName} trust=${sig.trustLevel}")
+                        runOnUiThread {
+                            loadingOverlay.dismiss()
+                            if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
+                                selectedTargetPkg = desc.packageName
+                            }
+                            showBanner("Paket .aftarget resmi ${desc.displayName} terdaftar!", EMERALD_OK, R.drawable.ic_check_circle)
+                            refreshAllInspections()
+                        }
+                    } else {
+                        runOnUiThread {
+                            loadingOverlay.dismiss()
+                            AlertDialog.Builder(this)
+                                .setTitle("Setujui Penerbit Paket Target (.aftarget)?")
+                                .setMessage(
+                                    "Target: ${verified.descriptor.displayName} (${verified.descriptor.packageName})\n" +
+                                        "Sidik Kunci Penerbit:\n${sig.publisherKeySha256}\n\n" +
+                                        "Tanda tangan Ed25519 valid. Setujui penerbit & daftarkan target?"
+                                )
+                                .setPositiveButton("Setujui & Daftarkan") { _, _ ->
+                                    executor.execute {
+                                        trustStore.pinPublisherFingerprint(sig.publisherKeySha256)
+                                        val desc = targetRegistryStore.registerDescriptor(verified.descriptor)
+                                        historyStore.append("REGISTER_TARGET_PACK", desc.packageName, "Menyetujui .aftarget ${desc.displayName}", outputSha256 = verified.archiveSha256)
+                                        runOnUiThread {
+                                            if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
+                                                selectedTargetPkg = desc.packageName
+                                            }
+                                            showBanner("Target ${desc.displayName} berhasil didaftarkan!", EMERALD_OK, R.drawable.ic_check_circle)
+                                            refreshAllInspections()
+                                        }
+                                    }
+                                }
+                                .setNegativeButton("Batal", null)
+                                .show()
+                        }
                     }
-                    showBanner("Target ${desc.displayName} terdaftar di Target Registry!", EMERALD_OK, R.drawable.ic_check_circle)
-                    refreshAllInspections()
+                } else {
+                    val desc = targetRegistryStore.importDescriptorJson(raw)
+                    historyStore.append(
+                        action = "REGISTER_TARGET",
+                        targetPackage = desc.packageName,
+                        summary = "Mendaftarkan ${desc.displayName} (${desc.authorizationBasis.name})"
+                    )
+                    logLine("TARGET_REGISTERED: ${desc.packageName} (${desc.displayName}, basis=${desc.authorizationBasis})")
+                    runOnUiThread {
+                        loadingOverlay.dismiss()
+                        if (TargetAuthorizationPolicy.isPatchAuthorized(desc.packageName, targetRegistryStore)) {
+                            selectedTargetPkg = desc.packageName
+                        }
+                        showBanner("Target ${desc.displayName} terdaftar di Target Registry!", EMERALD_OK, R.drawable.ic_check_circle)
+                        refreshAllInspections()
+                    }
                 }
             }.onFailure { err ->
                 logLine("TARGET_IMPORT_REJECTED: ${err.message}")
                 runOnUiThread {
                     loadingOverlay.dismiss()
-                    showBanner("Descriptor ditolak: ${err.message}", ROSE_DANGER, R.drawable.ic_info)
+                    showBanner("Target ditolak: ${err.message}", ROSE_DANGER, R.drawable.ic_info)
                 }
             }
         }
