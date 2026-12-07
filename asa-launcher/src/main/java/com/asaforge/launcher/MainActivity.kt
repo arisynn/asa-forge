@@ -920,7 +920,7 @@ class MainActivity : Activity() {
                         applyPresetProfile(prof)
                     }.apply {
                         setOnLongClickListener {
-                            profileStore.deleteProfile(prof.id)
+                            profileStore.deleteProfile(prof.profileId)
                             toast("Preset '${prof.name}' dihapus")
                             renderActiveTab()
                             true
@@ -996,7 +996,7 @@ class MainActivity : Activity() {
                 if (launchIntent != null) {
                     addView(secondaryActionButton(
                         label = "Launch ${entry.displayName}",
-                        iconRes = R.drawable.ic_play,
+                        iconRes = R.drawable.ic_spark_forge,
                         accentColor = EMERALD_OK
                     ) {
                         startActivity(launchIntent)
