@@ -25,17 +25,15 @@ class AfmodFormatException(message: String) : IllegalArgumentException(message)
 /**
  * Validates APK entry paths declared in .afmod manifest.json "removeEntries".
  *
- * Security & structural safety policy:
- * - Only exact non-code asset/raw file paths under `assets/` or `res/raw/` are allowed.
- * - Native libraries (`lib/`), DEX bytecode (`classes*.dex`), `AndroidManifest.xml`,
- *   `resources.arsc`, `META-INF/`, `assets/asaforge/`, and `assets/dexopt/` can NEVER be removed.
- * - Rejects path traversal, leading/trailing slashes, backslashes, wildcards, duplicates, or >100 entries.
+ * Custom policy for explicitly named APK ZIP entries:
+ * - Allows exact relative file paths in any APK directory or at the archive root.
+ * - No file-type or directory allowlist/denylist is applied.
+ * - Rejects unsafe paths, wildcards, control characters, duplicates, or >100 entries.
+ * - This validates names only; the patcher must handle removal and APK integrity.
+ *   Removing essential files may make the resulting APK unusable.
  */
 object AfmodRemoveEntryPolicy {
     const val MAX_REMOVE_ENTRIES = 100
-
-    private val ALLOWED_PREFIXES = listOf("assets/", "res/raw/")
-    private val PROTECTED_PREFIXES = listOf("assets/asaforge/", "assets/dexopt/")
 
     fun validateAll(entries: List<String>): List<String> {
         if (entries.isEmpty()) return emptyList()
@@ -59,23 +57,12 @@ object AfmodRemoveEntryPolicy {
         if (path.isEmpty()) {
             throw AfmodFormatException("Blank path in removeEntries is not allowed.")
         }
-        if (path.startsWith("/") || path.endsWith("/") || path.contains('\\') || path.contains("..")) {
+        if (path.startsWith("/") || path.endsWith("/") || path.contains('\\') || path.contains("..") ||
+            path.contains(':') || path.split('/').any { it.isEmpty() || it == "." }) {
             throw AfmodFormatException("Invalid or unsafe path in removeEntries: '$rawPath'.")
         }
-        if (path.any { it == '*' || it == '?' || it.code < 0x20 }) {
+        if (path.any { it == '*' || it == '?' || it.isISOControl() }) {
             throw AfmodFormatException("Wildcards or control characters are forbidden in removeEntries: '$rawPath'.")
-        }
-        val lower = path.lowercase()
-        if (ALLOWED_PREFIXES.none { lower.startsWith(it) }) {
-            throw AfmodFormatException(
-                "Forbidden removeEntries path '$path': only exact asset/raw paths under 'assets/' or 'res/raw/' are permitted " +
-                    "(code, native libraries, manifest, and signature entries cannot be removed)."
-            )
-        }
-        if (PROTECTED_PREFIXES.any { lower.startsWith(it) }) {
-            throw AfmodFormatException(
-                "Protected runtime path cannot be removed in removeEntries: '$path'."
-            )
         }
         return path
     }

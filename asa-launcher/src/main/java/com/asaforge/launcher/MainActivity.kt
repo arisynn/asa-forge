@@ -74,8 +74,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.2.1"
-        private const val APP_VERSION_CODE = 219
+        private const val APP_VERSION = "2.2.2"
+        private const val APP_VERSION_CODE = 220
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003

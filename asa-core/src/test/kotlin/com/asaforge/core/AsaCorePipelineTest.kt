@@ -621,8 +621,8 @@ class AsaCorePipelineTest {
         assertEquals(2, pm!!.removedEntries.size)
         assertTrue(ApkInspector.verifyPatchedPayloadHashes(result.signedSplitSet.baseApk).allMatched)
 
-        // Defense-in-depth: PrePackagingValidator MUST block forbidden removeEntries even if constructed directly
-        val badMod = cleanerMod.copy(removeEntries = listOf("lib/arm64-v8a/libsandbox_split.so"))
+        // Defense-in-depth: PrePackagingValidator MUST block unsafe removeEntries even if constructed directly
+        val badMod = cleanerMod.copy(removeEntries = listOf("assets/../lib/arm64-v8a/libsandbox_split.so"))
         try {
             MultiModulePackager.patchAndSignMultiModule(
                 cleanBaselineSplitSet = splitSet,
@@ -632,9 +632,9 @@ class AsaCorePipelineTest {
                 signingManager = signer,
                 enforcePublisherTrust = false
             )
-            fail("Expected AfmodFormatException when attempting to remove native library")
+            fail("Expected AfmodFormatException when attempting unsafe removeEntries path traversal")
         } catch (expected: com.asaforge.module.format.AfmodFormatException) {
-            assertTrue(expected.message!!.contains("Forbidden removeEntries path"))
+            assertTrue(expected.message!!.contains("Invalid or unsafe path in removeEntries"))
         }
     }
 }

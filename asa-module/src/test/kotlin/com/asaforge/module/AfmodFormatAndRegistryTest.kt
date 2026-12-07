@@ -255,8 +255,13 @@ class AfmodFormatAndRegistryTest {
         val pubDer = kp.public.encoded
         val fp = Sha256Util.colonHex(Sha256Util.digestBytes(pubDer))
 
-        // 1. Valid asset/raw removals build, sign, and verify cleanly
-        val validRemovals = listOf("assets/banners/promo.png", "res/raw/intro_video.mp4")
+        // 1. Valid exact relative paths (any APK directory or archive root) build, sign, and verify cleanly
+        val validRemovals = listOf(
+            "assets/banners/promo.png",
+            "res/raw/intro_video.mp4",
+            "lib/arm64-v8a/libunused.so",
+            "custom_root_file.dat"
+        )
         val afmodBytes = AfmodBuilder.buildSignedAfmod(
             moduleId = "com.asaforge.mod.asset_cleaner",
             name = "Asset Cleaner",
@@ -264,7 +269,7 @@ class AfmodFormatAndRegistryTest {
             versionCode = 100,
             author = "Tester",
             publisherId = "pub-test",
-            description = "Removes obsolete banner assets",
+            description = "Removes obsolete entries",
             targetPackage = "com.asaforge.sandbox.basic",
             compatibleVersionCodes = listOf(1L),
             entryClass = "com.example.CleanMod",
@@ -284,23 +289,23 @@ class AfmodFormatAndRegistryTest {
         assertEquals(validRemovals, parsed.manifest.removeEntries)
         assertEquals(validRemovals, parsed.modulePayload.removeEntries)
 
-        // 2. Forbidden paths (native .so, DEX, Manifest, META-INF, resources.arsc, AsaForge runtime, traversal, wildcards) MUST fail!
-        val forbiddenPaths = listOf(
-            "lib/arm64-v8a/libgame.so",
-            "classes.dex",
-            "classes2.dex",
-            "AndroidManifest.xml",
-            "resources.arsc",
-            "META-INF/CERT.RSA",
-            "assets/asaforge/runtime-config.json",
-            "assets/asaforge/patch-manifest.json",
-            "assets/dexopt/baseline.prof",
+        // 2. Unsafe paths (blank, traversal, wildcards, control chars, colons, empty/dot segments, slashes) MUST fail!
+        val unsafePaths = listOf(
+            "",
+            "   ",
             "assets/../lib/arm64-v8a/libfoo.so",
             "assets/*.json",
+            "assets/file?.txt",
             "/assets/leading_slash.txt",
-            "assets/dir/"
+            "assets/dir/",
+            "assets\\backslash.txt",
+            "assets//double_slash.txt",
+            "assets/./dot.txt",
+            "C:drive.txt",
+            "assets/ctrl\u0007.txt",
+            "assets/del\u007F.txt"
         )
-        for (bad in forbiddenPaths) {
+        for (bad in unsafePaths) {
             try {
                 AfmodBuilder.buildSignedAfmod(
                     moduleId = "com.asaforge.mod.bad_remove",
@@ -321,7 +326,7 @@ class AfmodFormatAndRegistryTest {
                     publisherPrivateKey = kp.private,
                     publisherPublicKeyDer = pubDer
                 )
-                fail("Expected AfmodFormatException for forbidden removeEntries path '$bad'")
+                fail("Expected AfmodFormatException for unsafe removeEntries path '$bad'")
             } catch (_: AfmodFormatException) {
                 // Expected!
             }
