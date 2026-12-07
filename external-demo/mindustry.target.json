@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "packageName": "io.anuke.mindustry",
+  "displayName": "Mindustry",
+  "shortName": "Mindustry",
+  "kindLabel": "Open-Source Game",
+  "engineFamily": "ARC_JAVA_ANDROID",
+  "hostContract": "JVM_APP_COMPONENT_FACTORY",
+  "distributionChannel": "DIRECT_APK",
+  "commercial": false,
+  "authorization": {
+    "basis": "OPEN_SOURCE_PERMISSIVE",
+    "reference": "GPL-3.0 open-source sandbox tower-defense & factory game by Anuken (https://github.com/Anuken/Mindustry)"
+  },
+  "technicalProfile": {
+    "requiredAbis": ["arm64-v8a"],
+    "minTargetVersionCode": 100,
+    "maxTargetVersionCode": 999999,
+    "multiSplitSupported": true,
+    "supportsLuaHost": false,
+    "requiresNativeBridge": false
+  },
+  "allowedScopes": [
+    "LOCAL_GAMEPLAY",
+    "LOCAL_ITEMS_INVENTORY",
+    "UI_CUSTOMIZATION",
+    "PERFORMANCE_OPTIMIZATION",
+    "ACCESSIBILITY",
+    "OFFLINE_QOL"
+  ],
+  "verifiedBarriers": [],
+  "description": "Open-source (GPL-3.0) Android factory & tower-defense sandbox game integrated via Dynamic Target Registry with zero launcher hardcoding.",
+  "showInLauncherSwitcher": true
+}
