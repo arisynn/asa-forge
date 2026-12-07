@@ -382,8 +382,9 @@ object PrePackagingValidator {
         val baseDexNames = baseSummary.dexEntries.toMutableSet()
         for (mod in orderedModules) {
             for (rem in mod.effectiveRemovals()) {
-                val appliesToBase = rem.targetApk == null ||
-                    resolveTargetSplit(rem.targetApk).fileName == baseSummary.fileName
+                val remTarget = rem.targetApk
+                val appliesToBase = remTarget == null ||
+                    resolveTargetSplit(remTarget).fileName == baseSummary.fileName
                 if (appliesToBase) baseDexNames.remove(rem.destinationPath)
             }
             for (add in mod.addEntries) {
