@@ -117,3 +117,19 @@
     - **Activity-scoped floating draggable `AF • 2` Declarative Overlay pill** rendered cleanly with zero `SYSTEM_ALERT_WINDOW` permission
     - Live hardware telemetry: `PSS: 131.4 MB`, `LuaMem: 53.8 KB (peak 53.8 KB)`, `GL Tick p50: 0.55–7.57 ms / p95: 2.15–8.82 ms`
 - **Full Regression & Benchmark Details**: See [`docs/REGRESSION_AND_BENCHMARK_REPORT.md`](REGRESSION_AND_BENCHMARK_REPORT.md) and [`docs/ASA_FORGE_NATIVE_RUNTIME_SDK.md`](ASA_FORGE_NATIVE_RUNTIME_SDK.md).
+- **GitHub Release**: [`v1.1.0`](https://github.com/arisynn/asa-forge/releases/tag/v1.1.0) (8 clean-room official assets published).
+
+---
+
+## Release Candidate — Asa Forge `v1.2.0` (Phase 7 — General-Purpose Dynamic Target Registry & AC-16)
+
+- **Status**: **CI VERIFIED PASS — PENDING REAL ANDROID 16 DEVICE VERIFICATION (Revision #8)**
+- **Phases Implemented**: Phase 7 (`ModificationScope` & hard-prohibited `ProhibitedScope`, 5-state `TargetStatus` taxonomy `SUPPORTED` / `UNSUPPORTED` / `INCOMPATIBLE` / `AUTHORIZATION_REQUIRED` / `TECHNICALLY_BLOCKED`, `SignalConfidence.INDICATION` vs `VERIFIED_BARRIER` anti-false-positive separation, dynamic `TargetRegistryStore` + `TargetEligibilityEvaluator`, `AxmlManifestEditor` attribute insertion for ordinary Android manifests without `android:appComponentFactory`, `.afmod` `modificationScopes` metadata, Dynamic Target Registry & Inspector UI, narrow `MAIN`/`LAUNCHER` `<queries>`, and **AC-16** external authorized app `org.karisyono.offlinenotes` + `mod-notes-accessibility`).
+- **GitHub Actions CI Runs**:
+  - **Dev CI (`EPHEMERAL_TEST_KEY`)**: **`#47719670543`** (`PASS`, 3m24s, **28/28 JUnit tests PASS** + C++17 Lua benchmark + AC-16 E2E)
+  - **Official Signed Release CI (`OFFICIAL_RELEASE`)**: **`#47720070110`** (`PASS`, 3m31s, `CN=Asa Forge Official`, `versionCode=120`)
+- **Official Release Candidate APK**: `AsaForge-v1.2.0-official.apk` (`versionCode=120`, `versionName="1.2.0"`)
+  - **SHA-256 (Zero-Rebuild Verified)**: `9cc12677452104c18d084b9aa364432747dc5f3587056e002fe476db1fd060cb`
+  - **Security Audit**: `0 INTERNET`, `0 QUERY_ALL_PACKAGES`, `0` launcher code execution, zero hardcoding of `org.karisyono.offlinenotes` in platform code.
+- **Pending Exit Gate Before Tagging GitHub Release `v1.2.0`**:
+  - Verify real Android 16 ARM64 hardware integration of **AC-16** (`Offline Notes` + `offline-notes.target.json` + `mod-notes-accessibility-1.0.0.afmod` patched on-device via Target Registry with zero launcher rebuild) and 5-state Target Inspector UI.
