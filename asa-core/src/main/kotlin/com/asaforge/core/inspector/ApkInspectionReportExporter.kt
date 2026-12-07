@@ -344,6 +344,18 @@ object ApkInspectionReportExporter {
                     appendLine("  - `${ms.moduleId}` v${ms.version} (vc${ms.versionCode}) — `${ms.publisherTrustLevel}` (`${ms.publisherKeySha256.take(23)}...`)")
                 }
             }
+            if (pm.addedEntries.isNotEmpty()) {
+                appendLine("- **File Ditambahkan oleh `.afmod` (${pm.addedEntries.size}):**")
+                for (add in pm.addedEntries) {
+                    appendLine("  - `[${add.targetApk}]` `${add.destinationPath}` (${formatBytes(add.sizeBytes)})")
+                }
+            }
+            if (pm.replacedEntries.isNotEmpty()) {
+                appendLine("- **File Diganti oleh `.afmod` (${pm.replacedEntries.size}):**")
+                for (rep in pm.replacedEntries) {
+                    appendLine("  - `[${rep.targetApk}]` `${rep.destinationPath}` (${formatBytes(rep.sizeBytes)})")
+                }
+            }
             if (pm.removedEntries.isNotEmpty()) {
                 appendLine("- **File Dihapus oleh `.afmod` (${pm.removedEntries.size}):**")
                 for (rem in pm.removedEntries) {
@@ -595,6 +607,12 @@ object ApkInspectionReportExporter {
             appendLine("  Tanda Tangan Base   : verified=${pm.baselineSignatureVerified} (${pm.baselineSignerSha256 ?: "n/a"})")
             for (ms in pm.moduleSignatures) {
                 appendLine("  Tanda Tangan Modul  : ${ms.moduleId} v${ms.version} (vc${ms.versionCode}) [${ms.publisherTrustLevel}]")
+            }
+            if (pm.addedEntries.isNotEmpty()) {
+                appendLine("  File Ditambahkan    : ${pm.addedEntries.joinToString(", ") { "${it.targetApk}::${it.destinationPath}" }}")
+            }
+            if (pm.replacedEntries.isNotEmpty()) {
+                appendLine("  File Diganti        : ${pm.replacedEntries.joinToString(", ") { "${it.targetApk}::${it.destinationPath}" }}")
             }
             if (pm.removedEntries.isNotEmpty()) {
                 appendLine("  File Dihapus (.afmod): ${pm.removedEntries.joinToString(", ")}")

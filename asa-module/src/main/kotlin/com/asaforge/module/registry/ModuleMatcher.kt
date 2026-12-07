@@ -11,6 +11,9 @@ import com.asaforge.guard.policy.TargetEligibilityEvaluator
 import com.asaforge.guard.policy.TargetEvaluationReport
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.module.format.AfmodApiNegotiator
+import com.asaforge.module.model.ApkEntryMutationSummary
+import com.asaforge.module.model.ApkEntryOperation
+import com.asaforge.module.model.ApkEntryRemoval
 import com.asaforge.module.model.AsaModulePayload
 
 /**
@@ -36,7 +39,10 @@ data class MatchedModuleEntry(
     val supportedAbis: List<String> = listOf("arm64-v8a"),
     val requestedCapabilities: List<String> = emptyList(),
     val modificationScopes: List<String> = emptyList(),
-    val removeEntries: List<String> = emptyList()
+    val addEntries: List<ApkEntryMutationSummary> = emptyList(),
+    val replaceEntries: List<ApkEntryMutationSummary> = emptyList(),
+    val removeEntries: List<String> = emptyList(),
+    val removeEntrySpecs: List<ApkEntryRemoval> = emptyList()
 )
 
 data class TargetModuleMatchSummary(
@@ -164,7 +170,11 @@ object ModuleMatcher {
 
         // 4. Strict ABI compatibility (same pure-DEX noarch/all invariant as PrePackagingValidator)
         val normalizedAbis = payload.supportedAbis.map { it.trim().lowercase() }.toSet()
+        val hasNativeEntryMutation = (payload.addEntries + payload.replaceEntries).any {
+            it.destinationPath.startsWith("lib/", ignoreCase = true) && it.destinationPath.endsWith(".so", ignoreCase = true)
+        }
         val hasNativeDep = payload.nativeLibsArm64.isNotEmpty() ||
+            hasNativeEntryMutation ||
             payload.luaScripts.isNotEmpty() ||
             payload.requestedCapabilities.any { it.uppercase() in NATIVE_CAPABILITIES }
         val isPureDexArchIndependent = !hasNativeDep && normalizedAbis.any { it in ARCH_INDEPENDENT_ABIS }
@@ -224,7 +234,28 @@ object ModuleMatcher {
             supportedAbis = payload.supportedAbis,
             requestedCapabilities = payload.requestedCapabilities,
             modificationScopes = payload.modificationScopes,
-            removeEntries = payload.removeEntries
+            addEntries = payload.addEntries.map {
+                ApkEntryMutationSummary(
+                    operation = ApkEntryOperation.ADD,
+                    targetApk = it.targetApk,
+                    destinationPath = it.destinationPath,
+                    size = it.payloadBytes.size.toLong(),
+                    sha256 = it.sha256,
+                    storeUncompressed = it.storeUncompressed
+                )
+            },
+            replaceEntries = payload.replaceEntries.map {
+                ApkEntryMutationSummary(
+                    operation = ApkEntryOperation.REPLACE,
+                    targetApk = it.targetApk,
+                    destinationPath = it.destinationPath,
+                    size = it.payloadBytes.size.toLong(),
+                    sha256 = it.sha256,
+                    storeUncompressed = it.storeUncompressed
+                )
+            },
+            removeEntries = payload.removeEntries,
+            removeEntrySpecs = payload.effectiveRemovals()
         )
     }
 }

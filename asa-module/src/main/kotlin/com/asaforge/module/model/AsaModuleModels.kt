@@ -21,6 +21,54 @@ data class ModuleDependency(
     val optional: Boolean = false
 )
 
+enum class ApkEntryOperation {
+    ADD,
+    REPLACE,
+    REMOVE
+}
+
+/**
+ * Targeted APK entry add/replace operation carried inside an .afmod package.
+ * targetApk defaults to "base.apk" or targets a specific split APK (file name or splitName).
+ */
+data class ApkEntryMutation(
+    val operation: ApkEntryOperation,
+    val targetApk: String = DEFAULT_TARGET_APK,
+    val destinationPath: String,
+    val payloadBytes: ByteArray,
+    val sha256: String = "",
+    val storeUncompressed: Boolean? = null
+) {
+    companion object {
+        const val DEFAULT_TARGET_APK = "base.apk"
+    }
+}
+
+/**
+ * Lightweight descriptor of an APK entry mutation (without raw payload bytes) for manifest & UI display.
+ */
+data class ApkEntryMutationSummary(
+    val operation: ApkEntryOperation,
+    val targetApk: String = ApkEntryMutation.DEFAULT_TARGET_APK,
+    val destinationPath: String,
+    val payloadPath: String = "",
+    val size: Long = 0L,
+    val sha256: String = "",
+    val storeUncompressed: Boolean? = null
+)
+
+/**
+ * Structured APK entry removal specification.
+ * When targetApk is null, preserves legacy behavior (remove matching path in base and any split APK).
+ */
+data class ApkEntryRemoval(
+    val targetApk: String? = null,
+    val destinationPath: String
+) {
+    fun displayLabel(): String =
+        if (targetApk.isNullOrBlank()) destinationPath else "$targetApk::$destinationPath"
+}
+
 data class AsaModulePayload(
     val moduleId: String,
     val name: String,
@@ -38,10 +86,17 @@ data class AsaModulePayload(
     val defaultConfigJson: String? = null,
     val luaScripts: Map<String, ByteArray> = emptyMap(),
     val moduleAssets: Map<String, ByteArray> = emptyMap(),
+    val addEntries: List<ApkEntryMutation> = emptyList(),
+    val replaceEntries: List<ApkEntryMutation> = emptyList(),
     val removeEntries: List<String> = emptyList(),
+    val removeEntrySpecs: List<ApkEntryRemoval> = emptyList(),
     val requestedCapabilities: List<String> = emptyList(),
     val modificationScopes: List<String> = emptyList(),
     val dependencies: List<ModuleDependency> = emptyList(),
     val publisherKeySha256: String = "",
     val publisherTrustLevel: String = "UNTRUSTED_UNPINNED"
-)
+) {
+    fun effectiveRemovals(): List<ApkEntryRemoval> =
+        if (removeEntrySpecs.isNotEmpty()) removeEntrySpecs
+        else removeEntries.map { ApkEntryRemoval(targetApk = null, destinationPath = it) }
+}

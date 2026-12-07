@@ -73,8 +73,8 @@ android {
         applicationId = "com.asaforge.launcher"
         minSdk = 28
         targetSdk = 36
-        versionCode = 220
-        versionName = "2.2.2"
+        versionCode = 221
+        versionName = "2.2.3"
     }
 
     signingConfigs {

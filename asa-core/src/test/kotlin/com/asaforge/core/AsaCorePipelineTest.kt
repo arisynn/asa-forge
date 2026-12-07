@@ -4,6 +4,7 @@ import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.inspector.AxmlManifestParser
 import com.asaforge.core.inspector.IntegritySignalScanner
 import com.asaforge.core.packager.AlignedApkZipWriter
+import com.asaforge.core.packager.ApkEntryMutationException
 import com.asaforge.core.packager.HostNativeLibraryCollisionException
 import com.asaforge.core.packager.MultiModulePackager
 import com.asaforge.core.packager.PackagingCompatibilityException
@@ -22,6 +23,9 @@ import com.asaforge.guard.policy.TargetDescriptor
 import com.asaforge.guard.policy.TargetEligibilityEvaluator
 import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.policy.TargetStatus
+import com.asaforge.module.model.ApkEntryMutation
+import com.asaforge.module.model.ApkEntryOperation
+import com.asaforge.module.model.ApkEntryRemoval
 import com.asaforge.module.model.AsaModulePayload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -636,5 +640,237 @@ class AsaCorePipelineTest {
         } catch (expected: com.asaforge.module.format.AfmodFormatException) {
             assertTrue(expected.message!!.contains("Invalid or unsafe path in removeEntries"))
         }
+    }
+
+    @Test
+    fun multiModulePackagerAppliesAddReplaceRemoveAcrossBaseAndSplitWithSigningIntegrityAndRollback() {
+        val workDir = tempFolder.newFolder("full_entry_ops_e2e")
+        val baseApk = File(workDir, "base.apk")
+        val splitApk = File(workDir, "split_config.arm64_v8a.apk")
+
+        val baseAxml = buildSyntheticAxml(
+            packageName = "com.asaforge.sandbox.split",
+            versionName = "1.0.0",
+            versionCode = 1,
+            factoryName = "com.asaforge.sandbox.split.SplitFactory"
+        )
+        val replacementAxml = buildSyntheticAxml(
+            packageName = "com.asaforge.sandbox.split",
+            versionName = "1.0.0-mod",
+            versionCode = 1,
+            factoryName = "com.asaforge.sandbox.split.CustomFactory"
+        )
+        val splitAxml = buildSyntheticSplitAxml(
+            packageName = "com.asaforge.sandbox.split",
+            splitName = "config.arm64_v8a"
+        )
+
+        AlignedApkZipWriter(baseApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", baseAxml, storeUncompressed = false)
+            w.writeEntry("classes.dex", "dex\n035\u0000HOST_BASE".toByteArray(), storeUncompressed = true)
+            w.writeEntry("resources.arsc", ByteArray(64).also {
+                val b = ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN)
+                b.putShort(0, 0x0002); b.putShort(2, 12); b.putInt(4, 64)
+            }, storeUncompressed = true)
+            w.writeEntry("assets/keep_me.txt", "ORIGINAL_KEEP".toByteArray(), storeUncompressed = false)
+            w.writeEntry("assets/obsolete_banner.txt", "DELETE_ME".toByteArray(), storeUncompressed = false)
+            w.writeEntry("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nOld: yes\r\n".toByteArray(), storeUncompressed = false)
+            w.writeEntry("META-INF/OLD_CERT.RSA", "STALE_SIGNATURE_BYTES".toByteArray(), storeUncompressed = false)
+        }
+        AlignedApkZipWriter(splitApk.outputStream().buffered()).use { w ->
+            w.writeEntry("AndroidManifest.xml", splitAxml, storeUncompressed = false)
+            w.writeEntry("lib/arm64-v8a/libsandbox_split.so", buildSyntheticElf64Arm64(0x4000L), storeUncompressed = true)
+            w.writeEntry("res/raw/unused_clip.bin", byteArrayOf(1, 2, 3, 4), storeUncompressed = false)
+            w.writeEntry("META-INF/OLD_CERT.RSA", "STALE_SPLIT_SIG".toByteArray(), storeUncompressed = false)
+        }
+
+        val splitSet = SplitApkManager.resolveFromFiles(listOf(baseApk, splitApk))
+        val signer = SigningManager(File(workDir, "ks.p12"))
+
+        val addedJson = """{"feature":"v2.2.3","customPath":true}""".toByteArray()
+        val addedExtraDex = "dex\n035\u0000USER_EXTRA_DEX".toByteArray()
+        val addedBaseSo = buildSyntheticElf64Arm64(0x4000L).also { it[120] = 0x5A }
+        val addedRootBytes = "ARCHIVE_ROOT_PAYLOAD".toByteArray()
+        val addedSplitRaw = byteArrayOf(9, 8, 7, 6, 5)
+        val replacedKeepBytes = "REPLACED_KEEP_V2".toByteArray()
+        val replacedSplitSo = buildSyntheticElf64Arm64(0x4000L).also { it[120] = 0x7E }
+
+        val fullMod = AsaModulePayload(
+            moduleId = "com.asaforge.mod.full_ops",
+            name = "Full APK Entry Ops",
+            version = "1.0.0",
+            versionCode = 100,
+            targetPackage = "com.asaforge.sandbox.split",
+            compatibleVersionCodes = listOf(1L),
+            supportedAbis = listOf("arm64-v8a"),
+            entryClassName = "com.example.FullOpsMod",
+            dexBytes = "dex\n035\u0000MOD_MAIN".toByteArray(),
+            addEntries = listOf(
+                ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", "assets/custom_mod/balance.json", addedJson),
+                ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", "classes2.dex", addedExtraDex),
+                ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", "lib/arm64-v8a/libadded_feature.so", addedBaseSo),
+                ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", "custom_meta.txt", addedRootBytes),
+                ApkEntryMutation(ApkEntryOperation.ADD, "split_config.arm64_v8a.apk", "res/raw/added_split_clip.bin", addedSplitRaw)
+            ),
+            replaceEntries = listOf(
+                ApkEntryMutation(ApkEntryOperation.REPLACE, "base.apk", "assets/keep_me.txt", replacedKeepBytes),
+                ApkEntryMutation(ApkEntryOperation.REPLACE, "base.apk", "AndroidManifest.xml", replacementAxml),
+                ApkEntryMutation(ApkEntryOperation.REPLACE, "split_config.arm64_v8a.apk", "lib/arm64-v8a/libsandbox_split.so", replacedSplitSo)
+            ),
+            removeEntrySpecs = listOf(
+                ApkEntryRemoval(targetApk = "base.apk", destinationPath = "assets/obsolete_banner.txt"),
+                ApkEntryRemoval(targetApk = "split_config.arm64_v8a.apk", destinationPath = "res/raw/unused_clip.bin")
+            )
+        )
+
+        val outDir = File(workDir, "out_full")
+        val result = MultiModulePackager.patchAndSignMultiModule(
+            cleanBaselineSplitSet = splitSet,
+            bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+            modules = listOf(fullMod),
+            outputDir = outDir,
+            signingManager = signer,
+            enforcePublisherTrust = false
+        )
+
+        assertTrue("All output APKs must pass ApkVerifier", result.verifiedByApkVerifier)
+        assertTrue("All added/replaced/injected payload SHA-256 hashes must match", result.payloadHashVerification?.allMatched == true)
+        // Because user added classes2.dex, bridgeDex must automatically shift to classes3.dex and mod DEX to classes4.dex!
+        assertEquals("classes3.dex", result.bridgeDexName)
+        assertEquals("classes4.dex", result.moduleDexById["com.asaforge.mod.full_ops"])
+        assertEquals(5, result.addedEntries.size)
+        assertEquals(3, result.replacedEntries.size)
+        assertEquals(2, result.removedEntries.size)
+
+        // Verify base.apk entries directly at destination paths + old signature stripped + AXML factory injected
+        java.util.zip.ZipFile(result.signedSplitSet.baseApk).use { z ->
+            assertNull("Old signature file must NOT be copied", z.getEntry("META-INF/OLD_CERT.RSA"))
+            assertNull("Removed base asset must be absent", z.getEntry("assets/obsolete_banner.txt"))
+
+            val jsonEntry = z.getEntry("assets/custom_mod/balance.json")
+            assertNotNull("Added JSON must exist at exact destination path", jsonEntry)
+            assertTrue(z.getInputStream(jsonEntry).use { it.readBytes() }.contentEquals(addedJson))
+
+            val dexEntry = z.getEntry("classes2.dex")
+            assertNotNull("Added extra DEX must exist", dexEntry)
+            assertEquals(java.util.zip.ZipEntry.STORED, dexEntry.method)
+            assertTrue(z.getInputStream(dexEntry).use { it.readBytes() }.contentEquals(addedExtraDex))
+
+            val soEntry = z.getEntry("lib/arm64-v8a/libadded_feature.so")
+            assertNotNull("Added native .so must exist", soEntry)
+            assertEquals(java.util.zip.ZipEntry.STORED, soEntry.method)
+            assertTrue(z.getInputStream(soEntry).use { it.readBytes() }.contentEquals(addedBaseSo))
+
+            val rootEntry = z.getEntry("custom_meta.txt")
+            assertNotNull("Added archive-root file must exist", rootEntry)
+            assertTrue(z.getInputStream(rootEntry).use { it.readBytes() }.contentEquals(addedRootBytes))
+
+            val replacedKeep = z.getEntry("assets/keep_me.txt")
+            assertNotNull(replacedKeep)
+            assertTrue(z.getInputStream(replacedKeep).use { it.readBytes() }.contentEquals(replacedKeepBytes))
+        }
+        val patchedManifest = ApkInspector.parseManifestFromApk(result.signedSplitSet.baseApk)
+        assertEquals("1.0.0-mod", patchedManifest.versionName)
+        assertEquals(MultiModulePackager.ASA_BRIDGE_FACTORY_CLASS, patchedManifest.appComponentFactory)
+
+        // Verify split APK entries directly at destination paths + old signature stripped
+        java.util.zip.ZipFile(result.signedSplitSet.splitApks.single()).use { z ->
+            assertNull("Old split signature file must NOT be copied", z.getEntry("META-INF/OLD_CERT.RSA"))
+            assertNull("Removed split raw entry must be absent", z.getEntry("res/raw/unused_clip.bin"))
+
+            val splitAdded = z.getEntry("res/raw/added_split_clip.bin")
+            assertNotNull("Added split raw entry must exist", splitAdded)
+            assertTrue(z.getInputStream(splitAdded).use { it.readBytes() }.contentEquals(addedSplitRaw))
+
+            val splitReplacedSo = z.getEntry("lib/arm64-v8a/libsandbox_split.so")
+            assertNotNull("Replaced split native .so must exist", splitReplacedSo)
+            assertEquals(java.util.zip.ZipEntry.STORED, splitReplacedSo.method)
+            assertTrue(z.getInputStream(splitReplacedSo).use { it.readBytes() }.contentEquals(replacedSplitSo))
+        }
+
+        // Verify patch-manifest.json schema v2 & full split-set hash verification
+        val pm = ApkInspector.readPatchManifest(result.signedSplitSet.baseApk)
+        assertNotNull(pm)
+        assertEquals(2, pm!!.schemaVersion)
+        assertEquals(5, pm.addedEntries.size)
+        assertEquals(3, pm.replacedEntries.size)
+        assertEquals(2, pm.removedEntries.size)
+        assertTrue(ApkInspector.verifyPatchedPayloadHashes(result.signedSplitSet).allMatched)
+
+        // Verify Rollback Guarantee: failed subsequent patch into SAME outDir MUST preserve previous signed APK intact!
+        val goodBaseShaBeforeFailure = ApkInspector.sha256Hex(File(outDir, "signed/base.apk"))
+
+        // Case A: ADD onto existing path fails & preserves previous outputDir
+        val badAddExisting = fullMod.copy(
+            addEntries = listOf(ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", "assets/keep_me.txt", "DUP".toByteArray())),
+            replaceEntries = emptyList(),
+            removeEntrySpecs = emptyList()
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(badAddExisting),
+                outputDir = outDir,
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected ApkEntryMutationException when adding an already-existing entry")
+        } catch (expected: ApkEntryMutationException) {
+            assertTrue(expected.message!!.contains("already exists"))
+        }
+        assertEquals(
+            "Previous signed output must remain intact after failed patch (rollback guarantee)",
+            goodBaseShaBeforeFailure,
+            ApkInspector.sha256Hex(File(outDir, "signed/base.apk"))
+        )
+
+        // Case B: REPLACE missing path fails & preserves previous outputDir
+        val badReplaceMissing = fullMod.copy(
+            addEntries = emptyList(),
+            replaceEntries = listOf(ApkEntryMutation(ApkEntryOperation.REPLACE, "base.apk", "assets/nonexistent.txt", "X".toByteArray())),
+            removeEntrySpecs = emptyList()
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(badReplaceMissing),
+                outputDir = outDir,
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected ApkEntryMutationException when replacing a missing entry")
+        } catch (expected: ApkEntryMutationException) {
+            assertTrue(expected.message!!.contains("does not exist"))
+        }
+        assertEquals(goodBaseShaBeforeFailure, ApkInspector.sha256Hex(File(outDir, "signed/base.apk")))
+
+        // Case C: REPLACE AndroidManifest.xml with mismatched packageName fails & preserves previous outputDir
+        val wrongPkgAxml = buildSyntheticAxml(
+            packageName = "com.wrong.other.pkg",
+            versionName = "1.0.0",
+            versionCode = 1,
+            factoryName = "com.wrong.Factory"
+        )
+        val badManifestReplace = fullMod.copy(
+            addEntries = emptyList(),
+            replaceEntries = listOf(ApkEntryMutation(ApkEntryOperation.REPLACE, "base.apk", "AndroidManifest.xml", wrongPkgAxml)),
+            removeEntrySpecs = emptyList()
+        )
+        try {
+            MultiModulePackager.patchAndSignMultiModule(
+                cleanBaselineSplitSet = splitSet,
+                bridgeRuntimeDexBytes = "dex\n035\u0000BRIDGE".toByteArray(),
+                modules = listOf(badManifestReplace),
+                outputDir = outDir,
+                signingManager = signer,
+                enforcePublisherTrust = false
+            )
+            fail("Expected ApkEntryMutationException on mismatched AndroidManifest packageName")
+        } catch (expected: ApkEntryMutationException) {
+            assertTrue(expected.message!!.contains("does not match target"))
+        }
+        assertEquals(goodBaseShaBeforeFailure, ApkInspector.sha256Hex(File(outDir, "signed/base.apk")))
     }
 }

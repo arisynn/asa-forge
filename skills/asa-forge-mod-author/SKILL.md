@@ -188,19 +188,25 @@ Verify output contains:
 - `AFMOD_VERIFIED_OK`
 - `AFMOD_PATCH_SUCCESS` and `ApkVerifierOK: true`
 
-### Optional: Removing Obsolete Asset/Raw Files via `removeEntries`
+### Optional: Targeted APK Entry Operations (`addEntries`, `replaceEntries`, `removeEntries` — v2.2.3+)
 
-To remove obsolete non-code asset or raw files inside the target APK (base or splits) during patching, pass `--remove-entries <csv>` to `build-afmod-v2`:
+To add new files, replace existing files, or remove files at exact relative destination paths in `base.apk` or any split APK during patching, use `build-afmod-v2` flags:
 
 ```bash
 AsaForgeCli build-afmod-v2 \
-  --remove-entries assets/banners/old_promo.png,res/raw/unused_clip.ogg \
+  --add-entry assets/custom/balance.json=./balance.json \
+  --add-entry split_config.arm64_v8a.apk::res/raw/extra.bin=./extra.bin \
+  --replace-entry assets/config/default.json=./patched_default.json \
+  --remove-entries assets/banners/old_promo.png,split_config.arm64_v8a.apk::res/raw/unused_clip.ogg \
   ...
 ```
 
-- Only exact paths under `assets/` (excluding `assets/asaforge/` and `assets/dexopt/`) and `res/raw/` are permitted (max 100 entries, no wildcards or path traversal).
-- Code, native libraries (`lib/`), `classes*.dex`, `AndroidManifest.xml`, `resources.arsc`, and `META-INF/` are strictly protected and cannot be removed.
-- Removed files are signed into `manifest.json`, shown on the module card in Asa Launcher before patching, and logged in `assets/asaforge/patch-manifest.json`.
+Or pass `--entry-ops-json ./entry_ops.json` for structured authoring.
+
+- Exact relative paths in any APK directory or archive root are supported (not limited to internal module asset folders), while path traversal (`..`, `.`, `//`, `\`, `:`), wildcards (`*`, `?`), control chars, duplicates, cross-module collisions, and >100 `removeEntries` are rejected.
+- Stale APK signature metadata (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`, `stamp-cert-sha256`) and Asa Forge managed metadata (`assets/asaforge/*.json`) cannot be written via `addEntries`/`replaceEntries`; Asa Forge strips old signatures and re-signs all patched APKs.
+- Type-specific validation applies automatically: DEX magic & 4B alignment, ARM64 16 KB ELF alignment, binary AXML & `packageName` match (with automatic `AsaBridgeComponentFactory` delegation), `resources.arsc` header, and UTF-8 JSON syntax.
+- All entry operations are Ed25519-signed in `manifest.json`, previewed before patching and audited after patching in Asa Launcher UI and `assets/asaforge/patch-manifest.json` (schema v2) with SHA-256 verification and automatic rollback on failure.
 
 ---
 

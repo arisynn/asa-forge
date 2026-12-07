@@ -4,9 +4,14 @@ import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.trust.AfmodSignatureVerifier
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
+import com.asaforge.module.deps.DependencyResolver
+import com.asaforge.module.deps.ModuleDependencyException
 import com.asaforge.module.format.AfmodBuilder
 import com.asaforge.module.format.AfmodFormatException
 import com.asaforge.module.format.AfmodParser
+import com.asaforge.module.model.ApkEntryMutation
+import com.asaforge.module.model.ApkEntryOperation
+import com.asaforge.module.model.ApkEntryRemoval
 import com.asaforge.module.registry.ModuleRegistryStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -330,6 +335,181 @@ class AfmodFormatAndRegistryTest {
             } catch (_: AfmodFormatException) {
                 // Expected!
             }
+        }
+    }
+
+    @Test
+    fun addReplaceRemoveEntriesSignVerifyAndEnforceSecurityAndCollisionRules() {
+        val kp = AfmodSignatureVerifier.generateEd25519KeyPair()
+        val pubDer = kp.public.encoded
+        val fp = Sha256Util.colonHex(Sha256Util.digestBytes(pubDer))
+
+        val extraDex = "dex\n035\u0000EXTRA_DEX_PAYLOAD".toByteArray()
+        val customJson = """{"balance":{"goldMultiplier":2},"enabled":true}""".toByteArray()
+        val splitResBytes = byteArrayOf(1, 2, 3, 4, 5, 6)
+
+        val addList = listOf(
+            ApkEntryMutation(
+                operation = ApkEntryOperation.ADD,
+                targetApk = "base.apk",
+                destinationPath = "assets/custom_mod/balance.json",
+                payloadBytes = customJson
+            ),
+            ApkEntryMutation(
+                operation = ApkEntryOperation.ADD,
+                targetApk = "base.apk",
+                destinationPath = "classes2.dex",
+                payloadBytes = extraDex
+            ),
+            ApkEntryMutation(
+                operation = ApkEntryOperation.ADD,
+                targetApk = "base.apk",
+                destinationPath = "lib/arm64-v8a/libcustom_add.so",
+                payloadBytes = validElf16k()
+            ),
+            ApkEntryMutation(
+                operation = ApkEntryOperation.ADD,
+                targetApk = "split_config.arm64_v8a.apk",
+                destinationPath = "res/raw/added_split.bin",
+                payloadBytes = splitResBytes
+            )
+        )
+        val replaceList = listOf(
+            ApkEntryMutation(
+                operation = ApkEntryOperation.REPLACE,
+                targetApk = "base.apk",
+                destinationPath = "assets/config.json",
+                payloadBytes = """{"mode":"patched"}""".toByteArray()
+            ),
+            ApkEntryMutation(
+                operation = ApkEntryOperation.REPLACE,
+                targetApk = "split_config.arm64_v8a.apk",
+                destinationPath = "lib/arm64-v8a/libsandbox_split.so",
+                payloadBytes = validElf16k()
+            )
+        )
+        val removeSpecs = listOf(
+            ApkEntryRemoval(targetApk = null, destinationPath = "assets/obsolete.txt"),
+            ApkEntryRemoval(targetApk = "split_config.arm64_v8a.apk", destinationPath = "res/raw/old.bin")
+        )
+
+        val afmodBytes = AfmodBuilder.buildSignedAfmod(
+            moduleId = "com.asaforge.mod.full_entry_ops",
+            name = "Full Entry Ops",
+            version = "1.0.0",
+            versionCode = 100,
+            author = "Tester",
+            publisherId = "pub-test",
+            description = "Tests addEntries, replaceEntries, and split-targeted removeEntries",
+            targetPackage = "com.asaforge.sandbox.split",
+            compatibleVersionCodes = listOf(1L),
+            entryClass = "com.example.EntryOpsMod",
+            dexBytes = validDex(),
+            addEntries = addList,
+            replaceEntries = replaceList,
+            removeEntrySpecs = removeSpecs,
+            minAsaApiVersion = 2,
+            maxAsaApiVersion = 3,
+            schemaVersion = 2,
+            publisherPrivateKey = kp.private,
+            publisherPublicKeyDer = pubDer
+        )
+
+        val parsed = AfmodParser.parseAndVerify(
+            afmodBytes = afmodBytes,
+            builtinTrustedFingerprints = setOf(fp),
+            requireValidSignature = true
+        )
+        assertEquals(4, parsed.modulePayload.addEntries.size)
+        assertEquals(2, parsed.modulePayload.replaceEntries.size)
+        assertEquals(2, parsed.modulePayload.removeEntrySpecs.size)
+        assertEquals("split_config.arm64_v8a.apk", parsed.modulePayload.addEntries[3].targetApk)
+        assertEquals("res/raw/added_split.bin", parsed.modulePayload.addEntries[3].destinationPath)
+        assertTrue(parsed.modulePayload.addEntries[0].payloadBytes.contentEquals(customJson))
+
+        // Security 1: Tampering an apk_entries/add/* payload inside .afmod MUST fail SHA-256 verification
+        val tamperedOut = ByteArrayOutputStream()
+        ZipInputStream(afmodBytes.inputStream()).use { zis ->
+            ZipOutputStream(tamperedOut).use { zos ->
+                while (true) {
+                    val e = zis.nextEntry ?: break
+                    var data = zis.readBytes()
+                    if (e.name.startsWith("apk_entries/add/") && e.name.endsWith(".json")) {
+                        data = data.copyOf()
+                        data[data.size - 2] = 'X'.code.toByte()
+                    }
+                    zos.putNextEntry(ZipEntry(e.name))
+                    zos.write(data)
+                    zos.closeEntry()
+                    zis.closeEntry()
+                }
+            }
+        }
+        try {
+            AfmodParser.parseAndVerify(
+                afmodBytes = tamperedOut.toByteArray(),
+                builtinTrustedFingerprints = setOf(fp),
+                requireValidSignature = true
+            )
+            fail("Expected AfmodFormatException on tampered APK_ADD payload")
+        } catch (expected: AfmodFormatException) {
+            assertTrue(expected.message!!.contains("SHA-256 mismatch"))
+        }
+
+        // Security 2: Reject signature metadata smuggling, invalid DEX, non-16KB ELF, invalid JSON, bad AXML, conflicts
+        val invalidCases = listOf(
+            "META-INF/MANIFEST.MF" to "Manifest-Version: 1.0\n".toByteArray(),
+            "META-INF/CERT.RSA" to byteArrayOf(1, 2, 3),
+            "assets/asaforge/runtime-config.json" to "{}".toByteArray(),
+            "classes3.dex" to "NOT_A_DEX_FILE".toByteArray(),
+            "lib/arm64-v8a/libbad4k.so" to ByteArray(128).also { b ->
+                val buf = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN)
+                b[0] = 0x7F; b[1] = 'E'.code.toByte(); b[2] = 'L'.code.toByte(); b[3] = 'F'.code.toByte()
+                b[4] = 2; buf.putShort(18, 183); buf.putLong(32, 64L); buf.putShort(54, 56); buf.putShort(56, 1)
+                buf.putInt(64, 1); buf.putLong(64 + 48, 0x1000L) // 4 KB alignment -> MUST reject!
+            },
+            "assets/broken.json" to "{not valid json".toByteArray()
+        )
+        for ((dest, payload) in invalidCases) {
+            try {
+                AfmodBuilder.buildSignedAfmod(
+                    moduleId = "com.asaforge.mod.invalid_case",
+                    name = "Invalid",
+                    version = "1.0.0",
+                    versionCode = 1,
+                    author = "Tester",
+                    publisherId = "pub-test",
+                    description = "Must reject",
+                    targetPackage = "com.asaforge.sandbox.basic",
+                    compatibleVersionCodes = listOf(1L),
+                    entryClass = "com.example.BadMod",
+                    dexBytes = validDex(),
+                    addEntries = listOf(ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", dest, payload)),
+                    publisherPrivateKey = kp.private,
+                    publisherPublicKeyDer = pubDer
+                )
+                fail("Expected AfmodFormatException for invalid addEntries '$dest'")
+            } catch (_: AfmodFormatException) {
+                // Expected
+            }
+        }
+
+        // Security 3: Cross-module collision detection in DependencyResolver
+        val modA = parsed.modulePayload
+        val modB = modA.copy(
+            moduleId = "com.asaforge.mod.conflicting",
+            addEntries = listOf(
+                ApkEntryMutation(ApkEntryOperation.ADD, "base.apk", "assets/custom_mod/balance.json", "{}".toByteArray())
+            ),
+            replaceEntries = emptyList(),
+            removeEntries = emptyList(),
+            removeEntrySpecs = emptyList()
+        )
+        try {
+            DependencyResolver.resolveLoadOrder(listOf(modA, modB))
+            fail("Expected ModuleDependencyException for cross-module APK entry collision")
+        } catch (expected: ModuleDependencyException) {
+            assertTrue(expected.message!!.contains("APK entry collision"))
         }
     }
 }

@@ -35,6 +35,7 @@ import android.widget.TextView
 import com.asaforge.core.inspector.ApkInspectionReportExporter
 import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.inspector.InspectionExportFormat
+import com.asaforge.core.model.AppliedApkEntryRecord
 import com.asaforge.core.model.ConfidenceLevel
 import com.asaforge.core.model.LocalityStatus
 import com.asaforge.core.model.RiskLevel
@@ -74,8 +75,8 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "AsaForge_Launcher"
-        private const val APP_VERSION = "2.2.2"
-        private const val APP_VERSION_CODE = 220
+        private const val APP_VERSION = "2.2.3"
+        private const val APP_VERSION_CODE = 221
         private const val REQ_IMPORT_AFMOD = 4001
         private const val REQ_EXPORT_AFMOD = 4002
         private const val REQ_EXPORT_DIAG = 4003
@@ -100,6 +101,24 @@ class MainActivity : Activity() {
     }
 
     private data class NavTabViews(val container: LinearLayout, val icon: ImageView, val label: TextView)
+
+    private data class LauncherPatchOutcome(
+        val packageName: String,
+        val success: Boolean,
+        val rolledBack: Boolean,
+        val statusLabel: String,
+        val targetApkNames: List<String>,
+        val addedEntries: List<AppliedApkEntryRecord>,
+        val replacedEntries: List<AppliedApkEntryRecord>,
+        val removedEntries: List<String>,
+        val signatureVerified: Boolean,
+        val signatureSummary: String,
+        val integrityVerified: Boolean,
+        val integritySummary: String,
+        val errorDiagnostics: String? = null
+    )
+
+    private val lastPatchOutcomeByPkg = LinkedHashMap<String, LauncherPatchOutcome>()
 
     private val executor = Executors.newSingleThreadExecutor()
     private lateinit var palette: AsaThemePalette
@@ -1204,6 +1223,193 @@ class MainActivity : Activity() {
             })
         }
 
+        // 3a. Pre-Patch Plan & Verification Summary (Before Patching)
+        val enabledMatchIds = enabledRecs.map { it.moduleId to it.versionCode }.toSet()
+        val enabledMatches = matches.filter { (it.record.moduleId to it.record.versionCode) in enabledMatchIds }
+        val plannedAdded = enabledMatches.flatMap { it.addEntries }
+        val plannedReplaced = enabledMatches.flatMap { it.replaceEntries }
+        val plannedRemoved = enabledMatches.flatMap { it.removeEntrySpecs }
+        val baselineApkNames = insp?.splits?.map { it.fileName }?.ifEmpty { listOf("base.apk") } ?: listOf("base.apk")
+        val latestOutcome = lastPatchOutcomeByPkg[pkg]
+
+        if (enabledRecs.isNotEmpty()) {
+            tabContentContainer.addView(sectionHeader("RENCANA PATCH & VERIFIKASI (PRE-PATCH)"))
+            tabContentContainer.addView(makeCard().apply {
+                val preStatus = when {
+                    latestOutcome != null && !latestOutcome.success -> "Patch Gagal (Rollback Aman)"
+                    hasSavedReady -> "Hasil Patch Tersedia (Siap Dipasang)"
+                    eval.canPatch && hasSourceToPatch -> "Siap Dipatch (${enabledRecs.size} Modul)"
+                    else -> "Terblokir (${eval.status.labelId})"
+                }
+                val (psFg, psBg) = when {
+                    latestOutcome != null && !latestOutcome.success -> palette.roseFg to palette.roseBg
+                    hasSavedReady || (eval.canPatch && hasSourceToPatch) -> palette.emeraldFg to palette.emeraldBg
+                    else -> palette.amberFg to palette.amberBg
+                }
+                addView(statusPill("Patch Status: $preStatus", psFg, psBg).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(8) }
+                })
+                addView(infoRow("Target APK", baselineApkNames.joinToString(", ")))
+                val baseSigOk = insp?.signing?.verified == true
+                val sigSchemes = buildList {
+                    if (insp?.signing?.v1Scheme == true) add("v1")
+                    if (insp?.signing?.v2Scheme == true) add("v2")
+                    if (insp?.signing?.v3Scheme == true) add("v3")
+                }.joinToString("/").ifEmpty { "n/a" }
+                addView(
+                    infoRow(
+                        "Signature Verification",
+                        if (baseSigOk) "Baseline Valid ($sigSchemes) • Ed25519 Modul OK" else "Re-sign dengan Kunci Asa Forge"
+                    )
+                )
+                addView(infoRow("Integrity Verification", "SHA-256 & 16KB ELF / DEX4B diverifikasi saat patch"))
+                addView(infoRow("Files Added", "${plannedAdded.size} file"))
+                for (item in plannedAdded.take(6)) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  + [${item.targetApk}] → ${item.destinationPath}"
+                        textSize = 10.5f
+                        setTextColor(palette.emeraldFg)
+                        setPadding(0, dp(1), 0, 0)
+                    })
+                }
+                if (plannedAdded.size > 6) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  ... +${plannedAdded.size - 6} file ditambahkan lainnya"
+                        textSize = 10f
+                        setTextColor(palette.textMuted)
+                    })
+                }
+                addView(infoRow("Files Replaced", "${plannedReplaced.size} file"))
+                for (item in plannedReplaced.take(6)) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  ↻ [${item.targetApk}] → ${item.destinationPath}"
+                        textSize = 10.5f
+                        setTextColor(palette.infoFg)
+                        setPadding(0, dp(1), 0, 0)
+                    })
+                }
+                if (plannedReplaced.size > 6) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  ... +${plannedReplaced.size - 6} file diganti lainnya"
+                        textSize = 10f
+                        setTextColor(palette.textMuted)
+                    })
+                }
+                addView(infoRow("Files Removed", "${plannedRemoved.size} file"))
+                for (item in plannedRemoved.take(6)) {
+                    val targetLbl = item.targetApk ?: "base/splits"
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  − [$targetLbl] → ${item.destinationPath}"
+                        textSize = 10.5f
+                        setTextColor(palette.amberFg)
+                        setPadding(0, dp(1), 0, 0)
+                    })
+                }
+                if (plannedRemoved.size > 6) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  ... +${plannedRemoved.size - 6} file dihapus lainnya"
+                        textSize = 10f
+                        setTextColor(palette.textMuted)
+                    })
+                }
+            })
+        }
+
+        // 3b. Post-Patch Result & Error Diagnostics Card (After Patching or On Failure/Rollback)
+        val diskPostOutcome = if (latestOutcome == null && hasSavedReady) {
+            runCatching {
+                val savedSplits = SplitApkManager.resolveFromDirectory(savedSignedDir)
+                val pm = ApkInspector.readPatchManifest(savedSplits.baseApk)
+                val hv = ApkInspector.verifyPatchedPayloadHashes(savedSplits)
+                val sig = ApkInspector.verifySigning(savedSplits.baseApk)
+                val schemes = buildList {
+                    if (sig.v1Scheme) add("v1")
+                    if (sig.v2Scheme) add("v2")
+                    if (sig.v3Scheme) add("v3")
+                }.joinToString("/").ifEmpty { "n/a" }
+                LauncherPatchOutcome(
+                    packageName = pkg,
+                    success = sig.verified && hv.allMatched,
+                    rolledBack = false,
+                    statusLabel = if (sig.verified && hv.allMatched) "PATCH_SUCCESS" else "VERIFY_WARNING",
+                    targetApkNames = savedSplits.allApks.map { it.name },
+                    addedEntries = pm?.addedEntries ?: emptyList(),
+                    replacedEntries = pm?.replacedEntries ?: emptyList(),
+                    removedEntries = pm?.removedEntries ?: emptyList(),
+                    signatureVerified = sig.verified,
+                    signatureSummary = if (sig.verified) "Verified ($schemes) • ${sig.signerCertSha256?.take(17) ?: "ok"}..." else "Failed: ${sig.errors.joinToString("; ")}",
+                    integrityVerified = hv.allMatched,
+                    integritySummary = if (hv.allMatched) "INTEGRITY_OK (${hv.matchedCount}/${hv.totalChecked} SHA-256)" else "INTEGRITY_MISMATCH (${hv.matchedCount}/${hv.totalChecked})",
+                    errorDiagnostics = if (!sig.verified || !hv.allMatched) {
+                        "SigErrors=${sig.errors}; Missing=${hv.missingEntries}; Mismatched=${hv.mismatchedEntries}"
+                    } else null
+                )
+            }.getOrNull()
+        } else null
+
+        val postOutcome = latestOutcome ?: diskPostOutcome
+        if (postOutcome != null) {
+            tabContentContainer.addView(sectionHeader("HASIL PATCH & DIAGNOSTIK (POST-PATCH)"))
+            tabContentContainer.addView(makeCard().apply {
+                val (stFg, stBg) = if (postOutcome.success) palette.emeraldFg to palette.emeraldBg else palette.roseFg to palette.roseBg
+                val statusText = if (postOutcome.rolledBack) "${postOutcome.statusLabel} • ROLLBACK AMAN" else postOutcome.statusLabel
+                addView(statusPill("Patch Status: $statusText", stFg, stBg).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(8) }
+                })
+                addView(infoRow("Target APK", postOutcome.targetApkNames.joinToString(", ").ifEmpty { "base.apk" }))
+                addView(infoRow("Signature Verification", postOutcome.signatureSummary))
+                addView(infoRow("Integrity Verification", postOutcome.integritySummary))
+                addView(infoRow("Files Added", "${postOutcome.addedEntries.size} file"))
+                for (rec in postOutcome.addedEntries.take(8)) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  + [${rec.targetApk}] → ${rec.destinationPath} (${ApkInspectionReportExporter.formatBytes(rec.sizeBytes)})"
+                        textSize = 10.5f
+                        setTextColor(palette.emeraldFg)
+                        setPadding(0, dp(1), 0, 0)
+                    })
+                }
+                addView(infoRow("Files Replaced", "${postOutcome.replacedEntries.size} file"))
+                for (rec in postOutcome.replacedEntries.take(8)) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  ↻ [${rec.targetApk}] → ${rec.destinationPath} (${ApkInspectionReportExporter.formatBytes(rec.sizeBytes)})"
+                        textSize = 10.5f
+                        setTextColor(palette.infoFg)
+                        setPadding(0, dp(1), 0, 0)
+                    })
+                }
+                addView(infoRow("Files Removed", "${postOutcome.removedEntries.size} file"))
+                for (rem in postOutcome.removedEntries.take(8)) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "  − $rem"
+                        textSize = 10.5f
+                        setTextColor(palette.amberFg)
+                        setPadding(0, dp(1), 0, 0)
+                    })
+                }
+                if (!postOutcome.errorDiagnostics.isNullOrBlank()) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "Error Diagnostics:\n${postOutcome.errorDiagnostics}" +
+                            if (postOutcome.rolledBack) "\nRollback otomatis aktif: output APK sebelumnya tetap aman." else ""
+                        textSize = 11f
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(palette.roseFg)
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = roundedBox(palette.roseBg, palette.strokeSubtle, 10)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = dp(8) }
+                    })
+                }
+            })
+        }
+
         tabContentContainer.addView(sectionHeader("AKSI"))
         tabContentContainer.addView(makeCard().apply {
             if (eval.canPatch && hasSourceToPatch && enabledRecs.isNotEmpty()) {
@@ -1344,11 +1550,13 @@ class MainActivity : Activity() {
                 val installedSplit = if (entry.isInstalled && entry.isPatchedByAsaForge) {
                     InstalledPackageHelper.findInstalledSplitSet(this, pkg)
                 } else null
-                val candidateBase = installedSplit?.baseApk
-                    ?: File(savedOutputDirFor(pkg), "signed/base.apk").takeIf { it.exists() }
+                val candidateSplitSet = installedSplit
+                    ?: File(savedOutputDirFor(pkg), "signed").takeIf { File(it, "base.apk").exists() }
+                        ?.let { SplitApkManager.resolveFromDirectory(it) }
                     ?: error("APK hasil patch tidak ditemukan untuk $pkg.")
+                val candidateBase = candidateSplitSet.baseApk
                 val manifest = ApkInspector.readPatchManifest(candidateBase)
-                val hashResult = ApkInspector.verifyPatchedPayloadHashes(candidateBase)
+                val hashResult = ApkInspector.verifyPatchedPayloadHashes(candidateSplitSet)
                 Triple(candidateBase, manifest, hashResult)
             }
             runOnUiThread {
@@ -1371,8 +1579,20 @@ class MainActivity : Activity() {
                                     appendLine("• ${ms.moduleId} v${ms.version} (vc${ms.versionCode}) [${ms.publisherTrustLevel}]")
                                 }
                             }
+                            if (manifest.addedEntries.isNotEmpty()) {
+                                appendLine("\nFiles Added (${manifest.addedEntries.size}):")
+                                for (add in manifest.addedEntries) {
+                                    appendLine("• [${add.targetApk}] → ${add.destinationPath}")
+                                }
+                            }
+                            if (manifest.replacedEntries.isNotEmpty()) {
+                                appendLine("\nFiles Replaced (${manifest.replacedEntries.size}):")
+                                for (rep in manifest.replacedEntries) {
+                                    appendLine("• [${rep.targetApk}] → ${rep.destinationPath}")
+                                }
+                            }
                             if (manifest.removedEntries.isNotEmpty()) {
-                                appendLine("\nFile Dihapus oleh .afmod (${manifest.removedEntries.size}):")
+                                appendLine("\nFiles Removed (${manifest.removedEntries.size}):")
                                 for (rem in manifest.removedEntries) {
                                     appendLine("• $rem")
                                 }
@@ -1782,8 +2002,30 @@ class MainActivity : Activity() {
                         setPadding(0, dp(3), 0, 0)
                     })
                 }
+                if (pm.addedEntries.isNotEmpty()) {
+                    addView(infoRow("Files Added (.afmod)", "${pm.addedEntries.size} file"))
+                    for (add in pm.addedEntries.take(8)) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = "  + [${add.targetApk}] → ${add.destinationPath}"
+                            textSize = 10.5f
+                            setTextColor(palette.emeraldFg)
+                            setPadding(0, dp(1), 0, 0)
+                        })
+                    }
+                }
+                if (pm.replacedEntries.isNotEmpty()) {
+                    addView(infoRow("Files Replaced (.afmod)", "${pm.replacedEntries.size} file"))
+                    for (rep in pm.replacedEntries.take(8)) {
+                        addView(TextView(this@MainActivity).apply {
+                            text = "  ↻ [${rep.targetApk}] → ${rep.destinationPath}"
+                            textSize = 10.5f
+                            setTextColor(palette.infoFg)
+                            setPadding(0, dp(1), 0, 0)
+                        })
+                    }
+                }
                 if (pm.removedEntries.isNotEmpty()) {
-                    addView(infoRow("File Dihapus (.afmod)", "${pm.removedEntries.size} file"))
+                    addView(infoRow("Files Removed (.afmod)", "${pm.removedEntries.size} file"))
                     for (rem in pm.removedEntries.take(8)) {
                         addView(TextView(this@MainActivity).apply {
                             text = "  − $rem"
@@ -1946,11 +2188,31 @@ class MainActivity : Activity() {
                         textSize = 11f
                         setTextColor(palette.textMuted)
                     })
+                    if (m.addEntries.isNotEmpty()) {
+                        val preview = m.addEntries.take(2).joinToString(", ") { "[${it.targetApk}] ${it.destinationPath}" }
+                        val extra = if (m.addEntries.size > 2) " +${m.addEntries.size - 2}" else ""
+                        addView(TextView(this@MainActivity).apply {
+                            text = "Files added (${m.addEntries.size}): $preview$extra"
+                            textSize = 10.5f
+                            setTextColor(palette.emeraldFg)
+                            setPadding(0, dp(2), 0, 0)
+                        })
+                    }
+                    if (m.replaceEntries.isNotEmpty()) {
+                        val preview = m.replaceEntries.take(2).joinToString(", ") { "[${it.targetApk}] ${it.destinationPath}" }
+                        val extra = if (m.replaceEntries.size > 2) " +${m.replaceEntries.size - 2}" else ""
+                        addView(TextView(this@MainActivity).apply {
+                            text = "Files replaced (${m.replaceEntries.size}): $preview$extra"
+                            textSize = 10.5f
+                            setTextColor(palette.infoFg)
+                            setPadding(0, dp(2), 0, 0)
+                        })
+                    }
                     if (m.removeEntries.isNotEmpty()) {
                         val preview = m.removeEntries.take(2).joinToString(", ")
                         val extra = if (m.removeEntries.size > 2) " +${m.removeEntries.size - 2}" else ""
                         addView(TextView(this@MainActivity).apply {
-                            text = "Hapus file APK (${m.removeEntries.size}): $preview$extra"
+                            text = "Files removed (${m.removeEntries.size}): $preview$extra"
                             textSize = 10.5f
                             setTextColor(palette.amberFg)
                             setPadding(0, dp(2), 0, 0)
@@ -2842,12 +3104,45 @@ class MainActivity : Activity() {
 
                 val signerMatches = installedReport != null &&
                     installedReport.signing.signerCertSha256.equals(result.signerCertSha256, ignoreCase = true)
+                val hv = result.payloadHashVerification
+                val baseSig = result.signingSummariesByApk["base.apk"]
+                val sigSchemes = buildList {
+                    if (baseSig?.v1Scheme == true) add("v1")
+                    if (baseSig?.v2Scheme == true) add("v2")
+                    if (baseSig?.v3Scheme == true) add("v3")
+                }.joinToString("/").ifEmpty { "v2/v3" }
+                val outcome = LauncherPatchOutcome(
+                    packageName = pkg,
+                    success = result.verifiedByApkVerifier && (hv?.allMatched != false),
+                    rolledBack = false,
+                    statusLabel = "PATCH_SUCCESS",
+                    targetApkNames = result.targetApkNames.ifEmpty { result.signedSplitSet.allApks.map { it.name } },
+                    addedEntries = result.addedEntries,
+                    replacedEntries = result.replacedEntries,
+                    removedEntries = result.removedEntries,
+                    signatureVerified = result.verifiedByApkVerifier,
+                    signatureSummary = if (result.verifiedByApkVerifier) {
+                        "Verified ($sigSchemes) • ${result.signerCertSha256.take(17)}..."
+                    } else {
+                        "Verification Failed"
+                    },
+                    integrityVerified = hv?.allMatched == true,
+                    integritySummary = if (hv != null) {
+                        val st = if (hv.allMatched) "INTEGRITY_OK" else "INTEGRITY_MISMATCH"
+                        "$st (${hv.matchedCount}/${hv.totalChecked} SHA-256)"
+                    } else {
+                        "Verified"
+                    },
+                    errorDiagnostics = null
+                )
                 logLine(
                     "PATCH_SAVED_OK splits=${result.signedSplitSet.allApks.size} bridge=${result.bridgeDexName} " +
-                        "mods=${result.moduleDexById} verified=${result.verifiedByApkVerifier}"
+                        "mods=${result.moduleDexById} add=${result.addedEntries.size} rep=${result.replacedEntries.size} " +
+                        "rem=${result.removedEntries.size} verified=${result.verifiedByApkVerifier}"
                 )
 
                 runOnUiThread {
+                    lastPatchOutcomeByPkg[pkg] = outcome
                     loadingOverlay.dismiss()
                     val msg = if (signerMatches || installed == null) {
                         "$label siap dipasang."
@@ -2859,10 +3154,27 @@ class MainActivity : Activity() {
                 }
             } catch (e: Exception) {
                 logLine("PATCH_ERROR: ${e.javaClass.simpleName}: ${e.message}")
+                val failOutcome = LauncherPatchOutcome(
+                    packageName = pkg,
+                    success = false,
+                    rolledBack = true,
+                    statusLabel = "PATCH_FAILED",
+                    targetApkNames = listOf("base.apk"),
+                    addedEntries = emptyList(),
+                    replacedEntries = emptyList(),
+                    removedEntries = emptyList(),
+                    signatureVerified = false,
+                    signatureSummary = "Dibatalkan (Rollback)",
+                    integrityVerified = false,
+                    integritySummary = "Dibatalkan (Rollback)",
+                    errorDiagnostics = "${e.javaClass.simpleName}: ${e.message ?: "Gagal memproses modul."}"
+                )
                 runOnUiThread {
+                    lastPatchOutcomeByPkg[pkg] = failOutcome
                     loadingOverlay.dismiss()
                     val msg = e.message ?: "Gagal memproses modul."
                     showBanner(msg, palette.roseFg, R.drawable.ic_info, BANNER_ERROR_DISMISS_MS)
+                    renderActiveTab()
                 }
             }
         }

@@ -370,6 +370,74 @@ jobs:
           "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_external/signed/base.apk"
           "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_external/signed/base.apk"
 
+          # E2E 4 (v2.2.3): Real Sandbox APK Targeted addEntries + replaceEntries + removeEntries + 16KB Alignment + Integrity Verification!
+          echo "=== v2.2.3 Real Sandbox APK Entry Ops E2E (addEntries / replaceEntries / removeEntries) ==="
+          mkdir -p "${ROOT}/build/ci_afmod/v223_ops" "${ROOT}/build/ci_afmod/out_v223_ops"
+          printf '{"v223":true,"customDestination":true}\n' > "${ROOT}/build/ci_afmod/v223_ops/custom_cfg.json"
+          printf 'ASA_FORGE_V223_ARCHIVE_ROOT_FILE\n' > "${ROOT}/build/ci_afmod/v223_ops/root_note.txt"
+          printf -- '-- Replaced world_sim.lua by Asa Forge v2.2.3 replaceEntries E2E\nreturn { version = "2.2.3-e2e" }\n' > "${ROOT}/build/ci_afmod/v223_ops/replaced_world_sim.lua"
+          REMOVE_CANDIDATE=$(python3 - << 'PY'
+          import zipfile
+          with zipfile.ZipFile("targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk") as z:
+              names = z.namelist()
+              for cand in ("META-INF/com/android/build/gradle/app-metadata.properties", "DebugProbesKt.bin"):
+                  if cand in names:
+                      print(cand)
+                      break
+              else:
+                  # Fallback to any non-critical META-INF/services or .properties file
+                  for n in names:
+                      if n.endswith(".properties") and not n.startswith("META-INF/MANIFEST"):
+                          print(n)
+                          break
+          PY
+          )
+          echo "Selected real sandbox removable entry: ${REMOVE_CANDIDATE}"
+          REMOVE_FLAG=""
+          if [ -n "${REMOVE_CANDIDATE}" ]; then
+            REMOVE_FLAG="--remove-entries ${REMOVE_CANDIDATE}"
+          fi
+          gradle :asa-core:runCli --args="build-afmod-v2 \
+            --scopes LOCAL_GAMEPLAY,UI_CUSTOMIZATION,OFFLINE_QOL \
+            --add-entry assets/custom_v223/config.json=${ROOT}/build/ci_afmod/v223_ops/custom_cfg.json \
+            --add-entry custom_root_v223.txt=${ROOT}/build/ci_afmod/v223_ops/root_note.txt \
+            --add-entry lib/arm64-v8a/libasa_hello.so=${ROOT}/build/ci_afmod/raw/libasa_hello.so \
+            --replace-entry assets/sim/world_sim.lua=${ROOT}/build/ci_afmod/v223_ops/replaced_world_sim.lua \
+            ${REMOVE_FLAG} \
+            com.asaforge.mod.v223_entry_ops V223_Entry_Ops_E2E 1.0.0 100 com.asaforge.sandbox.lua com.asaforge.samples.forgekit.ForgeKitModule \
+            ${ROOT}/build/ci_afmod/raw/forgekit.dex - - - - OVERLAY_UI,ASSETS \
+            ${PRIV} ${PUB} ${ROOT}/build/ci_afmod/dist/mod-v223-entry-ops-1.0.0.afmod"
+          gradle :asa-core:runCli --args="verify-afmod ${CLI_TRUST_FLAG} ${ROOT}/build/ci_afmod/dist/mod-v223-entry-ops-1.0.0.afmod"
+          gradle :asa-core:runCli --args="patch-afmod ${CLI_TRUST_FLAG} \
+            --bridge-so ${ROOT}/build/ci_afmod/raw/libasa_bridge_native.so \
+            ${ROOT}/targets/sandbox-lua/build/outputs/apk/debug/sandbox-lua-debug.apk \
+            ${ROOT}/build/ci_afmod/raw/bridge.dex \
+            ${ROOT}/build/ci_afmod/out_v223_ops \
+            ${ROOT}/build/ci_afmod/ci_local.p12 \
+            ${ROOT}/build/ci_afmod/dist/mod-v223-entry-ops-1.0.0.afmod"
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --min-sdk-version 28 --verbose "${ROOT}/build/ci_afmod/out_v223_ops/signed/base.apk"
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -v -P 16 4 "${ROOT}/build/ci_afmod/out_v223_ops/signed/base.apk"
+          REMOVE_CANDIDATE="${REMOVE_CANDIDATE}" python3 - << 'PY'
+          import json, os, zipfile
+          apk = "build/ci_afmod/out_v223_ops/signed/base.apk"
+          rem = os.environ.get("REMOVE_CANDIDATE", "")
+          with zipfile.ZipFile(apk) as z:
+              assert json.loads(z.read("assets/custom_v223/config.json"))["v223"] is True
+              assert b"ASA_FORGE_V223_ARCHIVE_ROOT_FILE" in z.read("custom_root_v223.txt")
+              so_info = z.getinfo("lib/arm64-v8a/libasa_hello.so")
+              assert so_info.compress_type == zipfile.ZIP_STORED, "Added .so must be stored uncompressed"
+              assert b"2.2.3-e2e" in z.read("assets/sim/world_sim.lua")
+              if rem:
+                  assert rem not in z.namelist(), f"Removed entry {rem} must be absent"
+              pm = json.loads(z.read("assets/asaforge/patch-manifest.json"))
+              assert pm["schemaVersion"] == 2
+              assert len(pm["addedEntries"]) == 3
+              assert len(pm["replacedEntries"]) == 1
+              if rem:
+                  assert rem in pm["removedEntries"]
+          print("V223_REAL_SANDBOX_ENTRY_OPS_E2E=PASS")
+          PY
+
           # Security Audit on Asa Forge Launcher
           if "${ANDROID_HOME}/build-tools/36.0.0/aapt2" dump permissions "${ROOT}/asa-launcher/build/outputs/apk/release/asa-launcher-release.apk" | grep -qE "android.permission.INTERNET|android.permission.QUERY_ALL_PACKAGES"; then
             echo "ERROR: Prohibited INTERNET or QUERY_ALL_PACKAGES permission detected!"

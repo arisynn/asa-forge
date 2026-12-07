@@ -195,7 +195,7 @@ object Elf16KbValidator {
  */
 object StrictJsonParser {
 
-    fun parseObject(rawUtf8Bytes: ByteArray): Map<String, Any?> {
+    fun parseAny(rawUtf8Bytes: ByteArray): Any? {
         val decoder = StandardCharsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
@@ -210,6 +210,11 @@ object StrictJsonParser {
         if (!parser.eof()) {
             throw StrictJsonException("Trailing non-whitespace characters at offset ${parser.pos}.")
         }
+        return value
+    }
+
+    fun parseObject(rawUtf8Bytes: ByteArray): Map<String, Any?> {
+        val value = parseAny(rawUtf8Bytes)
         @Suppress("UNCHECKED_CAST")
         return value as? Map<String, Any?>
             ?: throw StrictJsonException("Top-level JSON value must be an object.")

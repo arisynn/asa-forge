@@ -109,6 +109,13 @@ data class ModuleSignatureRecord(
     val publisherTrustLevel: String
 )
 
+data class AppliedApkEntryRecord(
+    val targetApk: String,
+    val destinationPath: String,
+    val sha256: String = "",
+    val sizeBytes: Long = 0L
+)
+
 data class PatchManifestSummary(
     val schemaVersion: Int,
     val patchedAtUtc: String,
@@ -126,6 +133,8 @@ data class PatchManifestSummary(
     val moduleSignatures: List<ModuleSignatureRecord>,
     val payloadHashes: Map<String, String>,
     val hasDiagnosticsConfig: Boolean = false,
+    val addedEntries: List<AppliedApkEntryRecord> = emptyList(),
+    val replacedEntries: List<AppliedApkEntryRecord> = emptyList(),
     val removedEntries: List<String> = emptyList()
 )
 
@@ -246,5 +255,10 @@ data class MultiModulePatchResult(
     val outputSha256ByName: Map<String, String>,
     val signerCertSha256: String,
     val verifiedByApkVerifier: Boolean,
-    val removedEntries: List<String> = emptyList()
+    val addedEntries: List<AppliedApkEntryRecord> = emptyList(),
+    val replacedEntries: List<AppliedApkEntryRecord> = emptyList(),
+    val removedEntries: List<String> = emptyList(),
+    val payloadHashVerification: PayloadHashVerificationResult? = null,
+    val targetApkNames: List<String> = emptyList(),
+    val signingSummariesByApk: Map<String, SigningInfoSummary> = emptyMap()
 )

@@ -7,6 +7,7 @@ package com.asaforge.core.inspector
 import com.android.apksig.ApkVerifier
 import com.asaforge.core.model.ApkEntrySummary
 import com.asaforge.core.model.ApkInspectionReport
+import com.asaforge.core.model.AppliedApkEntryRecord
 import com.asaforge.core.model.ManifestSummary
 import com.asaforge.core.model.ModuleSignatureRecord
 import com.asaforge.core.model.NativeLibInfo
@@ -68,7 +69,7 @@ object ApkInspector {
         val deployedIds = deployedVersions.keys.toList()
         val patchManifest = readPatchManifest(splitSet.baseApk)
         val payloadHashVerification = if (patchManifest != null) {
-            verifyPatchedPayloadHashes(splitSet.baseApk)
+            verifyPatchedPayloadHashes(splitSet)
         } else {
             null
         }
@@ -173,6 +174,22 @@ object ApkInspector {
                 for ((k, v) in hashesRaw) {
                     if (v is String) payloadHashes[k] = v
                 }
+                fun parseAppliedList(key: String): List<AppliedApkEntryRecord> {
+                    val rawList = root[key] as? List<*> ?: return emptyList()
+                    return rawList.mapNotNull { item ->
+                        @Suppress("UNCHECKED_CAST")
+                        val obj = item as? Map<String, Any?> ?: return@mapNotNull null
+                        val dest = obj["destinationPath"] as? String ?: return@mapNotNull null
+                        AppliedApkEntryRecord(
+                            targetApk = obj["targetApk"] as? String ?: "base.apk",
+                            destinationPath = dest,
+                            sha256 = obj["sha256"] as? String ?: "",
+                            sizeBytes = (obj["sizeBytes"] as? Number)?.toLong() ?: 0L
+                        )
+                    }
+                }
+                val addedEntries = parseAppliedList("addedEntries")
+                val replacedEntries = parseAppliedList("replacedEntries")
                 val removedEntries = (root["removedEntries"] as? List<*>)
                     ?.mapNotNull { it as? String }
                     ?: emptyList()
@@ -193,6 +210,8 @@ object ApkInspector {
                     moduleSignatures = modSigs,
                     payloadHashes = payloadHashes,
                     hasDiagnosticsConfig = zip.getEntry(DIAGNOSTICS_CONFIG_ASSET) != null,
+                    addedEntries = addedEntries,
+                    replacedEntries = replacedEntries,
                     removedEntries = removedEntries
                 )
             }
@@ -200,7 +219,14 @@ object ApkInspector {
     }
 
     fun verifyPatchedPayloadHashes(baseApk: File): PayloadHashVerificationResult {
-        val manifest = readPatchManifest(baseApk)
+        val siblingSplits = baseApk.parentFile?.listFiles { f ->
+            f.isFile && f.name.endsWith(".apk", ignoreCase = true) && f.name != baseApk.name
+        }?.toList() ?: emptyList()
+        return verifyPatchedPayloadHashes(SplitSet(baseApk = baseApk, splitApks = siblingSplits))
+    }
+
+    fun verifyPatchedPayloadHashes(splitSet: SplitSet): PayloadHashVerificationResult {
+        val manifest = readPatchManifest(splitSet.baseApk)
             ?: return PayloadHashVerificationResult(hasManifest = false, totalChecked = 0, matchedCount = 0)
         if (manifest.payloadHashes.isEmpty()) {
             return PayloadHashVerificationResult(hasManifest = true, totalChecked = 0, matchedCount = 0)
@@ -208,11 +234,40 @@ object ApkInspector {
         val missing = mutableListOf<String>()
         val mismatched = mutableListOf<String>()
         var matched = 0
-        ZipFile(baseApk).use { zip ->
-            for ((entryPath, expectedHex) in manifest.payloadHashes) {
+
+        val splitsByName = splitSet.splitApks.associateBy { it.name }
+        val openedZips = LinkedHashMap<File, ZipFile>()
+        try {
+            fun zipFor(file: File): ZipFile = openedZips.getOrPut(file) { ZipFile(file) }
+
+            for ((rawKey, expectedHex) in manifest.payloadHashes) {
+                val colonIdx = rawKey.indexOf(':')
+                val targetFile: File?
+                val entryPath: String
+                if (colonIdx > 0) {
+                    val splitFileName = rawKey.substring(0, colonIdx)
+                    entryPath = rawKey.substring(colonIdx + 1)
+                    targetFile = if (splitFileName.equals("base.apk", ignoreCase = true) ||
+                        splitFileName.equals(splitSet.baseApk.name, ignoreCase = true)
+                    ) {
+                        splitSet.baseApk
+                    } else {
+                        splitsByName[splitFileName]
+                            ?: splitSet.splitApks.firstOrNull { it.name.equals(splitFileName, ignoreCase = true) }
+                    }
+                } else {
+                    targetFile = splitSet.baseApk
+                    entryPath = rawKey
+                }
+
+                if (targetFile == null || !targetFile.exists()) {
+                    missing += rawKey
+                    continue
+                }
+                val zip = zipFor(targetFile)
                 val entry = zip.getEntry(entryPath)
                 if (entry == null) {
-                    missing += entryPath
+                    missing += rawKey
                     continue
                 }
                 val digest = MessageDigest.getInstance("SHA-256")
@@ -228,9 +283,11 @@ object ApkInspector {
                 if (actualHex.equals(expectedHex, ignoreCase = true)) {
                     matched++
                 } else {
-                    mismatched += entryPath
+                    mismatched += rawKey
                 }
             }
+        } finally {
+            openedZips.values.forEach { runCatching { it.close() } }
         }
         return PayloadHashVerificationResult(
             hasManifest = true,

@@ -1,4 +1,4 @@
-# Panduan Membuat `.aftarget` & `.afmod` — Asa Forge v2.0.0
+# Panduan Membuat `.aftarget` & `.afmod` — Asa Forge v2.2.3
 
 > Panduan praktis untuk **developer manusia** maupun **AI coding agent**.  
 > Seluruh alur dirancang agar modul dapat dipasang di Asa Forge **tanpa pernah rebuild Launcher APK** (*Zero-Rebuild*).
@@ -262,6 +262,87 @@ AsaForgeCli build-afmod-v2 \
   publisher_pub.spki.der \
   mod-mygame-toolkit-1.0.0.afmod
 ```
+
+### 5.4 Operasi Entri APK Target: `addEntries`, `replaceEntries`, & `removeEntries` (v2.2.3+)
+
+Mulai **v2.2.3**, `.afmod` mendukung penambahan, penggantian, dan penghapusan file secara langsung ke **path tujuan spesifik** di dalam `base.apk` maupun split APK (tidak terbatas di folder internal `assets/asaforge/modules/...`):
+
+- **`--add-entry <[targetApk::]destinationPath=localFile>`** (bisa diulang): menambahkan file baru ke path tujuan (gagal jika file sudah ada di APK target).
+- **`--replace-entry <[targetApk::]destinationPath=localFile>`** (bisa diulang): mengganti file yang sudah ada di path tujuan (gagal jika file tidak ditemukan di APK target).
+- **`--remove-entries <csv>`** / **`--remove-entry <[targetApk::]destinationPath>`**: menghapus file dari APK (maks. 100 entri; jika `targetApk::` tidak ditulis, berlaku pada base & split yang cocok).
+- **`--entry-ops-json <file.json>`**: memuat daftar `addEntries`, `replaceEntries`, dan `removeEntries` dari satu file JSON authoring.
+
+**Contoh CLI (`build-afmod-v2`):**
+```bash
+AsaForgeCli build-afmod-v2 \
+  --scopes LOCAL_GAMEPLAY,UI_CUSTOMIZATION,OFFLINE_QOL \
+  --compat-versions any \
+  --add-entry assets/custom/balance.json=./payloads/balance.json \
+  --add-entry classes2.dex=./payloads/extra.dex \
+  --add-entry lib/arm64-v8a/libcustom_ext.so=./payloads/libcustom_ext.so \
+  --add-entry split_config.arm64_v8a.apk::res/raw/extra_clip.bin=./payloads/extra_clip.bin \
+  --replace-entry assets/config/default.json=./payloads/patched_default.json \
+  --replace-entry split_config.arm64_v8a.apk::lib/arm64-v8a/libfeature.so=./payloads/libfeature_16k.so \
+  --remove-entries assets/obsolete.png,split_config.arm64_v8a.apk::res/raw/unused.bin \
+  org.example.mod.toolkit My_Game_Toolkit 1.0.0 1 org.example.mygame \
+  org.example.mod.toolkit.MyToolkitModule ./out_dex/classes.dex - - - - OVERLAY_UI,ASSETS \
+  publisher_priv.pkcs8.der publisher_pub.spki.der mod-mygame-toolkit-1.0.0.afmod
+```
+
+**Contoh `manifest.json` di dalam `.afmod` (Schema v2, v2.2.3+):**
+```json
+{
+  "schemaVersion": 2,
+  "moduleId": "org.example.mod.toolkit",
+  "name": "My Game Toolkit",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "author": "Asa Forge Author",
+  "publisherId": "example-pub",
+  "description": "Adds, replaces, and removes targeted APK entries safely.",
+  "minAsaApiVersion": 2,
+  "maxAsaApiVersion": 3,
+  "target": { "packageName": "org.example.mygame", "compatibleVersionCodes": [] },
+  "supportedAbis": ["arm64-v8a"],
+  "requestedCapabilities": ["OVERLAY_UI", "ASSETS"],
+  "modificationScopes": ["LOCAL_GAMEPLAY", "UI_CUSTOMIZATION", "OFFLINE_QOL"],
+  "addEntries": [
+    {
+      "targetApk": "base.apk",
+      "destinationPath": "assets/custom/balance.json",
+      "payloadPath": "apk_entries/add/0000_balance.json",
+      "size": 48,
+      "sha256": "<sha256-hex>"
+    }
+  ],
+  "replaceEntries": [
+    {
+      "targetApk": "split_config.arm64_v8a.apk",
+      "destinationPath": "lib/arm64-v8a/libfeature.so",
+      "payloadPath": "apk_entries/replace/0000_libfeature.so",
+      "size": 65536,
+      "sha256": "<sha256-hex>"
+    }
+  ],
+  "removeEntries": [
+    "assets/obsolete.png",
+    { "targetApk": "split_config.arm64_v8a.apk", "destinationPath": "res/raw/unused.bin" }
+  ],
+  "entrypoint": { "moduleClass": "org.example.mod.toolkit.MyToolkitModule", "nativeLibraries": [] },
+  "dependencies": [],
+  "payloads": [
+    { "path": "dex/module.dex", "type": "DEX", "size": 4096, "sha256": "<sha256-hex>" },
+    { "path": "apk_entries/add/0000_balance.json", "type": "APK_ADD", "size": 48, "sha256": "<sha256-hex>" },
+    { "path": "apk_entries/replace/0000_libfeature.so", "type": "APK_REPLACE", "size": 65536, "sha256": "<sha256-hex>" }
+  ]
+}
+```
+
+**Aturan Validasi & Keamanan Otomatis:**
+- Path traversal (`..`, `.`, `//`, `\`, `:`), wildcard (`*`, `?`), karakter kontrol, duplikat path, dan collision antar modul ditolak otomatis.
+- Metadata signature APK lama (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`, `stamp-cert-sha256`) **dilarang** ditambahkan/diganti secara manual; seluruh APK hasil patch selalu dibersihkan dari signature lama dan ditandatangani ulang (v2/v3) oleh `SigningManager`.
+- `.dex` wajib memiliki magic DEX valid & disimpan *uncompressed* (4B aligned); `lib/arm64-v8a/*.so` wajib 16 KB ELF aligned & disimpan *uncompressed* (16 KB aligned); penggantian `AndroidManifest.xml` divalidasi AXML & `packageName`-nya lalu tetap disisipkan `AsaBridgeComponentFactory`; file `.json` divalidasi sintaks UTF-8 JSON.
+- Jika tahap patching, signing, atau verifikasi SHA-256 gagal, **rollback otomatis** menjaga output APK sebelumnya tetap utuh.
 
 **Penjelasan argumen posisi `build-afmod-v2` (15 argumen berurutan):**
 1. `moduleId` — ID unik modul (mis. `org.example.mod.toolkit`)

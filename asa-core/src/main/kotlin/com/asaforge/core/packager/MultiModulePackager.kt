@@ -6,17 +6,22 @@ package com.asaforge.core.packager
 
 import com.asaforge.core.inspector.ApkInspector
 import com.asaforge.core.model.ApkInspectionReport
+import com.asaforge.core.model.AppliedApkEntryRecord
 import com.asaforge.core.model.MultiModulePatchResult
+import com.asaforge.core.model.SigningInfoSummary
 import com.asaforge.core.model.SplitSet
 import com.asaforge.core.signing.SigningManager
 import com.asaforge.guard.policy.TargetRegistryStore
 import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.deps.DependencyResolver
-import com.asaforge.module.format.AfmodRemoveEntryPolicy
+import com.asaforge.module.format.AfmodApkEntryPolicy
+import com.asaforge.module.model.ApkEntryMutation
 import com.asaforge.module.model.AsaModulePayload
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -71,7 +76,7 @@ object MultiModulePackager {
 
         val orderedModules = DependencyResolver.resolveLoadOrder(modules)
 
-        // Unified pre-packaging validation (TargetAuth, package, versionCode, ABI, live trust, 16KB ELF, host base+split .so collisions)
+        // Unified pre-packaging validation (TargetAuth, package, versionCode, ABI, live trust, 16KB ELF, entry ops, collisions)
         PrePackagingValidator.validate(
             baselineInspection = baselineInspection,
             orderedModules = orderedModules,
@@ -82,69 +87,209 @@ object MultiModulePackager {
             targetRegistry = targetRegistry
         )
 
-        if (outputDir.exists()) outputDir.deleteRecursively()
-        outputDir.mkdirs()
-
-        val unsignedDir = File(outputDir, "unsigned").apply { mkdirs() }
-        val signedDir = File(outputDir, "signed").apply { mkdirs() }
-
-        val removeEntriesSet = orderedModules
-            .flatMap { AfmodRemoveEntryPolicy.validateAll(it.removeEntries) }
-            .toSet()
-
-        val splitRemovedEntries = mutableListOf<String>()
-        val unsignedSplits = cleanBaselineSplitSet.splitApks.map { split ->
-            val dst = File(unsignedDir, split.name)
-            val removedInSplit = repackSplitStreaming(split, dst, removeEntriesSet)
-            removedInSplit.forEach { splitRemovedEntries += "${split.name}:$it" }
-            dst
+        // Resolve canonical APK targets ("base.apk" or split.name) for addEntries, replaceEntries, removeEntries
+        val splitSummaryByFileName = baselineInspection.splits.associateBy { it.fileName }
+        fun resolveCanonicalTargetApk(rawTarget: String): String {
+            val clean = rawTarget.trim()
+            if (clean.equals(ApkEntryMutation.DEFAULT_TARGET_APK, ignoreCase = true) ||
+                clean.equals("base", ignoreCase = true) ||
+                clean.equals(cleanBaselineSplitSet.baseApk.name, ignoreCase = true)
+            ) {
+                return ApkEntryMutation.DEFAULT_TARGET_APK
+            }
+            val byFile = cleanBaselineSplitSet.splitApks.firstOrNull { it.name.equals(clean, ignoreCase = true) }
+            if (byFile != null) return byFile.name
+            val bySplitName = cleanBaselineSplitSet.splitApks.firstOrNull { sp ->
+                val sn = splitSummaryByFileName[sp.name]?.splitName
+                !sn.isNullOrBlank() && (sn.equals(clean, ignoreCase = true) || "split_$sn.apk".equals(clean, ignoreCase = true))
+            }
+            if (bySplitName != null) return bySplitName.name
+            throw ApkEntryMutationException("Unable to resolve target APK '$rawTarget' in split set.")
         }
 
-        val unsignedBase = File(unsignedDir, "base.apk")
-        val repackMeta = repackBaseWithModules(
-            inputBaseApk = cleanBaselineSplitSet.baseApk,
-            outputUnsignedApk = unsignedBase,
-            bridgeRuntimeDexBytes = bridgeRuntimeDexBytes,
-            bridgeNativeLibsArm64 = bridgeNativeLibsArm64,
-            orderedModules = orderedModules,
-            baselineInspection = baselineInspection,
-            removeEntriesSet = removeEntriesSet,
-            extraRemovedEntries = splitRemovedEntries
-        )
+        val addByApk = LinkedHashMap<String, MutableMap<String, ApkEntryMutation>>()
+        val replaceByApk = LinkedHashMap<String, MutableMap<String, ApkEntryMutation>>()
+        val removeByApk = LinkedHashMap<String, MutableSet<String>>()
+        val globalRemovals = LinkedHashSet<String>()
 
-        val signedBase = File(signedDir, "base.apk")
-        val signerSha256 = signingManager.signApk(unsignedBase, signedBase)
-        val signedSplits = unsignedSplits.map { unsignedSplit ->
-            val dst = File(signedDir, unsignedSplit.name)
-            signingManager.signApk(unsignedSplit, dst)
-            dst
+        for (mod in orderedModules) {
+            for (add in mod.addEntries) {
+                val apkKey = resolveCanonicalTargetApk(add.targetApk)
+                addByApk.getOrPut(apkKey) { LinkedHashMap() }[add.destinationPath] = add
+            }
+            for (rep in mod.replaceEntries) {
+                val apkKey = resolveCanonicalTargetApk(rep.targetApk)
+                replaceByApk.getOrPut(apkKey) { LinkedHashMap() }[rep.destinationPath] = rep
+            }
+            for (rem in mod.effectiveRemovals()) {
+                if (rem.targetApk.isNullOrBlank()) {
+                    globalRemovals += rem.destinationPath
+                } else {
+                    val apkKey = resolveCanonicalTargetApk(rem.targetApk)
+                    removeByApk.getOrPut(apkKey) { LinkedHashSet() } += rem.destinationPath
+                }
+            }
         }
 
-        val signedSplitSet = SplitSet(baseApk = signedBase, splitApks = signedSplits)
-        val shaMap = linkedMapOf<String, String>()
-        var allVerified = true
-        for (apk in signedSplitSet.allApks) {
-            shaMap[apk.name] = ApkInspector.sha256Hex(apk)
-            if (!ApkInspector.verifySigning(apk).verified) allVerified = false
+        // Atomic staging workspace: existing outputDir is untouched unless repack + sign + verify ALL succeed!
+        val parentDir = outputDir.canonicalFile.parentFile ?: File(".")
+        parentDir.mkdirs()
+        val workDir = File(parentDir, "${outputDir.name}.work_${System.nanoTime()}")
+        workDir.mkdirs()
+
+        try {
+            val unsignedDir = File(workDir, "unsigned").apply { mkdirs() }
+            val workSignedDir = File(workDir, "signed").apply { mkdirs() }
+
+            val splitRemovedEntries = mutableListOf<String>()
+            val splitAddedRecords = mutableListOf<AppliedApkEntryRecord>()
+            val splitReplacedRecords = mutableListOf<AppliedApkEntryRecord>()
+            val splitPayloadHashes = linkedMapOf<String, String>()
+
+            val unsignedSplits = cleanBaselineSplitSet.splitApks.map { split ->
+                val dst = File(unsignedDir, split.name)
+                val splitRemSet = globalRemovals + (removeByApk[split.name] ?: emptySet())
+                val splitAdds = addByApk[split.name] ?: emptyMap()
+                val splitReplaces = replaceByApk[split.name] ?: emptyMap()
+                val splitMeta = repackSplitStreaming(
+                    inputSplit = split,
+                    outputUnsignedSplit = dst,
+                    removeEntriesSet = splitRemSet,
+                    addEntries = splitAdds,
+                    replaceEntries = splitReplaces
+                )
+                splitMeta.removedEntries.forEach { splitRemovedEntries += "${split.name}:$it" }
+                splitAddedRecords += splitMeta.addedEntries
+                splitReplacedRecords += splitMeta.replacedEntries
+                splitPayloadHashes.putAll(splitMeta.payloadHashes)
+                dst
+            }
+
+            val unsignedBase = File(unsignedDir, "base.apk")
+            val baseRemSet = globalRemovals + (removeByApk[ApkEntryMutation.DEFAULT_TARGET_APK] ?: emptySet())
+            val baseAdds = addByApk[ApkEntryMutation.DEFAULT_TARGET_APK] ?: emptyMap()
+            val baseReplaces = replaceByApk[ApkEntryMutation.DEFAULT_TARGET_APK] ?: emptyMap()
+
+            val repackMeta = repackBaseWithModules(
+                inputBaseApk = cleanBaselineSplitSet.baseApk,
+                outputUnsignedApk = unsignedBase,
+                bridgeRuntimeDexBytes = bridgeRuntimeDexBytes,
+                bridgeNativeLibsArm64 = bridgeNativeLibsArm64,
+                orderedModules = orderedModules,
+                baselineInspection = baselineInspection,
+                removeEntriesSet = baseRemSet,
+                addEntries = baseAdds,
+                replaceEntries = baseReplaces,
+                extraAddedEntries = splitAddedRecords,
+                extraReplacedEntries = splitReplacedRecords,
+                extraRemovedEntries = splitRemovedEntries,
+                extraPayloadHashes = splitPayloadHashes
+            )
+
+            val workSignedBase = File(workSignedDir, "base.apk")
+            val signerSha256 = signingManager.signApk(unsignedBase, workSignedBase)
+            val workSignedSplits = unsignedSplits.map { unsignedSplit ->
+                val dst = File(workSignedDir, unsignedSplit.name)
+                signingManager.signApk(unsignedSplit, dst)
+                dst
+            }
+
+            val workSignedSplitSet = SplitSet(baseApk = workSignedBase, splitApks = workSignedSplits)
+            val shaMap = linkedMapOf<String, String>()
+            val signingSummaries = linkedMapOf<String, SigningInfoSummary>()
+            var allVerified = true
+            for (apk in workSignedSplitSet.allApks) {
+                shaMap[apk.name] = ApkInspector.sha256Hex(apk)
+                val sigInfo = ApkInspector.verifySigning(apk)
+                signingSummaries[apk.name] = sigInfo
+                if (!sigInfo.verified) allVerified = false
+            }
+
+            val hashVerification = ApkInspector.verifyPatchedPayloadHashes(workSignedSplitSet)
+            if (!allVerified) {
+                val failedApks = signingSummaries.filterValues { !it.verified }.entries.joinToString("; ") { (k, v) ->
+                    "$k: ${v.errors.joinToString(",")}"
+                }
+                throw IllegalStateException("APK signature verification failed after re-signing (rolled back): $failedApks")
+            }
+            if (!hashVerification.allMatched) {
+                throw IllegalStateException(
+                    "Patched payload SHA-256 integrity verification failed (rolled back): " +
+                        "missing=${hashVerification.missingEntries}, mismatched=${hashVerification.mismatchedEntries}"
+                )
+            }
+
+            unsignedDir.deleteRecursively()
+
+            // Atomic commit with backup/rollback protection for any pre-existing outputDir
+            val backupDir = if (outputDir.exists()) {
+                File(parentDir, "${outputDir.name}.rollback_bak_${System.nanoTime()}")
+            } else null
+
+            try {
+                if (backupDir != null) {
+                    moveDirectoryRobust(outputDir, backupDir)
+                }
+                outputDir.mkdirs()
+                val finalSignedDir = File(outputDir, "signed")
+                moveDirectoryRobust(workSignedDir, finalSignedDir)
+                backupDir?.deleteRecursively()
+            } catch (swapErr: Throwable) {
+                outputDir.deleteRecursively()
+                if (backupDir != null && backupDir.exists()) {
+                    runCatching { moveDirectoryRobust(backupDir, outputDir) }
+                }
+                throw IllegalStateException("Failed to commit patched output (previous output restored): ${swapErr.message}", swapErr)
+            }
+
+            val finalSignedDir = File(outputDir, "signed")
+            val finalBase = File(finalSignedDir, "base.apk")
+            val finalSplits = workSignedSplits.map { File(finalSignedDir, it.name) }
+            val finalSplitSet = SplitSet(baseApk = finalBase, splitApks = finalSplits)
+
+            return MultiModulePatchResult(
+                packageName = baseManifest.packageName,
+                originalFactory = repackMeta.previousFactory,
+                patchedFactory = ASA_BRIDGE_FACTORY_CLASS,
+                bridgeDexName = repackMeta.bridgeDexName,
+                moduleDexById = repackMeta.moduleDexById,
+                injectedNativeLibs = repackMeta.injectedNativeLibs,
+                orderedModuleIds = orderedModules.map { it.moduleId },
+                outputDir = finalSignedDir,
+                signedSplitSet = finalSplitSet,
+                outputSha256ByName = shaMap,
+                signerCertSha256 = signerSha256,
+                verifiedByApkVerifier = allVerified,
+                addedEntries = repackMeta.addedEntries,
+                replacedEntries = repackMeta.replacedEntries,
+                removedEntries = repackMeta.removedEntries,
+                payloadHashVerification = hashVerification,
+                targetApkNames = finalSplitSet.allApks.map { it.name },
+                signingSummariesByApk = signingSummaries
+            )
+        } finally {
+            workDir.deleteRecursively()
         }
+    }
 
-        unsignedDir.deleteRecursively()
+    private fun moveDirectoryRobust(src: File, dst: File) {
+        if (src.renameTo(dst)) return
+        try {
+            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            return
+        } catch (_: Exception) {
+            // Fallback across filesystems: recursive copy then delete
+        }
+        src.copyRecursively(dst, overwrite = true)
+        src.deleteRecursively()
+    }
 
-        return MultiModulePatchResult(
-            packageName = baseManifest.packageName,
-            originalFactory = repackMeta.previousFactory,
-            patchedFactory = ASA_BRIDGE_FACTORY_CLASS,
-            bridgeDexName = repackMeta.bridgeDexName,
-            moduleDexById = repackMeta.moduleDexById,
-            injectedNativeLibs = repackMeta.injectedNativeLibs,
-            orderedModuleIds = orderedModules.map { it.moduleId },
-            outputDir = signedDir,
-            signedSplitSet = signedSplitSet,
-            outputSha256ByName = shaMap,
-            signerCertSha256 = signerSha256,
-            verifiedByApkVerifier = allVerified,
-            removedEntries = repackMeta.removedEntries
-        )
+    private fun shouldStoreMutatedUncompressed(destPath: String, hint: Boolean?): Boolean {
+        val lower = destPath.lowercase(Locale.ROOT)
+        if (lower.endsWith(".so")) return true
+        if (lower.endsWith(".dex")) return true
+        if (lower == "resources.arsc") return true
+        return hint ?: false
     }
 
     private data class BaseRepackMeta(
@@ -152,7 +297,16 @@ object MultiModulePackager {
         val bridgeDexName: String,
         val moduleDexById: Map<String, String>,
         val injectedNativeLibs: List<String>,
+        val addedEntries: List<AppliedApkEntryRecord>,
+        val replacedEntries: List<AppliedApkEntryRecord>,
         val removedEntries: List<String>
+    )
+
+    private data class SplitRepackMeta(
+        val addedEntries: List<AppliedApkEntryRecord>,
+        val replacedEntries: List<AppliedApkEntryRecord>,
+        val removedEntries: List<String>,
+        val payloadHashes: Map<String, String>
     )
 
     private fun repackBaseWithModules(
@@ -163,11 +317,18 @@ object MultiModulePackager {
         orderedModules: List<AsaModulePayload>,
         baselineInspection: ApkInspectionReport,
         removeEntriesSet: Set<String> = emptySet(),
-        extraRemovedEntries: List<String> = emptyList()
+        addEntries: Map<String, ApkEntryMutation> = emptyMap(),
+        replaceEntries: Map<String, ApkEntryMutation> = emptyMap(),
+        extraAddedEntries: List<AppliedApkEntryRecord> = emptyList(),
+        extraReplacedEntries: List<AppliedApkEntryRecord> = emptyList(),
+        extraRemovedEntries: List<String> = emptyList(),
+        extraPayloadHashes: Map<String, String> = emptyMap()
     ): BaseRepackMeta {
         val packageName = baselineInspection.manifest.packageName
         var editResult: AxmlManifestEditor.EditResult? = null
         var maxDexIndex = 1
+        val addedEntries = mutableListOf<AppliedApkEntryRecord>()
+        val replacedEntries = mutableListOf<AppliedApkEntryRecord>()
         val removedEntries = mutableListOf<String>()
 
         ZipFile(inputBaseApk).use { zip ->
@@ -178,6 +339,14 @@ object MultiModulePackager {
                     maxDexIndex = maxOf(maxDexIndex, 1)
                 } else {
                     val m = Regex("^classes(\\d+)\\.dex$").matchEntire(name)
+                    if (m != null) maxDexIndex = maxOf(maxDexIndex, m.groupValues[1].toInt())
+                }
+            }
+            for (addedName in addEntries.keys) {
+                if (addedName == "classes.dex") {
+                    maxDexIndex = maxOf(maxDexIndex, 1)
+                } else {
+                    val m = Regex("^classes(\\d+)\\.dex$").matchEntire(addedName)
                     if (m != null) maxDexIndex = maxOf(maxDexIndex, m.groupValues[1].toInt())
                 }
             }
@@ -193,6 +362,8 @@ object MultiModulePackager {
             val bridgeDexName = "classes${nextDexCounter++}.dex"
             val moduleDexById = linkedMapOf<String, String>()
             val payloadHashes = linkedMapOf<String, String>()
+            payloadHashes.putAll(extraPayloadHashes)
+            val appliedReplaceKeys = HashSet<String>()
 
             AlignedApkZipWriter(outputUnsignedApk.outputStream().buffered()).use { writer ->
                 val e2 = zip.entries()
@@ -206,30 +377,80 @@ object MultiModulePackager {
                         name == ApkInspector.DIAGNOSTICS_CONFIG_ASSET
                     ) continue
 
-                    // Remove non-code asset/raw entries explicitly declared in verified .afmod removeEntries
+                    // Remove entries explicitly declared in verified .afmod removeEntries
                     if (name in removeEntriesSet) {
                         removedEntries += name
                         continue
                     }
 
-                    // Never silently overwrite host native libraries; PrePackagingValidator already blocks collisions
+                    // Never silently overwrite host native libraries via module nativeLibsArm64
                     if (name in injectedLibPaths) {
                         throw HostNativeLibraryCollisionException(
                             "Refusing to overwrite host native library '$name' inside base.apk."
                         )
                     }
 
+                    val replacement = replaceEntries[name]
                     if (name == "AndroidManifest.xml") {
-                        val rawManifest = zip.getInputStream(entry).use { it.readBytes() }
+                        val rawManifest = if (replacement != null) {
+                            appliedReplaceKeys += name
+                            replacement.payloadBytes
+                        } else {
+                            zip.getInputStream(entry).use { it.readBytes() }
+                        }
                         val edited = AxmlManifestEditor.replaceAppComponentFactory(
                             rawManifest,
                             ASA_BRIDGE_FACTORY_CLASS
                         )
                         editResult = edited
                         writer.writeEntry(name, edited.patchedBytes, storeUncompressed = false)
+                        if (replacement != null) {
+                            val finalSha = Sha256Util.hex(edited.patchedBytes)
+                            replacedEntries += AppliedApkEntryRecord(
+                                targetApk = ApkEntryMutation.DEFAULT_TARGET_APK,
+                                destinationPath = name,
+                                sha256 = finalSha,
+                                sizeBytes = edited.patchedBytes.size.toLong()
+                            )
+                            payloadHashes[name] = finalSha
+                        }
+                    } else if (replacement != null) {
+                        appliedReplaceKeys += name
+                        val store = shouldStoreMutatedUncompressed(name, replacement.storeUncompressed)
+                        writer.writeEntry(name, replacement.payloadBytes, storeUncompressed = store)
+                        val sha = Sha256Util.hex(replacement.payloadBytes)
+                        replacedEntries += AppliedApkEntryRecord(
+                            targetApk = ApkEntryMutation.DEFAULT_TARGET_APK,
+                            destinationPath = name,
+                            sha256 = sha,
+                            sizeBytes = replacement.payloadBytes.size.toLong()
+                        )
+                        payloadHashes[name] = sha
                     } else {
                         writer.copyEntryStreaming(zip, entry)
                     }
+                }
+
+                // Ensure every declared base.apk replacement actually matched an existing entry
+                val unappliedReplaces = replaceEntries.keys - appliedReplaceKeys
+                if (unappliedReplaces.isNotEmpty()) {
+                    throw ApkEntryMutationException(
+                        "replaceEntries target(s) not found in base.apk: $unappliedReplaces"
+                    )
+                }
+
+                // 0. Write targeted addEntries into base.apk at their exact destinationPath
+                for ((destPath, addItem) in addEntries.toSortedMap()) {
+                    val store = shouldStoreMutatedUncompressed(destPath, addItem.storeUncompressed)
+                    writer.writeEntry(destPath, addItem.payloadBytes, storeUncompressed = store)
+                    val sha = Sha256Util.hex(addItem.payloadBytes)
+                    addedEntries += AppliedApkEntryRecord(
+                        targetApk = ApkEntryMutation.DEFAULT_TARGET_APK,
+                        destinationPath = destPath,
+                        sha256 = sha,
+                        sizeBytes = addItem.payloadBytes.size.toLong()
+                    )
+                    payloadHashes[destPath] = sha
                 }
 
                 // 1. Inject AsaBridge runtime DEX (uncompressed 4B aligned) & optional native bridge lib (16KB aligned)
@@ -306,12 +527,16 @@ object MultiModulePackager {
                 payloadHashes[ApkInspector.DIAGNOSTICS_CONFIG_ASSET] = Sha256Util.hex(diagnosticsConfigBytes)
 
                 // 5. Inject canonical assets/asaforge/patch-manifest.json (Android config, validation, signatures & SHA-256 hashes)
+                val allAdded = (addedEntries + extraAddedEntries).sortedWith(compareBy({ it.targetApk }, { it.destinationPath }))
+                val allReplaced = (replacedEntries + extraReplacedEntries).sortedWith(compareBy({ it.targetApk }, { it.destinationPath }))
                 val allRemoved = (removedEntries + extraRemovedEntries).sorted()
                 val patchManifestBytes = buildPatchManifestJson(
                     baselineInspection = baselineInspection,
                     previousFactory = prevFactory,
                     orderedModules = orderedModules,
                     payloadHashes = payloadHashes,
+                    addedEntries = allAdded,
+                    replacedEntries = allReplaced,
                     removedEntries = allRemoved
                 ).toByteArray(StandardCharsets.UTF_8)
                 writer.writeEntry(
@@ -322,11 +547,15 @@ object MultiModulePackager {
             }
 
             val finalEdit = requireNotNull(editResult) { "AndroidManifest.xml missing in base.apk." }
+            val allAdded = (addedEntries + extraAddedEntries).sortedWith(compareBy({ it.targetApk }, { it.destinationPath }))
+            val allReplaced = (replacedEntries + extraReplacedEntries).sortedWith(compareBy({ it.targetApk }, { it.destinationPath }))
             return BaseRepackMeta(
                 previousFactory = finalEdit.previousFactory,
                 bridgeDexName = bridgeDexName,
                 moduleDexById = moduleDexById,
                 injectedNativeLibs = injectedLibPaths.sorted(),
+                addedEntries = allAdded,
+                replacedEntries = allReplaced,
                 removedEntries = (removedEntries + extraRemovedEntries).sorted()
             )
         }
@@ -335,25 +564,71 @@ object MultiModulePackager {
     private fun repackSplitStreaming(
         inputSplit: File,
         outputUnsignedSplit: File,
-        removeEntriesSet: Set<String> = emptySet()
-    ): List<String> {
+        removeEntriesSet: Set<String> = emptySet(),
+        addEntries: Map<String, ApkEntryMutation> = emptyMap(),
+        replaceEntries: Map<String, ApkEntryMutation> = emptyMap()
+    ): SplitRepackMeta {
         val removed = mutableListOf<String>()
+        val added = mutableListOf<AppliedApkEntryRecord>()
+        val replaced = mutableListOf<AppliedApkEntryRecord>()
+        val hashes = linkedMapOf<String, String>()
+        val appliedReplaces = HashSet<String>()
+
         ZipFile(inputSplit).use { zip ->
             AlignedApkZipWriter(outputUnsignedSplit.outputStream().buffered()).use { writer ->
                 val entries = zip.entries()
                 while (entries.hasMoreElements()) {
                     val entry = entries.nextElement()
+                    val name = entry.name
                     if (entry.isDirectory) continue
-                    if (SIGNATURE_META_REGEX.matches(entry.name)) continue
-                    if (entry.name in removeEntriesSet) {
-                        removed += entry.name
+                    if (SIGNATURE_META_REGEX.matches(name)) continue
+                    if (name in removeEntriesSet) {
+                        removed += name
                         continue
                     }
-                    writer.copyEntryStreaming(zip, entry)
+                    val rep = replaceEntries[name]
+                    if (rep != null) {
+                        appliedReplaces += name
+                        val store = shouldStoreMutatedUncompressed(name, rep.storeUncompressed)
+                        writer.writeEntry(name, rep.payloadBytes, storeUncompressed = store)
+                        val sha = Sha256Util.hex(rep.payloadBytes)
+                        replaced += AppliedApkEntryRecord(
+                            targetApk = inputSplit.name,
+                            destinationPath = name,
+                            sha256 = sha,
+                            sizeBytes = rep.payloadBytes.size.toLong()
+                        )
+                        hashes["${inputSplit.name}:$name"] = sha
+                    } else {
+                        writer.copyEntryStreaming(zip, entry)
+                    }
+                }
+                val unapplied = replaceEntries.keys - appliedReplaces
+                if (unapplied.isNotEmpty()) {
+                    throw ApkEntryMutationException(
+                        "replaceEntries target(s) not found in split '${inputSplit.name}': $unapplied"
+                    )
+                }
+                for ((destPath, addItem) in addEntries.toSortedMap()) {
+                    val store = shouldStoreMutatedUncompressed(destPath, addItem.storeUncompressed)
+                    writer.writeEntry(destPath, addItem.payloadBytes, storeUncompressed = store)
+                    val sha = Sha256Util.hex(addItem.payloadBytes)
+                    added += AppliedApkEntryRecord(
+                        targetApk = inputSplit.name,
+                        destinationPath = destPath,
+                        sha256 = sha,
+                        sizeBytes = addItem.payloadBytes.size.toLong()
+                    )
+                    hashes["${inputSplit.name}:$destPath"] = sha
                 }
             }
         }
-        return removed
+        return SplitRepackMeta(
+            addedEntries = added,
+            replacedEntries = replaced,
+            removedEntries = removed,
+            payloadHashes = hashes
+        )
     }
 
     private fun buildDiagnosticsConfigJson(packageName: String): String {
@@ -376,12 +651,20 @@ object MultiModulePackager {
         previousFactory: String,
         orderedModules: List<AsaModulePayload>,
         payloadHashes: Map<String, String>,
+        addedEntries: List<AppliedApkEntryRecord> = emptyList(),
+        replacedEntries: List<AppliedApkEntryRecord> = emptyList(),
         removedEntries: List<String> = emptyList()
     ): String {
         fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
         val m = baselineInspection.manifest
         val s = baselineInspection.signing
         val abisJson = baselineInspection.allAbis.sorted().joinToString(",") { "\"${esc(it)}\"" }
+        fun formatAppliedArray(items: List<AppliedApkEntryRecord>): String =
+            items.joinToString(",\n") { rec ->
+                """    {"targetApk":"${esc(rec.targetApk)}","destinationPath":"${esc(rec.destinationPath)}","sizeBytes":${rec.sizeBytes},"sha256":"${esc(rec.sha256)}"}"""
+            }
+        val addedJson = formatAppliedArray(addedEntries)
+        val replacedJson = formatAppliedArray(replacedEntries)
         val removedJson = removedEntries.joinToString(",") { "\"${esc(it)}\"" }
         val modSigsJson = orderedModules.joinToString(",\n") { mod ->
             """      {
@@ -396,7 +679,7 @@ object MultiModulePackager {
             """    "${esc(path)}": "${esc(sha)}""""
         }
         return """{
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "patchedAtUtc": "${UTC_FMT.format(Instant.now())}",
   "androidConfig": {
     "packageName": "${esc(m.packageName)}",
@@ -416,8 +699,16 @@ object MultiModulePackager {
     "manifestFactoryDelegated": true,
     "hostCollisionChecked": true,
     "moduleCount": ${orderedModules.size},
+    "addedEntryCount": ${addedEntries.size},
+    "replacedEntryCount": ${replacedEntries.size},
     "removedEntryCount": ${removedEntries.size}
   },
+  "addedEntries": [
+$addedJson
+  ],
+  "replacedEntries": [
+$replacedJson
+  ],
   "removedEntries": [$removedJson],
   "signatureVerification": {
     "baseline": {

@@ -11,12 +11,19 @@ import com.asaforge.guard.security.Sha256Util
 import com.asaforge.guard.security.StrictJsonParser
 import com.asaforge.guard.trust.AfmodSignatureVerifier
 import com.asaforge.guard.trust.SignatureVerificationReport
+import com.asaforge.module.model.ApkEntryMutation
+import com.asaforge.module.model.ApkEntryMutationSummary
+import com.asaforge.module.model.ApkEntryOperation
+import com.asaforge.module.model.ApkEntryRemoval
 import com.asaforge.module.model.AsaModulePayload
 import com.asaforge.module.model.ModuleDependency
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.PrivateKey
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -52,6 +59,27 @@ object AfmodRemoveEntryPolicy {
         return normalized.toList()
     }
 
+    fun validateRemovalSpecs(entries: List<ApkEntryRemoval>): List<ApkEntryRemoval> {
+        if (entries.isEmpty()) return emptyList()
+        if (entries.size > MAX_REMOVE_ENTRIES) {
+            throw AfmodFormatException(
+                "Too many removeEntries (${entries.size}); maximum allowed per module is $MAX_REMOVE_ENTRIES."
+            )
+        }
+        val seen = HashSet<Pair<String, String>>(entries.size)
+        val out = ArrayList<ApkEntryRemoval>(entries.size)
+        for (spec in entries) {
+            val targetApk = spec.targetApk?.let { AfmodApkEntryPolicy.validateTargetApk(it) }
+            val path = validateSingle(spec.destinationPath)
+            val key = (targetApk?.lowercase(Locale.ROOT) ?: "*") to path
+            if (!seen.add(key)) {
+                throw AfmodFormatException("Duplicate entry in removeEntries: '${spec.displayLabel()}'.")
+            }
+            out += ApkEntryRemoval(targetApk = targetApk, destinationPath = path)
+        }
+        return out
+    }
+
     fun validateSingle(rawPath: String): String {
         val path = rawPath.trim()
         if (path.isEmpty()) {
@@ -65,6 +93,231 @@ object AfmodRemoveEntryPolicy {
             throw AfmodFormatException("Wildcards or control characters are forbidden in removeEntries: '$rawPath'.")
         }
         return path
+    }
+}
+
+/**
+ * Policy & content validator for targeted APK entry add/replace operations in .afmod v2.2.3+.
+ * - Permits exact relative paths in any APK directory or archive root (base.apk or specific split APK).
+ * - Blocks path traversal, wildcards, control chars, duplicate/conflicting destinations,
+ *   stale APK signature metadata smuggling, and overwriting Asa Forge internal metadata.
+ * - Validates payload integrity by file type (DEX magic, ARM64 16KB ELF, binary AXML, resources.arsc, JSON).
+ */
+object AfmodApkEntryPolicy {
+    const val MAX_MUTATION_ENTRIES = 200
+    const val MAX_SINGLE_ENTRY_BYTES = 32L * 1024L * 1024L
+
+    val SIGNATURE_META_REGEX =
+        Regex("^META-INF/(MANIFEST\\.MF|.+\\.(SF|RSA|DSA|EC)|stamp-cert-sha256)$", RegexOption.IGNORE_CASE)
+
+    private val PROTECTED_ASAFORGE_META = setOf(
+        "assets/asaforge/runtime-config.json",
+        "assets/asaforge/patch-manifest.json",
+        "assets/asaforge/diagnostics-config.json"
+    )
+
+    private const val RES_TABLE_TYPE = 0x0002
+    private const val RES_XML_TYPE = 0x0003
+    private const val EI_CLASS_64 = 2
+    private const val EM_AARCH64 = 183
+
+    fun validateTargetApk(rawTarget: String): String {
+        val target = rawTarget.trim()
+        if (target.isEmpty()) {
+            throw AfmodFormatException("Blank targetApk is not allowed.")
+        }
+        if (target.contains('/') || target.contains('\\') || target.contains("..") ||
+            target.contains(':') || target == "." ||
+            target.any { it == '*' || it == '?' || it.isISOControl() }
+        ) {
+            throw AfmodFormatException("Invalid or unsafe targetApk: '$rawTarget'.")
+        }
+        return target
+    }
+
+    fun validateDestinationPath(rawPath: String, operation: ApkEntryOperation): String {
+        val path = try {
+            AfmodRemoveEntryPolicy.validateSingle(rawPath)
+        } catch (e: AfmodFormatException) {
+            throw AfmodFormatException(
+                "Invalid destinationPath for ${operation.name}: '${rawPath}' (${e.message})"
+            )
+        }
+        if (operation == ApkEntryOperation.ADD || operation == ApkEntryOperation.REPLACE) {
+            if (SIGNATURE_META_REGEX.matches(path)) {
+                throw AfmodFormatException(
+                    "Signature metadata '$path' cannot be written via ${operation.name}; Asa Forge strips old signatures and re-signs all APKs."
+                )
+            }
+            if (path.lowercase(Locale.ROOT) in PROTECTED_ASAFORGE_META) {
+                throw AfmodFormatException(
+                    "Asa Forge managed metadata '$path' cannot be modified via ${operation.name}."
+                )
+            }
+            if (operation == ApkEntryOperation.ADD && path.equals("AndroidManifest.xml", ignoreCase = true)) {
+                throw AfmodFormatException(
+                    "AndroidManifest.xml cannot be added via addEntries (use replaceEntries instead)."
+                )
+            }
+        }
+        return path
+    }
+
+    fun validatePayloadBytes(destinationPath: String, bytes: ByteArray, operation: ApkEntryOperation) {
+        if (bytes.size.toLong() > MAX_SINGLE_ENTRY_BYTES) {
+            throw AfmodFormatException(
+                "${operation.name} payload '$destinationPath' exceeds 32 MB single-entry limit (${bytes.size} bytes)."
+            )
+        }
+        val lower = destinationPath.lowercase(Locale.ROOT)
+        when {
+            lower.endsWith(".dex") -> validateDexHeader(bytes, destinationPath)
+            lower.endsWith(".so") -> validateNativeLibrary(bytes, destinationPath, lower)
+            lower == "androidmanifest.xml" -> validateBinaryAxmlHeader(bytes, destinationPath)
+            lower == "resources.arsc" -> validateResourcesArscHeader(bytes, destinationPath)
+            lower.endsWith(".json") -> {
+                try {
+                    StrictJsonParser.parseAny(bytes)
+                } catch (e: Exception) {
+                    throw AfmodFormatException(
+                        "Invalid JSON payload for '$destinationPath': ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun validateModuleMutations(
+        addEntries: List<ApkEntryMutation>,
+        replaceEntries: List<ApkEntryMutation>,
+        removeSpecs: List<ApkEntryRemoval>
+    ) {
+        val totalMutations = addEntries.size + replaceEntries.size
+        if (totalMutations > MAX_MUTATION_ENTRIES) {
+            throw AfmodFormatException(
+                "Too many add/replace entries ($totalMutations); maximum allowed per module is $MAX_MUTATION_ENTRIES."
+            )
+        }
+        val validatedRemovals = AfmodRemoveEntryPolicy.validateRemovalSpecs(removeSpecs)
+        val claimed = HashMap<Pair<String, String>, ApkEntryOperation>()
+        val wildcardRemovals = HashSet<String>()
+
+        for (rem in validatedRemovals) {
+            if (rem.targetApk == null) {
+                wildcardRemovals += rem.destinationPath
+            } else {
+                claimed[rem.targetApk.lowercase(Locale.ROOT) to rem.destinationPath] = ApkEntryOperation.REMOVE
+            }
+        }
+
+        fun claimMutation(m: ApkEntryMutation, expectedOp: ApkEntryOperation) {
+            if (m.operation != expectedOp) {
+                throw AfmodFormatException(
+                    "Mutation operation mismatch on '${m.destinationPath}': expected $expectedOp, got ${m.operation}."
+                )
+            }
+            val targetApk = validateTargetApk(m.targetApk)
+            val destPath = validateDestinationPath(m.destinationPath, expectedOp)
+            validatePayloadBytes(destPath, m.payloadBytes, expectedOp)
+            if (m.sha256.isNotBlank()) {
+                val actualSha = Sha256Util.hex(m.payloadBytes)
+                if (!actualSha.equals(m.sha256, ignoreCase = true)) {
+                    throw AfmodFormatException(
+                        "Mutation SHA-256 mismatch on '$targetApk::$destPath': expected ${m.sha256}, got $actualSha."
+                    )
+                }
+            }
+            if (destPath in wildcardRemovals) {
+                throw AfmodFormatException(
+                    "Conflicting operations in same module for '$targetApk::$destPath': REMOVE conflicts with ${expectedOp.name}."
+                )
+            }
+            val key = targetApk.lowercase(Locale.ROOT) to destPath
+            val prev = claimed.put(key, expectedOp)
+            if (prev != null) {
+                throw AfmodFormatException(
+                    "Duplicate or conflicting entry mutation in same module for '$targetApk::$destPath' ($prev vs $expectedOp)."
+                )
+            }
+        }
+
+        for (add in addEntries) claimMutation(add, ApkEntryOperation.ADD)
+        for (rep in replaceEntries) claimMutation(rep, ApkEntryOperation.REPLACE)
+    }
+
+    private fun validateDexHeader(bytes: ByteArray, path: String) {
+        if (bytes.size < 8 ||
+            bytes[0] != 'd'.code.toByte() ||
+            bytes[1] != 'e'.code.toByte() ||
+            bytes[2] != 'x'.code.toByte() ||
+            bytes[3] != '\n'.code.toByte() ||
+            bytes[4] !in '0'.code.toByte()..'9'.code.toByte() ||
+            bytes[5] !in '0'.code.toByte()..'9'.code.toByte() ||
+            bytes[6] !in '0'.code.toByte()..'9'.code.toByte() ||
+            bytes[7] != 0.toByte()
+        ) {
+            throw AfmodFormatException("Invalid DEX magic header in APK entry payload '$path'.")
+        }
+    }
+
+    private fun validateNativeLibrary(bytes: ByteArray, path: String, lowerPath: String) {
+        if (lowerPath.startsWith("lib/arm64-v8a/")) {
+            val elf = Elf16KbValidator.validate(bytes)
+            if (!elf.validArm64 || !elf.aligned16Kb) {
+                throw AfmodFormatException(
+                    "ARM64 native library '$path' failed 16 KB ELF alignment validation: ${elf.error}"
+                )
+            }
+            return
+        }
+        if (bytes.size < 64 ||
+            bytes[0] != 0x7F.toByte() ||
+            bytes[1] != 'E'.code.toByte() ||
+            bytes[2] != 'L'.code.toByte() ||
+            bytes[3] != 'F'.code.toByte()
+        ) {
+            throw AfmodFormatException("Invalid ELF magic header in native library payload '$path'.")
+        }
+        val eiClass = bytes[4].toInt() and 0xFF
+        val eMachine = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getShort(18).toInt() and 0xFFFF
+        if (eiClass == EI_CLASS_64 && eMachine == EM_AARCH64) {
+            val elf = Elf16KbValidator.validate(bytes)
+            if (!elf.aligned16Kb) {
+                throw AfmodFormatException(
+                    "ARM64 native library '$path' failed 16 KB ELF alignment validation: ${elf.error}"
+                )
+            }
+        }
+    }
+
+    private fun validateBinaryAxmlHeader(bytes: ByteArray, path: String) {
+        if (bytes.size < 16) {
+            throw AfmodFormatException("Invalid binary AXML in '$path': file too small (${bytes.size} bytes).")
+        }
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val chunkType = buf.getShort(0).toInt() and 0xFFFF
+        val headerSize = buf.getShort(2).toInt() and 0xFFFF
+        val totalSize = buf.getInt(4)
+        if (chunkType != RES_XML_TYPE || headerSize < 8 || totalSize < headerSize || totalSize > bytes.size) {
+            throw AfmodFormatException(
+                "Invalid binary AndroidManifest.xml header in '$path' (type=0x${chunkType.toString(16)}, header=$headerSize, size=$totalSize)."
+            )
+        }
+    }
+
+    private fun validateResourcesArscHeader(bytes: ByteArray, path: String) {
+        if (bytes.size < 12) {
+            throw AfmodFormatException("Invalid resources.arsc in '$path': file too small (${bytes.size} bytes).")
+        }
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val chunkType = buf.getShort(0).toInt() and 0xFFFF
+        val headerSize = buf.getShort(2).toInt() and 0xFFFF
+        val totalSize = buf.getInt(4)
+        if (chunkType != RES_TABLE_TYPE || headerSize < 12 || totalSize < headerSize || totalSize > bytes.size) {
+            throw AfmodFormatException(
+                "Invalid resources.arsc header in '$path' (type=0x${chunkType.toString(16)}, header=$headerSize, size=$totalSize)."
+            )
+        }
     }
 }
 
@@ -130,7 +383,10 @@ data class AfmodManifest(
     val nativeLibraries: List<String>,
     val requestedCapabilities: List<String>,
     val modificationScopes: List<String> = emptyList(),
+    val addEntries: List<ApkEntryMutationSummary> = emptyList(),
+    val replaceEntries: List<ApkEntryMutationSummary> = emptyList(),
     val removeEntries: List<String> = emptyList(),
+    val removeEntrySpecs: List<ApkEntryRemoval> = emptyList(),
     val dependencies: List<ModuleDependency>,
     val payloads: List<AfmodPayloadEntry>
 )
@@ -166,13 +422,16 @@ object AfmodBuilder {
         defaultConfigJson: String? = null,
         luaScripts: Map<String, ByteArray> = emptyMap(),
         moduleAssets: Map<String, ByteArray> = emptyMap(),
+        addEntries: List<ApkEntryMutation> = emptyList(),
+        replaceEntries: List<ApkEntryMutation> = emptyList(),
         removeEntries: List<String> = emptyList(),
+        removeEntrySpecs: List<ApkEntryRemoval> = emptyList(),
         requestedCapabilities: List<String> = emptyList(),
         modificationScopes: List<String> = emptyList(),
         dependencies: List<ModuleDependency> = emptyList(),
-        minAsaApiVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || removeEntries.isNotEmpty() || requestedCapabilities.isNotEmpty()) 2 else 1,
+        minAsaApiVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || addEntries.isNotEmpty() || replaceEntries.isNotEmpty() || removeEntries.isNotEmpty() || removeEntrySpecs.isNotEmpty() || requestedCapabilities.isNotEmpty()) 2 else 1,
         maxAsaApiVersion: Int = minAsaApiVersion,
-        schemaVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || removeEntries.isNotEmpty() || requestedCapabilities.isNotEmpty() || minAsaApiVersion >= 2) 2 else 1,
+        schemaVersion: Int = if (luaScripts.isNotEmpty() || moduleAssets.isNotEmpty() || addEntries.isNotEmpty() || replaceEntries.isNotEmpty() || removeEntries.isNotEmpty() || removeEntrySpecs.isNotEmpty() || requestedCapabilities.isNotEmpty() || minAsaApiVersion >= 2) 2 else 1,
         supportedAbis: List<String> = listOf("arm64-v8a"),
         publisherPrivateKey: PrivateKey,
         publisherPublicKeyDer: ByteArray
@@ -181,7 +440,17 @@ object AfmodBuilder {
         require(maxAsaApiVersion >= minAsaApiVersion) { "maxAsaApiVersion must be >= minAsaApiVersion" }
         require(schemaVersion in 1..2) { "schemaVersion must be 1 or 2" }
         ScopePolicy.validateDeclaredScopes(modificationScopes)
-        val validatedRemovals = AfmodRemoveEntryPolicy.validateAll(removeEntries)
+        val combinedRemovals = if (removeEntrySpecs.isNotEmpty()) {
+            removeEntrySpecs + removeEntries.map { ApkEntryRemoval(targetApk = null, destinationPath = it) }
+        } else {
+            removeEntries.map { ApkEntryRemoval(targetApk = null, destinationPath = it) }
+        }
+        val validatedRemovalSpecs = AfmodRemoveEntryPolicy.validateRemovalSpecs(combinedRemovals)
+        AfmodApkEntryPolicy.validateModuleMutations(
+            addEntries = addEntries,
+            replaceEntries = replaceEntries,
+            removeSpecs = validatedRemovalSpecs
+        )
 
         val payloadEntries = mutableListOf<AfmodPayloadEntry>()
         val zipPayloads = linkedMapOf<String, ByteArray>()
@@ -254,6 +523,60 @@ object AfmodBuilder {
             )
         }
 
+        // 6. Optional targeted APK addEntries / replaceEntries (schema v2 / API v2+)
+        fun safeLeafName(destPath: String): String {
+            val leaf = destPath.substringAfterLast('/')
+            return leaf.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "entry.bin" }
+        }
+
+        val addSummaries = mutableListOf<ApkEntryMutationSummary>()
+        for ((idx, item) in addEntries.withIndex()) {
+            val targetApk = AfmodApkEntryPolicy.validateTargetApk(item.targetApk)
+            val destPath = AfmodApkEntryPolicy.validateDestinationPath(item.destinationPath, ApkEntryOperation.ADD)
+            val sha = Sha256Util.hex(item.payloadBytes)
+            val archivePath = "apk_entries/add/${String.format(Locale.US, "%04d", idx)}_${safeLeafName(destPath)}"
+            zipPayloads[archivePath] = item.payloadBytes
+            payloadEntries += AfmodPayloadEntry(
+                path = archivePath,
+                type = "APK_ADD",
+                size = item.payloadBytes.size.toLong(),
+                sha256 = sha
+            )
+            addSummaries += ApkEntryMutationSummary(
+                operation = ApkEntryOperation.ADD,
+                targetApk = targetApk,
+                destinationPath = destPath,
+                payloadPath = archivePath,
+                size = item.payloadBytes.size.toLong(),
+                sha256 = sha,
+                storeUncompressed = item.storeUncompressed
+            )
+        }
+
+        val replaceSummaries = mutableListOf<ApkEntryMutationSummary>()
+        for ((idx, item) in replaceEntries.withIndex()) {
+            val targetApk = AfmodApkEntryPolicy.validateTargetApk(item.targetApk)
+            val destPath = AfmodApkEntryPolicy.validateDestinationPath(item.destinationPath, ApkEntryOperation.REPLACE)
+            val sha = Sha256Util.hex(item.payloadBytes)
+            val archivePath = "apk_entries/replace/${String.format(Locale.US, "%04d", idx)}_${safeLeafName(destPath)}"
+            zipPayloads[archivePath] = item.payloadBytes
+            payloadEntries += AfmodPayloadEntry(
+                path = archivePath,
+                type = "APK_REPLACE",
+                size = item.payloadBytes.size.toLong(),
+                sha256 = sha
+            )
+            replaceSummaries += ApkEntryMutationSummary(
+                operation = ApkEntryOperation.REPLACE,
+                targetApk = targetApk,
+                destinationPath = destPath,
+                payloadPath = archivePath,
+                size = item.payloadBytes.size.toLong(),
+                sha256 = sha,
+                storeUncompressed = item.storeUncompressed
+            )
+        }
+
         val manifestJsonStr = serializeManifest(
             schemaVersion = schemaVersion,
             moduleId = moduleId,
@@ -272,7 +595,9 @@ object AfmodBuilder {
             nativeLibBaseNames = libNames,
             requestedCapabilities = requestedCapabilities,
             modificationScopes = modificationScopes,
-            removeEntries = validatedRemovals,
+            addEntries = addSummaries,
+            replaceEntries = replaceSummaries,
+            removeEntries = validatedRemovalSpecs,
             dependencies = dependencies,
             payloads = payloadEntries
         )
@@ -325,7 +650,9 @@ object AfmodBuilder {
         nativeLibBaseNames: List<String>,
         requestedCapabilities: List<String>,
         modificationScopes: List<String>,
-        removeEntries: List<String>,
+        addEntries: List<ApkEntryMutationSummary>,
+        replaceEntries: List<ApkEntryMutationSummary>,
+        removeEntries: List<ApkEntryRemoval>,
         dependencies: List<ModuleDependency>,
         payloads: List<AfmodPayloadEntry>
     ): String {
@@ -340,8 +667,24 @@ object AfmodBuilder {
             val scopesArr = modificationScopes.joinToString(",") { "\"${esc(it)}\"" }
             """  "modificationScopes": [$scopesArr],""" + "\n"
         } else ""
+        fun formatMutationArray(field: String, items: List<ApkEntryMutationSummary>): String {
+            if (items.isEmpty()) return ""
+            val body = items.joinToString(",\n") { m ->
+                val storeField = if (m.storeUncompressed != null) ""","storeUncompressed":${m.storeUncompressed}""" else ""
+                """    {"targetApk":"${esc(m.targetApk)}","destinationPath":"${esc(m.destinationPath)}","payloadPath":"${esc(m.payloadPath)}","size":${m.size},"sha256":"${esc(m.sha256)}"$storeField}"""
+            }
+            return """  "$field": [""" + "\n" + body + "\n  ],\n"
+        }
+        val addLine = formatMutationArray("addEntries", addEntries)
+        val replaceLine = formatMutationArray("replaceEntries", replaceEntries)
         val removeLine = if (removeEntries.isNotEmpty()) {
-            val remArr = removeEntries.joinToString(",") { "\"${esc(it)}\"" }
+            val remArr = removeEntries.joinToString(",") { r ->
+                if (r.targetApk.isNullOrBlank()) {
+                    "\"${esc(r.destinationPath)}\""
+                } else {
+                    """{"targetApk":"${esc(r.targetApk)}","destinationPath":"${esc(r.destinationPath)}"}"""
+                }
+            }
             """  "removeEntries": [$remArr],""" + "\n"
         } else ""
         val depsArr = dependencies.joinToString(",\n") { d ->
@@ -367,7 +710,7 @@ object AfmodBuilder {
     "compatibleVersionCodes": [$compatArr]
   },
   "supportedAbis": [$abisArr],
-${capsLine}${scopesLine}${removeLine}  "entrypoint": {
+${capsLine}${scopesLine}${addLine}${replaceLine}${removeLine}  "entrypoint": {
     "moduleClass": "${esc(entryClass)}",
     "nativeLibraries": [$libsArr]
   },
@@ -400,7 +743,8 @@ object AfmodParser {
         "lib/arm64-v8a/",
         "lua/",
         "assets/",
-        "config/"
+        "config/",
+        "apk_entries/"
     )
 
     fun parseAndVerify(
@@ -474,6 +818,8 @@ object AfmodParser {
         var defaultConfig: String? = null
         val luaScripts = linkedMapOf<String, ByteArray>()
         val moduleAssets = linkedMapOf<String, ByteArray>()
+        val apkAddPayloads = linkedMapOf<String, ByteArray>()
+        val apkReplacePayloads = linkedMapOf<String, ByteArray>()
 
         for (p in manifest.payloads) {
             val bytes = entries[p.path]
@@ -537,9 +883,116 @@ object AfmodParser {
                     val rel = p.path.removePrefix("assets/")
                     moduleAssets[rel] = bytes
                 }
+                "APK_ADD" -> {
+                    if (negotiatedApi < 2) {
+                        throw AfmodFormatException("APK_ADD payload '${p.path}' requires negotiated Asa API >= 2.")
+                    }
+                    if (!p.path.startsWith("apk_entries/add/")) {
+                        throw AfmodFormatException("APK_ADD payload '${p.path}' must reside under apk_entries/add/.")
+                    }
+                    if (bytes.size.toLong() > AfmodApkEntryPolicy.MAX_SINGLE_ENTRY_BYTES) {
+                        throw AfmodFormatException("APK_ADD payload '${p.path}' exceeds 32 MB limit.")
+                    }
+                    apkAddPayloads[p.path] = bytes
+                }
+                "APK_REPLACE" -> {
+                    if (negotiatedApi < 2) {
+                        throw AfmodFormatException("APK_REPLACE payload '${p.path}' requires negotiated Asa API >= 2.")
+                    }
+                    if (!p.path.startsWith("apk_entries/replace/")) {
+                        throw AfmodFormatException("APK_REPLACE payload '${p.path}' must reside under apk_entries/replace/.")
+                    }
+                    if (bytes.size.toLong() > AfmodApkEntryPolicy.MAX_SINGLE_ENTRY_BYTES) {
+                        throw AfmodFormatException("APK_REPLACE payload '${p.path}' exceeds 32 MB limit.")
+                    }
+                    apkReplacePayloads[p.path] = bytes
+                }
                 else -> throw AfmodFormatException("Unsupported payload type '${p.type}' for '${p.path}'.")
             }
         }
+
+        // Bind verified APK_ADD / APK_REPLACE payloads to manifest addEntries / replaceEntries
+        val resolvedAddEntries = mutableListOf<ApkEntryMutation>()
+        val usedAddPayloadPaths = HashSet<String>()
+        for (spec in manifest.addEntries) {
+            if (negotiatedApi < 2) {
+                throw AfmodFormatException("addEntries requires negotiated Asa API >= 2.")
+            }
+            val bytes = apkAddPayloads[spec.payloadPath]
+                ?: throw AfmodFormatException(
+                    "addEntries '${spec.destinationPath}' references missing APK_ADD payload '${spec.payloadPath}'."
+                )
+            if (!usedAddPayloadPaths.add(spec.payloadPath)) {
+                throw AfmodFormatException("Duplicate payloadPath reference in addEntries: '${spec.payloadPath}'.")
+            }
+            if (bytes.size.toLong() != spec.size) {
+                throw AfmodFormatException(
+                    "addEntries size mismatch for '${spec.destinationPath}': expected ${spec.size}, got ${bytes.size}."
+                )
+            }
+            val actualSha = Sha256Util.hex(bytes)
+            if (!actualSha.equals(spec.sha256, ignoreCase = true)) {
+                throw AfmodFormatException(
+                    "addEntries SHA-256 mismatch for '${spec.destinationPath}': expected ${spec.sha256}, got $actualSha."
+                )
+            }
+            resolvedAddEntries += ApkEntryMutation(
+                operation = ApkEntryOperation.ADD,
+                targetApk = spec.targetApk,
+                destinationPath = spec.destinationPath,
+                payloadBytes = bytes,
+                sha256 = actualSha,
+                storeUncompressed = spec.storeUncompressed
+            )
+        }
+        val orphanAddPayloads = apkAddPayloads.keys - usedAddPayloadPaths
+        if (orphanAddPayloads.isNotEmpty()) {
+            throw AfmodFormatException("Unreferenced APK_ADD payload entries found in .afmod: $orphanAddPayloads")
+        }
+
+        val resolvedReplaceEntries = mutableListOf<ApkEntryMutation>()
+        val usedReplacePayloadPaths = HashSet<String>()
+        for (spec in manifest.replaceEntries) {
+            if (negotiatedApi < 2) {
+                throw AfmodFormatException("replaceEntries requires negotiated Asa API >= 2.")
+            }
+            val bytes = apkReplacePayloads[spec.payloadPath]
+                ?: throw AfmodFormatException(
+                    "replaceEntries '${spec.destinationPath}' references missing APK_REPLACE payload '${spec.payloadPath}'."
+                )
+            if (!usedReplacePayloadPaths.add(spec.payloadPath)) {
+                throw AfmodFormatException("Duplicate payloadPath reference in replaceEntries: '${spec.payloadPath}'.")
+            }
+            if (bytes.size.toLong() != spec.size) {
+                throw AfmodFormatException(
+                    "replaceEntries size mismatch for '${spec.destinationPath}': expected ${spec.size}, got ${bytes.size}."
+                )
+            }
+            val actualSha = Sha256Util.hex(bytes)
+            if (!actualSha.equals(spec.sha256, ignoreCase = true)) {
+                throw AfmodFormatException(
+                    "replaceEntries SHA-256 mismatch for '${spec.destinationPath}': expected ${spec.sha256}, got $actualSha."
+                )
+            }
+            resolvedReplaceEntries += ApkEntryMutation(
+                operation = ApkEntryOperation.REPLACE,
+                targetApk = spec.targetApk,
+                destinationPath = spec.destinationPath,
+                payloadBytes = bytes,
+                sha256 = actualSha,
+                storeUncompressed = spec.storeUncompressed
+            )
+        }
+        val orphanReplacePayloads = apkReplacePayloads.keys - usedReplacePayloadPaths
+        if (orphanReplacePayloads.isNotEmpty()) {
+            throw AfmodFormatException("Unreferenced APK_REPLACE payload entries found in .afmod: $orphanReplacePayloads")
+        }
+
+        AfmodApkEntryPolicy.validateModuleMutations(
+            addEntries = resolvedAddEntries,
+            replaceEntries = resolvedReplaceEntries,
+            removeSpecs = manifest.removeEntrySpecs
+        )
 
         val finalDex = dexBytes ?: throw AfmodFormatException("Module '${manifest.moduleId}' has no DEX payload.")
 
@@ -560,7 +1013,10 @@ object AfmodParser {
             defaultConfigJson = defaultConfig,
             luaScripts = luaScripts,
             moduleAssets = moduleAssets,
+            addEntries = resolvedAddEntries,
+            replaceEntries = resolvedReplaceEntries,
             removeEntries = manifest.removeEntries,
+            removeEntrySpecs = manifest.removeEntrySpecs,
             requestedCapabilities = manifest.requestedCapabilities,
             modificationScopes = manifest.modificationScopes,
             dependencies = manifest.dependencies,
@@ -625,17 +1081,66 @@ object AfmodParser {
             ?: emptyList()
         ScopePolicy.validateDeclaredScopes(scopes)
 
+        fun parseMutationArray(field: String, op: ApkEntryOperation): List<ApkEntryMutationSummary> {
+            val raw = root[field] ?: return emptyList()
+            val list = raw as? List<*>
+                ?: throw AfmodFormatException("'$field' in manifest.json must be an array of objects.")
+            return list.map { item ->
+                val obj = item as? Map<String, Any?>
+                    ?: throw AfmodFormatException("All elements in '$field' must be JSON objects.")
+                val targetApk = AfmodApkEntryPolicy.validateTargetApk(
+                    (obj["targetApk"] as? String) ?: ApkEntryMutation.DEFAULT_TARGET_APK
+                )
+                val rawDest = (obj["destinationPath"] as? String)
+                    ?: (obj["path"] as? String)
+                    ?: throw AfmodFormatException("Missing 'destinationPath' in '$field' entry.")
+                val destPath = AfmodApkEntryPolicy.validateDestinationPath(rawDest, op)
+                val payloadPath = reqStr(obj, "payloadPath")
+                val size = (obj["size"] as? Number)?.toLong()
+                    ?: throw AfmodFormatException("Missing 'size' in '$field' entry for '$destPath'.")
+                val sha256 = reqStr(obj, "sha256")
+                val storeUncompressed = obj["storeUncompressed"] as? Boolean
+                ApkEntryMutationSummary(
+                    operation = op,
+                    targetApk = targetApk,
+                    destinationPath = destPath,
+                    payloadPath = payloadPath,
+                    size = size,
+                    sha256 = sha256,
+                    storeUncompressed = storeUncompressed
+                )
+            }
+        }
+
+        val addEntries = parseMutationArray("addEntries", ApkEntryOperation.ADD)
+        val replaceEntries = parseMutationArray("replaceEntries", ApkEntryOperation.REPLACE)
+
         val rawRemovals = root["removeEntries"]
-        val removeEntries = if (rawRemovals == null) {
+        val removeEntrySpecs = if (rawRemovals == null) {
             emptyList()
         } else {
             val list = rawRemovals as? List<*>
-                ?: throw AfmodFormatException("'removeEntries' in manifest.json must be an array of strings.")
-            val strs = list.map { item ->
-                item as? String ?: throw AfmodFormatException("All elements in 'removeEntries' must be strings.")
+                ?: throw AfmodFormatException("'removeEntries' in manifest.json must be an array.")
+            val parsedSpecs = list.map { item ->
+                when (item) {
+                    is String -> ApkEntryRemoval(targetApk = null, destinationPath = item)
+                    is Map<*, *> -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val obj = item as Map<String, Any?>
+                        val tApk = (obj["targetApk"] as? String)?.takeIf { it.isNotBlank() }
+                        val dest = (obj["destinationPath"] as? String)
+                            ?: (obj["path"] as? String)
+                            ?: throw AfmodFormatException("Missing 'destinationPath' in removeEntries object.")
+                        ApkEntryRemoval(targetApk = tApk, destinationPath = dest)
+                    }
+                    else -> throw AfmodFormatException(
+                        "All elements in 'removeEntries' must be strings or {targetApk, destinationPath} objects."
+                    )
+                }
             }
-            AfmodRemoveEntryPolicy.validateAll(strs)
+            AfmodRemoveEntryPolicy.validateRemovalSpecs(parsedSpecs)
         }
+        val removeEntries = removeEntrySpecs.map { it.displayLabel() }
 
         val deps = (root["dependencies"] as? List<*>)?.map { item ->
             val dm = item as? Map<String, Any?> ?: throw AfmodFormatException("Invalid dependency object.")
@@ -676,7 +1181,10 @@ object AfmodParser {
             nativeLibraries = nativeLibs,
             requestedCapabilities = caps,
             modificationScopes = scopes,
+            addEntries = addEntries,
+            replaceEntries = replaceEntries,
             removeEntries = removeEntries,
+            removeEntrySpecs = removeEntrySpecs,
             dependencies = deps,
             payloads = payloads
         )

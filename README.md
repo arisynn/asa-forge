@@ -2,14 +2,22 @@
   <img src="assets/branding/asa_forge_readme_banner.svg" alt="Asa Forge — Beyond the original." width="100%" />
 </p>
 
-# Asa Forge (`v2.0.1`)
+# Asa Forge (`v2.2.3`)
 
 > **Beyond the original.**  
 > Modular Android 16 ARM64 (`.afmod` / `.aftarget`) application platform — non-root, local-first, zero launcher rebuild.
 
 ---
 
-## What's New in v2.0.0
+## What's New in v2.2.3
+
+- **Targeted `.afmod` APK Entry Mutations (`addEntries`, `replaceEntries`, `removeEntries`)**: Add new files, replace existing files, or remove files at exact relative destination paths inside `base.apk` or any specific split APK (not restricted to internal module asset directories). Supports extra DEX (`classes*.dex`), 16 KB aligned ARM64 native libraries (`.so`), assets, resources (`res/`, `resources.arsc`), JSON configs, and `AndroidManifest.xml` (with automatic `AsaBridgeComponentFactory` chaining).
+- **Cryptographic Signing, Integrity & Collision Safety**: Preserves Ed25519 manifest signing, SHA-256 verification across base & split APKs (`patch-manifest.json` schema v2), ELF 16 KB & DEX 4B alignment, blocks stale `META-INF` signature smuggling, enforces cross-module destination collision checks, and performs atomic staging with automatic rollback on any patch failure.
+- **Enhanced Launcher Pre-Patch & Post-Patch Diagnostics UI**: Displays Files Added, Files Replaced, Files Removed, Target APK, Destination Path, Patch Status, Signature Verification, Integrity Verification, and Error Diagnostics both before and after patching.
+- **Full CLI Authoring**: `build-afmod-v2` now supports `--add-entry`, `--replace-entry`, `--remove-entries` / `--remove-entry`, and `--entry-ops-json`.
+- **100% Backward Compatible**: Existing Schema v1 & v2 `.afmod` archives, AsaBridge SDK, floating menu, Lua 5.4, native C-ABI, and accessibility modules continue working unchanged. See [CHANGELOG.md](CHANGELOG.md).
+
+## Core Platform Capabilities (v2.x)
 
 - **Production Application Library**: Discovers installed apps and games with authentic app icons, live search, filter/sort, and direct import of uninstalled `.apk`, `.apks`, `.xapk`, and multi-split APK bundles.
 - **Built-In Generic APK Inspector & Modding Potential Analysis (`.md` / `.txt` Export)**: Read-only analysis of Manifest, Engine/Stack, Split APK integrity, APK v1/v2/v3 signatures, native `.so` 16 KB ELF alignment, DEX readability (obfuscation check), app-owned classes (`Fields` & `Methods`), static modding candidates across 9 local gameplay/UX categories (strictly separated from billing, auth, monetization, and integrity systems), and `assets/` config/script breakdown — exportable to Markdown or Plain Text.
@@ -84,6 +92,7 @@ See [NOTICE](NOTICE) for third-party dependency notices and [SECURITY.md](SECURI
 
 ## Documentation
 
+- [Changelog](CHANGELOG.md)
 - [Guide: Authoring `.aftarget` & `.afmod`](docs/AFMOD_AFTARGET_AUTHORING_GUIDE.md)
 - [AI Agent Skill: `asa-forge-mod-author`](skills/asa-forge-mod-author/SKILL.md)
 - [v2.0.0 Test & Benchmark Report](docs/V2_TEST_AND_BENCHMARK_REPORT.md)

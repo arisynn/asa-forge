@@ -14,10 +14,15 @@ import com.asaforge.core.split.SplitApkManager
 import com.asaforge.guard.policy.SignedTargetPack
 import com.asaforge.guard.policy.TargetEligibilityEvaluator
 import com.asaforge.guard.policy.TargetRegistryStore
+import com.asaforge.guard.security.Sha256Util
+import com.asaforge.guard.security.StrictJsonParser
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.format.AfmodBuilder
 import com.asaforge.module.format.AfmodParser
+import com.asaforge.module.model.ApkEntryMutation
+import com.asaforge.module.model.ApkEntryOperation
+import com.asaforge.module.model.ApkEntryRemoval
 import com.asaforge.module.model.AsaModulePayload
 import java.io.File
 import java.nio.file.Files
@@ -35,7 +40,7 @@ fun main(args: Array<String>) {
                 "  inspect [--export-md <file.md>] [--export-txt <file.txt>] <apk-apks-xapk-or-dir>\n" +
                 "  inspect-target [--allow-unpinned-test-key] [--target-descriptor <file.target.json|file.aftarget>] [--export-md <file.md>] [--export-txt <file.txt>] <apk-apks-xapk-or-dir>\n" +
                 "  build-afmod <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
-                "  build-afmod-v2 [--scopes <csv>] <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <luaDirOrDash> <assetsDirOrDash> <capsCsvOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
+                "  build-afmod-v2 [--scopes <csv>] [--compat-versions <csv|any>] [--max-api <int>] [--add-entry <[targetApk::]destPath=localFile>] [--replace-entry <[targetApk::]destPath=localFile>] [--remove-entries <csv>] [--entry-ops-json <file.json>] <moduleId> <name> <version> <versionCode> <targetPkg> <entryClass> <dexPath> <soPathOrDash> <cfgPathOrDash> <luaDirOrDash> <assetsDirOrDash> <capsCsvOrDash> <privKeyDer> <pubKeyDer> <outAfmod>\n" +
                 "  verify-afmod [--allow-unpinned-test-key] <afmodPath>\n" +
                 "  patch-afmod [--allow-unpinned-test-key] [--bridge-so <path>] [--target-descriptor <file.target.json|file.aftarget>] <targetApkBundleOrDir> <bridgeDex> <outDir> <keystoreP12> <afmod1> [afmod2 ...]\n" +
                 "  sign-target-pack <targetJson> <privKeyDer> <pubKeyDer> <outAftarget>\n" +
@@ -229,7 +234,9 @@ fun main(args: Array<String>) {
 
         "build-afmod-v2" -> {
             var scopes = emptyList<String>()
-            var removeEntries = emptyList<String>()
+            val addEntries = mutableListOf<ApkEntryMutation>()
+            val replaceEntries = mutableListOf<ApkEntryMutation>()
+            val removeSpecs = mutableListOf<ApkEntryRemoval>()
             var compatVersions: List<Long> = listOf(1L, 2L)
             var maxApi = 3
             val positional = mutableListOf<String>()
@@ -240,9 +247,31 @@ fun main(args: Array<String>) {
                         require(idx + 1 < args.size) { "--scopes requires CSV value" }
                         scopes = args[++idx].split(',').map { it.trim() }.filter { it.isNotEmpty() }
                     }
+                    "--add-entry" -> {
+                        require(idx + 1 < args.size) { "--add-entry requires [targetApk::]destPath=localFile" }
+                        addEntries += parseCliEntryMutation(args[++idx], ApkEntryOperation.ADD)
+                    }
+                    "--replace-entry" -> {
+                        require(idx + 1 < args.size) { "--replace-entry requires [targetApk::]destPath=localFile" }
+                        replaceEntries += parseCliEntryMutation(args[++idx], ApkEntryOperation.REPLACE)
+                    }
                     "--remove-entries" -> {
-                        require(idx + 1 < args.size) { "--remove-entries requires CSV of APK asset/raw paths" }
-                        removeEntries = args[++idx].split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                        require(idx + 1 < args.size) { "--remove-entries requires CSV of [targetApk::]destPath" }
+                        args[++idx].split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { token ->
+                            removeSpecs += parseCliRemovalSpec(token)
+                        }
+                    }
+                    "--remove-entry" -> {
+                        require(idx + 1 < args.size) { "--remove-entry requires [targetApk::]destPath" }
+                        removeSpecs += parseCliRemovalSpec(args[++idx].trim())
+                    }
+                    "--entry-ops-json" -> {
+                        require(idx + 1 < args.size) { "--entry-ops-json requires a JSON file path" }
+                        val opsFile = File(args[++idx])
+                        val loaded = parseEntryOpsJsonFile(opsFile)
+                        addEntries += loaded.addEntries
+                        replaceEntries += loaded.replaceEntries
+                        removeSpecs += loaded.removeSpecs
                     }
                     "--compat-versions" -> {
                         require(idx + 1 < args.size) { "--compat-versions requires CSV or 'any'" }
@@ -299,7 +328,9 @@ fun main(args: Array<String>) {
                 defaultConfigJson = cfgJson,
                 luaScripts = luaScripts,
                 moduleAssets = assets,
-                removeEntries = removeEntries,
+                addEntries = addEntries,
+                replaceEntries = replaceEntries,
+                removeEntrySpecs = removeSpecs,
                 requestedCapabilities = caps,
                 modificationScopes = scopes,
                 minAsaApiVersion = 2,
@@ -310,7 +341,11 @@ fun main(args: Array<String>) {
             )
             outAfmod.parentFile?.mkdirs()
             outAfmod.writeBytes(afmodBytes)
-            println("AFMOD_V2_BUILT_OK file=${outAfmod.name} lua=${luaScripts.size} assets=${assets.size} removeEntries=${removeEntries.size} scopes=$scopes bytes=${afmodBytes.size} sha256=${ApkInspector.sha256Hex(outAfmod)}")
+            println(
+                "AFMOD_V2_BUILT_OK file=${outAfmod.name} lua=${luaScripts.size} assets=${assets.size} " +
+                    "addEntries=${addEntries.size} replaceEntries=${replaceEntries.size} removeEntries=${removeSpecs.size} " +
+                    "scopes=$scopes bytes=${afmodBytes.size} sha256=${ApkInspector.sha256Hex(outAfmod)}"
+            )
         }
 
         "verify-afmod" -> {
@@ -330,13 +365,19 @@ fun main(args: Array<String>) {
                     "Untrusted publisher ${parsed.signatureReport.publisherKeySha256}. Pass --allow-unpinned-test-key for ephemeral dev keys."
                 )
             }
+            val addPart = if (parsed.manifest.addEntries.isNotEmpty()) {
+                " addEntries=${parsed.manifest.addEntries.map { "${it.targetApk}::${it.destinationPath}" }}"
+            } else ""
+            val repPart = if (parsed.manifest.replaceEntries.isNotEmpty()) {
+                " replaceEntries=${parsed.manifest.replaceEntries.map { "${it.targetApk}::${it.destinationPath}" }}"
+            } else ""
             val remPart = if (parsed.manifest.removeEntries.isNotEmpty()) {
                 " removeEntries=${parsed.manifest.removeEntries}"
             } else ""
             println(
                 "AFMOD_VERIFIED_OK id=${parsed.manifest.moduleId} v=${parsed.manifest.version} " +
                     "schema=${parsed.manifest.schemaVersion} negotiatedApi=v${parsed.negotiatedApiVersion} " +
-                    "scopes=${parsed.manifest.modificationScopes}$remPart trust=${parsed.signatureReport.trustLevel} pub=${parsed.signatureReport.publisherKeySha256}"
+                    "scopes=${parsed.manifest.modificationScopes}$addPart$repPart$remPart trust=${parsed.signatureReport.trustLevel} pub=${parsed.signatureReport.publisherKeySha256}"
             )
         }
 
@@ -406,13 +447,22 @@ fun main(args: Array<String>) {
                 stagingDir.deleteRecursively()
 
                 println("AFMOD_PATCH_SUCCESS package=${result.packageName}")
+                println("TargetApks: ${result.targetApkNames}")
                 println("BridgeDex: ${result.bridgeDexName} | ModuleDexes: ${result.moduleDexById}")
                 println("NativeLibs: ${result.injectedNativeLibs}")
+                if (result.addedEntries.isNotEmpty()) {
+                    println("AddedEntries: ${result.addedEntries.map { "${it.targetApk}::${it.destinationPath}" }}")
+                }
+                if (result.replacedEntries.isNotEmpty()) {
+                    println("ReplacedEntries: ${result.replacedEntries.map { "${it.targetApk}::${it.destinationPath}" }}")
+                }
                 if (result.removedEntries.isNotEmpty()) {
                     println("RemovedEntries: ${result.removedEntries}")
                 }
                 println("ApkVerifierOK: ${result.verifiedByApkVerifier}")
+                println("IntegrityHashOK: ${result.payloadHashVerification?.allMatched ?: false} (${result.payloadHashVerification?.matchedCount ?: 0}/${result.payloadHashVerification?.totalChecked ?: 0})")
                 require(result.verifiedByApkVerifier) { "Signed APK failed ApkVerifier!" }
+                require(result.payloadHashVerification?.allMatched == true) { "Patched payload SHA-256 verification failed!" }
             } finally {
                 tmpExtract.deleteRecursively()
             }
@@ -507,4 +557,108 @@ private fun readDirPayloads(dirPathOrDash: String): Map<String, ByteArray> {
         out[rel] = f.readBytes()
     }
     return out
+}
+
+private data class CliEntryOpsBundle(
+    val addEntries: List<ApkEntryMutation>,
+    val replaceEntries: List<ApkEntryMutation>,
+    val removeSpecs: List<ApkEntryRemoval>
+)
+
+private fun parseCliEntryMutation(spec: String, op: ApkEntryOperation): ApkEntryMutation {
+    val eqIdx = spec.indexOf('=')
+    require(eqIdx > 0 && eqIdx < spec.length - 1) {
+        "Expected <[targetApk::]destinationPath=localFilePath> for ${op.name}, got '$spec'."
+    }
+    val lhs = spec.substring(0, eqIdx).trim()
+    val srcPath = spec.substring(eqIdx + 1).trim()
+    val srcFile = File(srcPath)
+    require(srcFile.exists() && srcFile.isFile) {
+        "Source payload file not found for ${op.name}: '${srcFile.absolutePath}'"
+    }
+    val sepIdx = lhs.indexOf("::")
+    val targetApk: String
+    val destPath: String
+    if (sepIdx > 0) {
+        targetApk = lhs.substring(0, sepIdx).trim()
+        destPath = lhs.substring(sepIdx + 2).trim()
+    } else {
+        targetApk = ApkEntryMutation.DEFAULT_TARGET_APK
+        destPath = lhs
+    }
+    val bytes = srcFile.readBytes()
+    return ApkEntryMutation(
+        operation = op,
+        targetApk = targetApk,
+        destinationPath = destPath,
+        payloadBytes = bytes,
+        sha256 = Sha256Util.hex(bytes)
+    )
+}
+
+private fun parseCliRemovalSpec(token: String): ApkEntryRemoval {
+    val sepIdx = token.indexOf("::")
+    return if (sepIdx > 0) {
+        ApkEntryRemoval(
+            targetApk = token.substring(0, sepIdx).trim(),
+            destinationPath = token.substring(sepIdx + 2).trim()
+        )
+    } else {
+        ApkEntryRemoval(targetApk = null, destinationPath = token.trim())
+    }
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun parseEntryOpsJsonFile(opsFile: File): CliEntryOpsBundle {
+    require(opsFile.exists() && opsFile.isFile) { "Entry ops JSON not found: ${opsFile.absolutePath}" }
+    val baseDir = opsFile.canonicalFile.parentFile ?: File(".")
+    val root = StrictJsonParser.parseObject(opsFile.readBytes())
+
+    fun loadMutations(key: String, op: ApkEntryOperation): List<ApkEntryMutation> {
+        val raw = root[key] as? List<*> ?: return emptyList()
+        return raw.map { item ->
+            val obj = item as? Map<String, Any?>
+                ?: throw IllegalArgumentException("Expected object inside '$key' in ${opsFile.name}")
+            val targetApk = (obj["targetApk"] as? String)?.trim()?.ifEmpty { null }
+                ?: ApkEntryMutation.DEFAULT_TARGET_APK
+            val destPath = (obj["destinationPath"] as? String)
+                ?: (obj["path"] as? String)
+                ?: throw IllegalArgumentException("Missing 'destinationPath' in '$key'")
+            val sourcePath = (obj["sourceFile"] as? String)
+                ?: (obj["source"] as? String)
+                ?: throw IllegalArgumentException("Missing 'sourceFile' in '$key' for '$destPath'")
+            val srcFile = File(sourcePath).let { if (it.isAbsolute) it else File(baseDir, sourcePath) }
+            require(srcFile.exists() && srcFile.isFile) {
+                "Source file '${srcFile.absolutePath}' missing for $key '$destPath'"
+            }
+            val bytes = srcFile.readBytes()
+            ApkEntryMutation(
+                operation = op,
+                targetApk = targetApk,
+                destinationPath = destPath,
+                payloadBytes = bytes,
+                sha256 = Sha256Util.hex(bytes),
+                storeUncompressed = obj["storeUncompressed"] as? Boolean
+            )
+        }
+    }
+
+    val adds = loadMutations("addEntries", ApkEntryOperation.ADD)
+    val replaces = loadMutations("replaceEntries", ApkEntryOperation.REPLACE)
+    val removes = (root["removeEntries"] as? List<*>)?.map { item ->
+        when (item) {
+            is String -> parseCliRemovalSpec(item)
+            is Map<*, *> -> {
+                val obj = item as Map<String, Any?>
+                val tApk = (obj["targetApk"] as? String)?.trim()?.ifEmpty { null }
+                val dest = (obj["destinationPath"] as? String)
+                    ?: (obj["path"] as? String)
+                    ?: throw IllegalArgumentException("Missing 'destinationPath' in removeEntries object")
+                ApkEntryRemoval(targetApk = tApk, destinationPath = dest)
+            }
+            else -> throw IllegalArgumentException("Invalid removeEntries item in ${opsFile.name}")
+        }
+    } ?: emptyList()
+
+    return CliEntryOpsBundle(adds, replaces, removes)
 }

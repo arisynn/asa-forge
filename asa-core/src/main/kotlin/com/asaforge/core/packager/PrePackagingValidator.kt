@@ -4,7 +4,9 @@
  */
 package com.asaforge.core.packager
 
+import com.asaforge.core.inspector.AxmlManifestParser
 import com.asaforge.core.inspector.IntegritySignalScanner
+import com.asaforge.core.model.ApkEntrySummary
 import com.asaforge.core.model.ApkInspectionReport
 import com.asaforge.guard.policy.PolicyDecision
 import com.asaforge.guard.policy.ScopePolicyViolationException
@@ -16,11 +18,15 @@ import com.asaforge.guard.security.Elf16KbValidator
 import com.asaforge.guard.trust.PublisherTrustLevel
 import com.asaforge.guard.trust.PublisherTrustStore
 import com.asaforge.module.format.AfmodApiNegotiator
-import com.asaforge.module.format.AfmodRemoveEntryPolicy
+import com.asaforge.module.format.AfmodApkEntryPolicy
+import com.asaforge.module.model.ApkEntryMutation
 import com.asaforge.module.model.AsaModulePayload
+import java.util.Locale
+import java.util.zip.ZipFile
 
 class HostNativeLibraryCollisionException(message: String) : IllegalStateException(message)
 class PackagingCompatibilityException(message: String) : IllegalArgumentException(message)
+class ApkEntryMutationException(message: String) : IllegalArgumentException(message)
 
 /**
  * Unified pre-packaging security & compatibility validator shared by both AsaLauncher and AsaForgeCli.
@@ -123,6 +129,89 @@ object PrePackagingValidator {
         val normalizedBuiltin = builtinTrustedFingerprints.map { it.uppercase() }.toSet()
         val normalizedPinned = userPinnedFingerprints.map { it.uppercase() }.toSet()
 
+        // Helper to resolve targetApk ("base.apk", split filename, or Android splitName) to baseline ApkEntrySummary
+        val baseSummary = baselineInspection.splits.firstOrNull { it.isBase } ?: baselineInspection.splits.first()
+        fun resolveTargetSplit(rawTargetApk: String): ApkEntrySummary {
+            val clean = rawTargetApk.trim()
+            if (clean.equals(ApkEntryMutation.DEFAULT_TARGET_APK, ignoreCase = true) ||
+                clean.equals("base", ignoreCase = true)
+            ) {
+                return baseSummary
+            }
+            val byFileName = baselineInspection.splits.firstOrNull { it.fileName.equals(clean, ignoreCase = true) }
+            if (byFileName != null) return byFileName
+            val bySplitName = baselineInspection.splits.firstOrNull {
+                !it.splitName.isNullOrBlank() && (
+                    it.splitName.equals(clean, ignoreCase = true) ||
+                        "split_${it.splitName}.apk".equals(clean, ignoreCase = true)
+                    )
+            }
+            if (bySplitName != null) return bySplitName
+            val available = baselineInspection.splits.joinToString(", ") {
+                if (it.isBase) "${it.fileName} (base)"
+                else "${it.fileName}${it.splitName?.let { s -> " [split=$s]" } ?: ""}"
+            }
+            throw ApkEntryMutationException(
+                "Target APK '$rawTargetApk' not found in baseline split set (available: $available)."
+            )
+        }
+
+        // Cache entry existence per baseline APK lazily only when modules declare addEntries or replaceEntries
+        val apkEntrySets = HashMap<String, Set<String>>()
+        fun entriesIn(split: ApkEntrySummary): Set<String> = apkEntrySets.getOrPut(split.fileName) {
+            ZipFile(split.file).use { z ->
+                val set = HashSet<String>()
+                val en = z.entries()
+                while (en.hasMoreElements()) {
+                    val e = en.nextElement()
+                    if (!e.isDirectory) set += e.name
+                }
+                set
+            }
+        }
+
+        // Track resolved cross-module APK entry mutations: (canonicalApkFileName, destPath) -> (moduleId, op)
+        val crossModuleClaims = HashMap<Pair<String, String>, Pair<String, String>>()
+        val crossModuleGlobalRemovals = HashMap<String, String>()
+
+        fun claimCrossModule(canonicalApk: String?, destPath: String, moduleId: String, opLabel: String) {
+            if (canonicalApk == null) {
+                val prevGlobal = crossModuleGlobalRemovals.put(destPath, moduleId)
+                if (prevGlobal != null && prevGlobal != moduleId) {
+                    throw ApkEntryMutationException(
+                        "Cross-module collision on '$destPath': both '$prevGlobal' and '$moduleId' target this entry."
+                    )
+                }
+                val existing = crossModuleClaims.entries.firstOrNull { (k, v) -> k.second == destPath && v.first != moduleId }
+                if (existing != null) {
+                    throw ApkEntryMutationException(
+                        "Cross-module collision on '${existing.key.first}::$destPath': " +
+                            "'${existing.value.first}' (${existing.value.second}) conflicts with '$moduleId' ($opLabel)."
+                    )
+                }
+            } else {
+                val globalOwner = crossModuleGlobalRemovals[destPath]
+                if (globalOwner != null && globalOwner != moduleId) {
+                    throw ApkEntryMutationException(
+                        "Cross-module collision on '$canonicalApk::$destPath': " +
+                            "'$globalOwner' (REMOVE) conflicts with '$moduleId' ($opLabel)."
+                    )
+                }
+                val key = canonicalApk.lowercase(Locale.ROOT) to destPath
+                val prev = crossModuleClaims.put(key, moduleId to opLabel)
+                if (prev != null && prev.first != moduleId) {
+                    throw ApkEntryMutationException(
+                        "Cross-module collision on '$canonicalApk::$destPath': " +
+                            "'${prev.first}' (${prev.second}) conflicts with '$moduleId' ($opLabel)."
+                    )
+                }
+            }
+        }
+
+        for (libName in extraBridgeNativeLibs.keys) {
+            claimCrossModule(baseSummary.fileName, "lib/arm64-v8a/$libName", "<asa-bridge>", "BRIDGE_NATIVE_LIB")
+        }
+
         for (mod in orderedModules) {
             // 2. Target package match
             if (mod.targetPackage != targetPkg) {
@@ -143,7 +232,11 @@ object PrePackagingValidator {
             // noarch / all is ONLY allowed for strictly pure-DEX modules with zero native libraries
             // and zero native/Lua bridge dependencies.
             val normalizedAbis = mod.supportedAbis.map { it.trim().lowercase() }.toSet()
+            val hasNativeEntryMutation = (mod.addEntries + mod.replaceEntries).any {
+                it.destinationPath.startsWith("lib/", ignoreCase = true) && it.destinationPath.endsWith(".so", ignoreCase = true)
+            }
             val hasNativeDependency = mod.nativeLibsArm64.isNotEmpty() ||
+                hasNativeEntryMutation ||
                 mod.luaScripts.isNotEmpty() ||
                 mod.requestedCapabilities.any { it.uppercase() in NATIVE_CAPABILITIES } ||
                 extraBridgeNativeLibs.isNotEmpty()
@@ -177,9 +270,59 @@ object PrePackagingValidator {
                 }
             }
 
-            // 6. Negotiated API version validation & removeEntries safety policy
+            // 6. Negotiated API version validation & add/replace/remove entry policy
             AfmodApiNegotiator.negotiate(mod.minAsaApiVersion, mod.maxAsaApiVersion)
-            AfmodRemoveEntryPolicy.validateAll(mod.removeEntries)
+            val effectiveRemovals = mod.effectiveRemovals()
+            AfmodApkEntryPolicy.validateModuleMutations(
+                addEntries = mod.addEntries,
+                replaceEntries = mod.replaceEntries,
+                removeSpecs = effectiveRemovals
+            )
+
+            // 6b. Validate target APK resolution, host preconditions, AndroidManifest package match, & cross-module collisions
+            for (rem in effectiveRemovals) {
+                val resolvedApk = rem.targetApk?.let { resolveTargetSplit(it).fileName }
+                claimCrossModule(resolvedApk, rem.destinationPath, mod.moduleId, "REMOVE")
+            }
+
+            for (add in mod.addEntries) {
+                val targetSplit = resolveTargetSplit(add.targetApk)
+                claimCrossModule(targetSplit.fileName, add.destinationPath, mod.moduleId, "ADD")
+                val existingEntries = entriesIn(targetSplit)
+                if (add.destinationPath in existingEntries) {
+                    throw ApkEntryMutationException(
+                        "Module '${mod.moduleId}' cannot add '${add.destinationPath}' to '${targetSplit.fileName}': " +
+                            "entry already exists in target APK (use replaceEntries instead)."
+                    )
+                }
+            }
+
+            for (rep in mod.replaceEntries) {
+                val targetSplit = resolveTargetSplit(rep.targetApk)
+                claimCrossModule(targetSplit.fileName, rep.destinationPath, mod.moduleId, "REPLACE")
+                val existingEntries = entriesIn(targetSplit)
+                if (rep.destinationPath !in existingEntries) {
+                    throw ApkEntryMutationException(
+                        "Module '${mod.moduleId}' cannot replace '${rep.destinationPath}' in '${targetSplit.fileName}': " +
+                            "entry does not exist in target APK (use addEntries instead)."
+                    )
+                }
+                if (rep.destinationPath.equals("AndroidManifest.xml", ignoreCase = true)) {
+                    val parsedManifest = try {
+                        AxmlManifestParser.parse(rep.payloadBytes)
+                    } catch (e: Exception) {
+                        throw ApkEntryMutationException(
+                            "Module '${mod.moduleId}' replacement AndroidManifest.xml failed AXML parsing: ${e.message}"
+                        )
+                    }
+                    if (parsedManifest.packageName != targetPkg) {
+                        throw ApkEntryMutationException(
+                            "Module '${mod.moduleId}' replacement AndroidManifest.xml packageName '${parsedManifest.packageName}' " +
+                                "does not match target '$targetPkg'."
+                        )
+                    }
+                }
+            }
 
             // 7 & 8. Native library 16 KB ELF + host collision check (across base & ALL splits!)
             for ((libName, elfBytes) in mod.nativeLibsArm64) {
@@ -190,6 +333,7 @@ object PrePackagingValidator {
                     )
                 }
                 val fullPath = "lib/arm64-v8a/$libName"
+                claimCrossModule(baseSummary.fileName, fullPath, mod.moduleId, "NATIVE_LIB")
                 val hostOwner = hostLibToApk[fullPath]
                 if (hostOwner != null) {
                     throw HostNativeLibraryCollisionException(
