@@ -22,6 +22,7 @@ class MainActivityRobolectricTest {
             .create()
             .start()
             .resume()
+            .visible()
         val activity = controller.get()
         Shadows.shadowOf(activity.mainLooper).idle()
         assertNotNull(activity.findViewById(android.R.id.content))

@@ -37,7 +37,7 @@ public class DeclarativeOverlayRobolectricTest {
         final FileBackedModulePreferences hostPrefs = new FileBackedModulePreferences(new File(tmpDir, "host.json"));
         AsaDeclarativeOverlayHost.setHostPreferences(hostPrefs);
 
-        final Activity activity = Robolectric.buildActivity(Activity.class).create().start().resume().get();
+        final Activity activity = Robolectric.buildActivity(Activity.class).create().start().resume().visible().get();
         AsaBridgeContext fakeCtx = new AsaBridgeContext() {
             @Override public int getAsaApiVersion() { return 3; }
             @Override public String getModuleId() { return "com.asaforge.mod.robo_test"; }
